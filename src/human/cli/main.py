@@ -142,7 +142,9 @@ def db_migrate(ctx: typer.Context, config: ConfigOption = None) -> None:
 
 @db.command("clean-tests")
 def db_clean_tests(ctx: typer.Context, config: ConfigOption = None) -> None:
-    """删除 human_test_ 开头的测试库和账号。"""
+    """清理带归属标记的测试库和无依赖的测试账号。"""
     with _command_errors():
-        databases, roles = asyncio.run(clean_test_databases(_config(ctx, config).database))
+        databases, roles, skipped = asyncio.run(clean_test_databases(_config(ctx, config).database))
         typer.echo(f"已清理 {databases} 个测试库和 {roles} 个测试账号。")
+        if skipped:
+            typer.echo(f"请手动核对以下归属不明或所有者非测试账号的库：{', '.join(skipped)}。")

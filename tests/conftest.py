@@ -13,7 +13,13 @@ from human.config import Config, DatabaseConfig, load_config
 from human.core.environment import ClockMode, Environment
 from human.core.errors import DatabaseUnavailable
 from human.store.db import connect_admin
-from human.store.provision import TEST_PREFIX, TEST_SUITE_LOCK, create_database
+from human.store.provision import (
+    _PROVISION_LOCK,
+    TEST_PREFIX,
+    TEST_SUITE_LOCK,
+    _database_marker,
+    create_database,
+)
 
 _LAYERS = {"unit", "db", "scenario", "live"}
 _SIM_START = "2026-11-26T08:00:00+08:00"
@@ -111,6 +117,9 @@ async def database_factory(
             if not initialize:
                 ident = sql.Identifier(name)
                 async with connect_admin(config.database) as admin:
+                    await admin.execute(
+                        "SELECT pg_catalog.pg_advisory_lock(%s)", (_PROVISION_LOCK,)
+                    )
                     verifier = admin.pgconn.encrypt_password(
                         password.encode(), name.encode(), b"scram-sha-256"
                     ).decode()
@@ -122,6 +131,11 @@ async def database_factory(
                     await admin.execute(
                         sql.SQL("CREATE DATABASE {} OWNER {} ALLOW_CONNECTIONS false").format(
                             ident, ident
+                        )
+                    )
+                    await admin.execute(
+                        sql.SQL("COMMENT ON DATABASE {} IS {}").format(
+                            ident, sql.Literal(_database_marker(environment, name))
                         )
                     )
                     async with admin.transaction():

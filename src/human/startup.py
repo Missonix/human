@@ -40,6 +40,21 @@ def validate_qq_credentials(config: Config) -> None:
         raise QQCredentialMismatch()
 
 
+async def read_instance_identity(conn: AsyncConnection[TupleRow]) -> tuple[str, str] | None:
+    try:
+        row = await (
+            await conn.execute(
+                "SELECT environment, clock_mode FROM public.instance_identity WHERE singleton"
+            )
+        ).fetchone()
+    except (errors.UndefinedTable, errors.UndefinedColumn):
+        return None
+    if row is None:
+        return None
+    environment, clock_mode = row
+    return environment, clock_mode
+
+
 @asynccontextmanager
 async def check(config: Config) -> AsyncIterator[AsyncConnection[TupleRow]]:
     """Open and verify a connection before giving it to a caller."""
@@ -56,14 +71,7 @@ async def check(config: Config) -> AsyncIterator[AsyncConnection[TupleRow]]:
         ).fetchone()
         if superuser and superuser[0]:
             raise SuperuserNotAllowed()
-        try:
-            identity = await (
-                await conn.execute(
-                    "SELECT environment, clock_mode FROM public.instance_identity WHERE singleton"
-                )
-            ).fetchone()
-        except errors.UndefinedTable:
-            raise DatabaseNotInitialized() from None
+        identity = await read_instance_identity(conn)
         if identity is None:
             raise DatabaseNotInitialized()
         validate_identity(config, identity[0], identity[1])
