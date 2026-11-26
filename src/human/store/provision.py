@@ -2,7 +2,7 @@
 
 from asyncio import CancelledError
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from importlib.metadata import version
 
 from psycopg import AsyncConnection, Error, sql
@@ -23,6 +23,7 @@ from human.store.migrate import initialize_schema
 TEST_SUITE_LOCK = 0x48554D414E02
 _PROVISION_LOCK = 0x48554D414E01
 _PROJECT_DATABASES = {environment: f"human_{environment.value}" for environment in Environment}
+_RECOVERY_RETRY_HINT = "重新运行 humanctl db create 会自动清理上次留下的临时库。"
 
 type _StepHook = Callable[[str], Awaitable[None]]
 type _Admin = AsyncConnection[TupleRow]
@@ -101,6 +102,10 @@ async def _validate_role(
     if membership is not None:
         raise ConfigError(f"现有数据库账号关联了角色 {membership[0]}，请使用独立账号。")
 
+    await _validate_cross_environment_access(admin, config, oid)
+
+
+async def _validate_cross_environment_access(admin: _Admin, config: Config, oid: int) -> None:
     other_databases = [
         name
         for environment, name in _PROJECT_DATABASES.items()
@@ -118,7 +123,7 @@ async def _validate_role(
     ).fetchone()
     if cross_environment is not None:
         raise ConfigError(
-            f"现有数据库账号可以连接其他环境数据库 {cross_environment[0]}，请检查 CONNECT 权限。"
+            f"数据库账号可以连接其他环境数据库 {cross_environment[0]}，请检查 CONNECT 权限。"
         )
 
 
@@ -138,21 +143,17 @@ async def _create_role(admin: _Admin, config: Config) -> None:
 async def _published_identity(
     database: DatabaseConfig, *, read_dotenv: bool
 ) -> tuple[str, str] | None:
-    try:
-        async with connect_admin(database, dbname=database.name, read_dotenv=read_dotenv) as conn:
-            return await read_instance_identity(conn)
-    except (DatabaseUnavailable, Error):
-        return None
+    async with connect_admin(database, dbname=database.name, read_dotenv=read_dotenv) as conn:
+        return await read_instance_identity(conn)
 
 
 @asynccontextmanager
 async def _recovery_connection(
     admin: _Admin, database: DatabaseConfig, *, read_dotenv: bool
 ) -> AsyncIterator[_Admin]:
-    if not admin.closed:
-        yield admin
-        return
-    # Lost sessions release their locks. Obtain the same lock before inspecting either name.
+    # An idle, disconnected session can still appear open locally.
+    with suppress(Exception):
+        await admin.close()
     async with connect_admin(database, read_dotenv=read_dotenv) as replacement:
         await replacement.execute("SELECT pg_catalog.pg_advisory_lock(%s)", (_PROVISION_LOCK,))
         yield replacement
@@ -187,6 +188,17 @@ def _reason(error: BaseException) -> str:
     return type(error).__name__
 
 
+def _rename_was_rejected(error: Error) -> bool:
+    state = error.sqlstate
+    # Connection failures, shutdowns, and unknown completion cannot confirm a rejection.
+    return (
+        state is not None
+        and state != "40003"
+        and not state.startswith(("08", "57P"))
+        and error.diag.severity_nonlocalized not in {"FATAL", "PANIC"}
+    )
+
+
 async def _result_after_rename(
     admin: _Admin,
     config: Config,
@@ -217,8 +229,11 @@ async def _result_after_rename(
                 return HumanError("存在一个无法核验的同名库，请人工检查。")
             if temporary_name in owners:
                 return HumanError(f"改名未生效，临时库仍在（{reason}）。请重跑建库命令。")
-    except (DatabaseUnavailable, Error):
-        pass
+    except (ConfigError, DatabaseUnavailable, Error) as recovery_error:
+        return HumanError(
+            f"无法核验改名结果（{reason}）。管理员恢复连接或查询失败"
+            f"（{_reason(recovery_error)}）。{_RECOVERY_RETRY_HINT}"
+        )
     return HumanError(f"无法核验改名结果（{reason}）。请重跑建库命令核对。")
 
 
@@ -243,7 +258,11 @@ async def create_database(
         await admin.execute("SELECT pg_catalog.pg_advisory_lock(%s)", (_PROVISION_LOCK,))
         owners = await _database_owners(admin, database.name, temporary_name)
         if database.name in owners:
-            if await _published_identity(database, read_dotenv=read_dotenv) is not None:
+            try:
+                published = await _published_identity(database, read_dotenv=read_dotenv)
+            except (DatabaseUnavailable, Error):
+                published = None
+            if published is not None:
                 raise HumanError("数据库已存在。请运行 humanctl status 核对当前状态。")
             raise ConfigError("存在一个无法核验的同名库，请人工检查。")
         if temporary_name in owners and owners[temporary_name] != database.user:
@@ -255,6 +274,7 @@ async def create_database(
             await _validate_role(admin, config, role, temporary_name)
 
         created_role_oid: int | None = None
+        rename_started = rename_confirmed = login_verified = False
         try:
             if role is None:
                 async with admin.transaction():
@@ -262,6 +282,7 @@ async def create_database(
                     created = await _role(admin, database.user)
                     assert created is not None
                     created_role_oid = created[0]
+                    await _validate_cross_environment_access(admin, config, created_role_oid)
             await _notify(on_step, "role_ready")
             if temporary_name in owners:
                 await _drop_database(admin, temporary_name)
@@ -288,28 +309,29 @@ async def create_database(
                 await _initialize(owner, config)
                 await _notify(on_step, "initialized")
             await _notify(on_step, "connections_closed")
-        except (Exception, CancelledError) as error:
-            try:
-                async with _recovery_connection(
-                    admin, database, read_dotenv=read_dotenv
-                ) as cleanup:
-                    await _compensate_before_rename(
-                        cleanup, database, temporary_name, created_role_oid
-                    )
-            except (Error, DatabaseUnavailable):
-                if not isinstance(error, CancelledError):
-                    raise HumanError(
-                        f"建库失败且未能清理临时资源（{_reason(error)}）。请重跑命令。"
-                    ) from None
-            raise
-
-        rename_confirmed = login_verified = False
-        try:
-            await admin.execute(
-                sql.SQL("ALTER DATABASE {} RENAME TO {}").format(
-                    temporary, sql.Identifier(database.name)
+            terminated = await (
+                await admin.execute(
+                    """
+                    SELECT pg_catalog.pg_terminate_backend(pid, 5000)
+                    FROM pg_catalog.pg_stat_activity
+                    WHERE datname = %s AND pid <> pg_catalog.pg_backend_pid()
+                    """,
+                    (temporary_name,),
                 )
-            )
+            ).fetchall()
+            if any(not stopped for (stopped,) in terminated):
+                raise HumanError("未能确认临时数据库的会话已全部断开。请重试建库。")
+            rename_started = True
+            try:
+                await admin.execute(
+                    sql.SQL("ALTER DATABASE {} RENAME TO {}").format(
+                        temporary, sql.Identifier(database.name)
+                    )
+                )
+            except Error as error:
+                if _rename_was_rejected(error):
+                    rename_started = False
+                raise
             await _notify(on_step, "renamed")
             rename_confirmed = True
             async with connect(config) as conn:
@@ -319,6 +341,21 @@ async def create_database(
             login_verified = True
             await _notify(on_step, "verified")
         except (Exception, CancelledError) as error:
+            if not rename_started:
+                try:
+                    async with _recovery_connection(
+                        admin, database, read_dotenv=read_dotenv
+                    ) as cleanup:
+                        await _compensate_before_rename(
+                            cleanup, database, temporary_name, created_role_oid
+                        )
+                except (ConfigError, DatabaseUnavailable, Error) as recovery_error:
+                    if not isinstance(error, CancelledError):
+                        raise HumanError(
+                            f"建库失败（{_reason(error)}），未能清理临时资源"
+                            f"（{_reason(recovery_error)}）。{_RECOVERY_RETRY_HINT}"
+                        ) from None
+                raise
             result = await _result_after_rename(
                 admin,
                 config,

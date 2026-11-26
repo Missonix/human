@@ -15,9 +15,21 @@ _CONNECT_TIMEOUT = 5
 
 
 def _connection_error(error: Error) -> DatabaseUnavailable:
-    # libpq may report a startup failure without a SQLSTATE.
-    if isinstance(error, errors.InsufficientPrivilege) or "CONNECT privilege" in str(error):
+    # libpq can report login failures without a SQLSTATE. Use its message to
+    # classify the error, but never include the raw diagnostic in our output.
+    detail = str(error).casefold()
+    if isinstance(error, errors.InsufficientPrivilege) or "connect privilege" in detail:
         return DatabaseUnavailable("这个账号不能连这个库，可能连错了环境。请检查库名和账号。")
+    if isinstance(error, (errors.InvalidPassword, errors.InvalidAuthorizationSpecification)) or any(
+        hint in detail
+        for hint in ("authentication failed", "no password supplied", "no pg_hba.conf entry")
+    ):
+        return DatabaseUnavailable("数据库认证失败。请检查连接配置中的账号和密码。")
+    if isinstance(error, errors.TooManyConnections) or any(
+        hint in detail
+        for hint in ("too many clients", "too many connections", "remaining connection slots")
+    ):
+        return DatabaseUnavailable("数据库连接数已满。请关闭闲置连接或稍后重试。")
     return DatabaseUnavailable()
 
 
