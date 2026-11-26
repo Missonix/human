@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from base64 import b64decode
 from collections import deque
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -45,12 +45,13 @@ _inside_opendesign_request = ContextVar("inside_opendesign_request", default=Fal
 _transport_filter_lock = Lock()
 _active_transport_requests = 0
 _inline_image = compile_pattern(
-    r"""data:image\\?/[a-z0-9.+_-]+(?:;[^;,\s"'<>]+)*;base64,(?:[a-z0-9+/=_-]|\\/|%[0-9a-f]{2})+""",
+    r"""data:image\\*/[a-z0-9.+_-]+(?:;[^;,\s"'<>]+)*;base64,(?:[a-z0-9+/=_-]|\\+/|%[0-9a-f]{2})+""",
     IGNORECASE,
 )
 _remote_link = compile_pattern(
-    r"""https?:(?:\\?/){2}(?:\\/|[^\s"'<>\\(){}、，。！？；])+""", IGNORECASE
+    r"""https?:(?:\\*/){2}(?:\\+/|[^\s"'<>\\{}、，。！？；])+""", IGNORECASE
 )
+_escaped_slash = compile_pattern(r"\\+/")
 _image_extensions = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".svg")
 _signature_parameters = {"signature", "sig", "x-amz-signature", "x-goog-signature"}
 
@@ -144,10 +145,20 @@ def _image_references(messages: Sequence[Message], secret: str = "") -> dict[str
     return references
 
 
-def _redact_remote_link(match: Match[str]) -> str:
+def _redact_remote_link(match: Match[str], references: Mapping[str, str]) -> str:
     text = match.group()
+    if text in references:
+        return references[text]
     reference = text.rstrip(".,;:]")
-    url = reference.replace(r"\/", "/")
+    extra_closings = reference.count(")") - reference.count("(")
+    while extra_closings > 0 and reference.endswith(")"):
+        reference = reference[:-1]
+        extra_closings -= 1
+    if reference in references:
+        return references[reference] + text[len(reference) :]
+    url = _escaped_slash.sub("/", reference)
+    if url in references:
+        return references[url] + text[len(reference) :]
     path, _, query = url.partition("#")[0].partition("?")
     if _signature_parameters.intersection(
         name.casefold() for name, _ in parse_qsl(query, keep_blank_values=True)
@@ -176,11 +187,11 @@ def _without_images(value: Any, references: dict[str, str], *, replace_parts: bo
             for name, item in value.items()
         }
     if isinstance(value, str):
-        value = _remote_link.sub(_redact_remote_link, value)
+        value = _remote_link.sub(lambda match: _redact_remote_link(match, references), value)
         for reference, summary in references.items():
             value = value.replace(reference, summary)
         return _inline_image.sub(
-            lambda match: _image_summary(match.group().replace(r"\/", "/")), value
+            lambda match: _image_summary(_escaped_slash.sub("/", match.group())), value
         )
     return value
 
@@ -522,11 +533,11 @@ def _cassette_key(request: Request) -> str:
             )
             and repair["role"] == "user"
             and isinstance(repair_content, str)
-            and repair_content.startswith("上条回复校验失败（JSON 格式有误（")
-            and repair_content.endswith("））。请修正并只返回一个 json 对象。")
+            and repair_content.startswith("上条回复校验失败（")
+            and repair_content.endswith("）。请修正并只返回一个 json 对象。")
         ):
-            # Replacing image text can move the parser's error position on replay.
-            repair["content"] = "上条回复校验失败（JSON 格式有误）。请修正并只返回一个 json 对象。"
+            # Redaction can change JSON error positions or schema validation details.
+            repair["content"] = "上条回复校验失败。请修正并只返回一个 json 对象。"
     return _key(body)
 
 

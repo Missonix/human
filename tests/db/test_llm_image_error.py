@@ -5,7 +5,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from pydantic import BaseModel, ConfigDict, SecretStr
+from pydantic import BaseModel, ConfigDict, HttpUrl, SecretStr
 
 from human.config import Config
 from human.core.clock import RealClock
@@ -18,6 +18,14 @@ from human.store.db import connect
 class Reply(BaseModel):
     model_config = ConfigDict(json_schema_extra={"example": {"reply": "好"}})
     reply: str
+
+
+class ImageReply(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={"example": {"image": "https://example.invalid/image", "caption": "好"}}
+    )
+    image: HttpUrl
+    caption: str
 
 
 @pytest.mark.asyncio
@@ -85,26 +93,45 @@ async def test_gateway_error_stores_only_image_digests(sandbox_database: Config)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("malformed_json", [True, False], ids=["syntax", "schema"])
 async def test_invalid_completion_sanitizes_stored_reply_and_repair_history(
-    sandbox_database: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    sandbox_database: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, malformed_json: bool
 ) -> None:
     image = b"inline png payload returned only by the gateway"
     encoded = b64encode(image).decode()
     inline = f"data:image/png;base64,{encoded}"
     supplied = "https://images.invalid/opaque/another?image_key=private"
     signed = f"{supplied}&X-Amz-Signature=private"
+    supplied_with_parentheses = "https://images.invalid/fetch?sig=HEAD(TAIL)"
+    signed_path = "https://images.invalid/cat(1).png?X-Amz-Signature=PRIVATE"
     ordinary_link = "https://docs.invalid/usage"
     escaped_signed = signed.replace("/", r"\/")
-    original = f"{inline}, {escaped_signed}, {supplied}. See {ordinary_link}."
+    references = (
+        f"{inline}, {escaped_signed}, {supplied}, {supplied_with_parentheses}. "
+        f"[图片]({signed_path})。 See {ordinary_link}."
+    )
+    output_model: type[BaseModel]
+    if malformed_json:
+        output_model, original, repair_reply = Reply, references, '{"reply":"好"}'
+    else:
+        output_model = ImageReply
+        original = json.dumps({"image": signed_path, "notes": references}, ensure_ascii=False)
+        repair_reply = json.dumps({"image": ordinary_link, "caption": "好"}, ensure_ascii=False)
     messages: list[Message] = [
-        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": supplied}}]}
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": url}}
+                for url in (supplied, supplied_with_parentheses)
+            ],
+        }
     ]
     requests: list[dict[str, object]] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         requests.append(body)
-        text = original if len(requests) == 1 else '{"reply":"好"}'
+        text = original if len(requests) == 1 else repair_reply
         if len(requests) > 1:
             assert body["messages"][-2] == {"role": "assistant", "content": original}
         return httpx.Response(
@@ -124,8 +151,10 @@ async def test_invalid_completion_sanitizes_stored_reply_and_repair_history(
     clock = RealClock()
     llm = await LLM.open(sandbox_database, clock, provider=provider)
     try:
-        result = await llm.call(route="vision", messages=messages, output=Reply)
-        assert result.output.reply == "好" and len(requests) == 2
+        result = await llm.call(route="vision", messages=messages, output=output_model)
+        assert (
+            result.output == output_model.model_validate_json(repair_reply) and len(requests) == 2
+        )
     finally:
         await llm.close()
         await clock.close()
@@ -144,11 +173,15 @@ async def test_invalid_completion_sanitizes_stored_reply_and_repair_history(
     stored_reply = rows[0][2]["choices"][0]["message"]["content"]
     assert rows[1][1]["messages"][-2] == {"role": "assistant", "content": stored_reply}
     assert f"[image sha256={sha256(image).hexdigest()[:12]} bytes={len(image)}]" in stored_reply
-    assert all(sha256(url.encode()).hexdigest()[:12] in stored_reply for url in (signed, supplied))
+    assert all(
+        sha256(url.encode()).hexdigest()[:12] in stored_reply
+        for url in (signed, supplied, signed_path, supplied_with_parentheses)
+    )
     assert ordinary_link in stored_reply
     persisted = json.dumps(rows) + cassette.read_text()
     assert all(
-        raw not in persisted for raw in (inline, encoded, "X-Amz-Signature", signed, supplied)
+        raw not in persisted
+        for raw in (inline, encoded, "X-Amz-Signature", signed, supplied, "(TAIL)", "cat(1).png")
     )
 
     async def unexpected_send(*args: object, **kwargs: object) -> httpx.Response:
@@ -158,7 +191,7 @@ async def test_invalid_completion_sanitizes_stored_reply_and_repair_history(
     replay_clock = RealClock()
     replay_llm = await LLM.open(sandbox_database, replay_clock, provider=ReplayProvider(cassette))
     try:
-        replayed = await replay_llm.call(route="vision", messages=messages, output=Reply)
+        replayed = await replay_llm.call(route="vision", messages=messages, output=output_model)
         assert replayed.output == result.output and len(replayed.call_ids) == 2
     finally:
         await replay_llm.close()
