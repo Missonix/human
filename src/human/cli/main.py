@@ -224,40 +224,45 @@ def llm_bench(
                 prefix = file.read(prefix_chars)
         except (OSError, UnicodeError, OverflowError):
             raise ConfigError("无法读取 --prefix-file 指定的 UTF-8 文本。") from None
-        samples, errors = asyncio.run(
+        result = asyncio.run(
             diagnostics.bench(
                 settings, route, model, calls=calls, concurrency=concurrency, prefix=prefix
             )
         )
-        measured = [sample for sample in samples if sample is not None]
-        if measured:
-            p50, p95, maximum = diagnostics.percentiles(measured)
-            typer.echo(f"耗时 P50 {p50} ms，P95 {p95} ms，最大 {maximum} ms")
-            size = len(measured)
-            typer.echo(
-                f"平均 token 输入 {sum(s.input_tokens for s in measured) / size:.1f}，"
-                f"缓存命中 {sum(s.cached_tokens for s in measured) / size:.1f}，"
-                f"输出 {sum(s.output_tokens for s in measured) / size:.1f}"
-            )
-        else:
-            typer.echo("没有已发出的请求可统计。")
+        _echo_bench_result(result)
+
+
+def _echo_bench_result(result: diagnostics.BenchResult) -> None:
+    typer.echo(f"已发出 {result.dispatched} 个请求。")
+    if result.unsettled:
+        typer.echo(f"未结账的请求 {result.unsettled} 个，这部分费用未知。")
+    measured = [sample for sample in result.samples if sample is not None]
+    if measured:
+        p50, p95, maximum = diagnostics.percentiles(measured)
+        typer.echo(f"耗时 P50 {p50} ms，P95 {p95} ms，最大 {maximum} ms")
+        size = len(measured)
         typer.echo(
-            "错误 "
-            + ("，".join(f"{name} {count}" for name, count in sorted(errors.items())) or "无")
+            f"平均 token 输入 {sum(s.input_tokens for s in measured) / size:.1f}，"
+            f"缓存命中 {sum(s.cached_tokens for s in measured) / size:.1f}，"
+            f"输出 {sum(s.output_tokens for s in measured) / size:.1f}"
         )
-        for index, sample in enumerate(samples[1:], start=2):
-            ratio = (
-                f"{sample.cached_tokens / sample.input_tokens:.1%}"
-                if sample and sample.input_tokens
-                else "无用量"
-            )
-            typer.echo(f"第 {index} 次缓存命中比例 {ratio}")
-        estimates = [sample.cost for sample in measured if sample.cost_source == "estimate"]
-        platform_costs = [sample.cost for sample in measured if sample.cost_source == "platform"]
-        if estimates or not platform_costs:
-            typer.echo(f"估算总花费 ¥{sum(estimates):.6f}")
-        if platform_costs:
-            typer.echo(f"实收总额 ¥{sum(platform_costs):.6f}")
+    typer.echo(
+        "错误 "
+        + ("，".join(f"{name} {count}" for name, count in sorted(result.errors.items())) or "无")
+    )
+    for index, sample in enumerate(result.samples[1:], start=2):
+        ratio = (
+            f"{sample.cached_tokens / sample.input_tokens:.1%}"
+            if sample and sample.input_tokens
+            else "无用量"
+        )
+        typer.echo(f"第 {index} 次缓存命中比例 {ratio}")
+    estimates = [sample.cost for sample in measured if sample.cost_source == "estimate"]
+    platform_costs = [sample.cost for sample in measured if sample.cost_source == "platform"]
+    if estimates:
+        typer.echo(f"已结账请求估算总花费 ¥{sum(estimates):.6f}")
+    if platform_costs:
+        typer.echo(f"已结账请求实收总额 ¥{sum(platform_costs):.6f}")
 
 
 async def _purge_payloads(config: Config) -> int:

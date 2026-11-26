@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from asyncio import CancelledError
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -88,6 +88,7 @@ class _Attempt:
 class _Call:
     route: str
     trace_id: str
+    on_dispatched: Callable[[], None] | None = None
     call_ids: list[UUID] = field(default_factory=list)
     soft_limited: bool = False
     active: _Attempt | None = None
@@ -183,10 +184,17 @@ class LLM:
         output: type[Output],
         model: str | None = None,
         trace_id: str | None = None,
+        on_dispatched: Callable[[], None] | None = None,
     ) -> LLMResult[Output]:
-        """Run one billed diagnostic attempt, with the usual deadline and admission gates."""
+        """Run one billed attempt and notify diagnostics when it reaches the provider."""
         return await self._call(
-            route, messages, output, trace_id=trace_id, model=model, single_attempt=True
+            route,
+            messages,
+            output,
+            trace_id=trace_id,
+            model=model,
+            single_attempt=True,
+            on_dispatched=on_dispatched,
         )
 
     async def _call[Output: BaseModel](
@@ -198,6 +206,7 @@ class LLM:
         trace_id: str | None = None,
         model: str | None = None,
         single_attempt: bool = False,
+        on_dispatched: Callable[[], None] | None = None,
     ) -> LLMResult[Output]:
         self._ensure_admission()
         started = self._clock.now()
@@ -206,7 +215,9 @@ class LLM:
             raise ConfigError("未知的 LLM 路由。请检查 llm.toml。")
         if model is not None and model not in self._config.models:
             raise ConfigError("未知的 LLM 模型。请检查 llm.toml。")
-        call = _Call(route, trace_id if trace_id is not None else new_trace_id())
+        call = _Call(
+            route, trace_id if trace_id is not None else new_trace_id(), on_dispatched=on_dispatched
+        )
         status: Literal["error", "timeout", "abandoned"] = "error"
         error_kind = "interrupted"
         cancellation: CancelledError | None = None
@@ -453,6 +464,8 @@ class LLM:
         active.started = self._clock.now()
         assert active.ticket is not None
         active.awaiting_response = True
+        if call.on_dispatched is not None:
+            call.on_dispatched()
         active.response = await self._provider.complete(request)
         active.awaiting_response = False
         active.circuit_event = self._circuit.settle(active.ticket, "response", self._clock.now())

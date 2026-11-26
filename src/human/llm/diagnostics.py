@@ -3,6 +3,7 @@
 from asyncio import CancelledError
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from math import ceil
 
 from psycopg import Error as DatabaseError
@@ -20,6 +21,14 @@ from human.store.llm_ledger import CallMeasurement
 class ProbeOutput(BaseModel):
     model_config = ConfigDict(json_schema_extra={"example": {"reply": "你好"}})
     reply: str
+
+
+@dataclass(frozen=True)
+class BenchResult:
+    samples: list[CallMeasurement | None]
+    errors: dict[str, int]
+    dispatched: int
+    unsettled: int
 
 
 def probe_messages(prompt: str) -> list[Message]:
@@ -51,24 +60,27 @@ async def ping(
 
 async def bench(
     config: Config, route: str, model: str | None, *, calls: int, concurrency: int, prefix: str
-) -> tuple[list[CallMeasurement | None], dict[str, int]]:
+) -> BenchResult:
     clock = RealClock()
     llm = await LLM.open(config, clock)
     traces = [new_trace_id() for _ in range(calls)]
     failures: dict[str, str] = {}
+    dispatched: set[str] = set()
     workers: list[TaskHandle[None]] = []
 
     async def sample(index: int) -> None:
+        trace = traces[index]
         try:
             await llm.probe(
                 route=route,
                 model=model,
-                trace_id=traces[index],
+                trace_id=trace,
                 output=ProbeOutput,
                 messages=probe_messages(f"{prefix}\n请在问候中包含数字 {index + 1}。"),
+                on_dispatched=lambda: dispatched.add(trace),
             )
         except LLMFailure as error:
-            failures[traces[index]] = type(error).__name__
+            failures[trace] = type(error).__name__
 
     async def worker(offset: int) -> None:
         for index in range(offset, calls, concurrency):
@@ -82,9 +94,14 @@ async def bench(
         )
         for handle in workers:
             await handle.join()
-        measurements = await llm.read_measurements(traces)
-        return [measurements.get(trace) for trace in traces], _failure_counts(
-            failures, measurements
+        measurements = await llm.read_measurements(
+            [trace for trace in traces if trace in dispatched]
+        )
+        return BenchResult(
+            samples=[measurements.get(trace) for trace in traces],
+            errors=_failure_counts(failures, measurements),
+            dispatched=len(dispatched),
+            unsettled=len(dispatched - measurements.keys()),
         )
     finally:
         try:
