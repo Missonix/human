@@ -1,0 +1,18 @@
+environment = "sandbox"
+character = "jiang-haiyi"
+
+[clock]
+mode = "sim"
+start = "2026-11-26T08:00:00+08:00"
+
+[random]
+seed = 20261126
+
+[database]
+host = "127.0.0.1"
+port = 55432
+name = "human_sandbox"
+user = "human_sandbox"
+
+[channels.qq]
+enabled = false

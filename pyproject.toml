@@ -1,0 +1,144 @@
+[project]
+name = "human"
+version = "0.1.0"
+description = "姜海怡的生活模拟"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "psycopg[binary,pool]>=3.3.9",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.3",
+    "typer>=0.29.3",
+    "tzdata>=2026.6",
+]
+
+[project.scripts]
+humanctl = "human.cli.main:app"
+
+[build-system]
+requires = ["hatchling>=1.33.0"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.6",
+]
+
+[tool.uv]
+python-preference = "only-managed"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/human"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "unit: 不连接数据库的单元测试",
+    "db: 使用隔离测试数据库的集成测试",
+    "scenario: 端到端场景测试",
+    "live: 真模型测试",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "TID251"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/human/core/clock.py" = ["TID251"]
+"tests/**" = ["TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"asyncio.create_task" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.current_task" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.ensure_future" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.TaskGroup" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.gather" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.wait" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.wait_for" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.timeout" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.timeout_at" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.Timeout" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.shield" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.sleep" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.Event" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.Semaphore" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.BoundedSemaphore" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.Lock" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.Condition" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.Barrier" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.Queue" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.as_completed" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.Runner" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.get_event_loop" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.get_running_loop" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.new_event_loop" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.tasks.create_task" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.tasks.current_task" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.tasks.ensure_future" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.tasks.gather" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.tasks.wait" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.tasks.wait_for" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.tasks.shield" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.tasks.sleep" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.tasks.as_completed" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.locks.Event" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.locks.Semaphore" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.locks.BoundedSemaphore" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.locks.Lock" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.locks.Condition" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.locks.Barrier" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.queues.Queue" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.timeouts.timeout" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.timeouts.timeout_at" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.timeouts.Timeout" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.taskgroups.TaskGroup" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.AbstractEventLoop.call_soon" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.AbstractEventLoop.call_later" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.AbstractEventLoop.call_at" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.AbstractEventLoop.run_in_executor" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"asyncio.AbstractEventLoop.create_task" = { msg = "请使用 Clock 的任务、等待和同步接口。" }
+"datetime.datetime.now" = { msg = "请通过 Clock 获取她世界的时间。" }
+"datetime.datetime.utcnow" = { msg = "请通过 Clock 获取她世界的时间。" }
+"datetime.datetime.today" = { msg = "请通过 Clock 获取她世界的时间。" }
+"datetime.date.today" = { msg = "请通过 Clock 获取她世界的日期。" }
+"time.time" = { msg = "请通过 Clock 获取她世界的时间。" }
+"time.time_ns" = { msg = "请通过 Clock 获取她世界的时间。" }
+"time.localtime" = { msg = "请通过 Clock 获取她世界的时间。" }
+"time.gmtime" = { msg = "请通过 Clock 获取她世界的时间。" }
+"random.betavariate" = { msg = "请使用 Rng 的独立随机流。" }
+"random.binomialvariate" = { msg = "请使用 Rng 的独立随机流。" }
+"random.choice" = { msg = "请使用 Rng 的独立随机流。" }
+"random.choices" = { msg = "请使用 Rng 的独立随机流。" }
+"random.expovariate" = { msg = "请使用 Rng 的独立随机流。" }
+"random.gammavariate" = { msg = "请使用 Rng 的独立随机流。" }
+"random.gauss" = { msg = "请使用 Rng 的独立随机流。" }
+"random.getrandbits" = { msg = "请使用 Rng 的独立随机流。" }
+"random.getstate" = { msg = "请使用 Rng 的独立随机流。" }
+"random.lognormvariate" = { msg = "请使用 Rng 的独立随机流。" }
+"random.normalvariate" = { msg = "请使用 Rng 的独立随机流。" }
+"random.paretovariate" = { msg = "请使用 Rng 的独立随机流。" }
+"random.randbytes" = { msg = "请使用 Rng 的独立随机流。" }
+"random.randint" = { msg = "请使用 Rng 的独立随机流。" }
+"random.random" = { msg = "请使用 Rng 的独立随机流。" }
+"random.randrange" = { msg = "请使用 Rng 的独立随机流。" }
+"random.sample" = { msg = "请使用 Rng 的独立随机流。" }
+"random.seed" = { msg = "请使用 Rng 的独立随机流。" }
+"random.setstate" = { msg = "请使用 Rng 的独立随机流。" }
+"random.shuffle" = { msg = "请使用 Rng 的独立随机流。" }
+"random.triangular" = { msg = "请使用 Rng 的独立随机流。" }
+"random.uniform" = { msg = "请使用 Rng 的独立随机流。" }
+"random.vonmisesvariate" = { msg = "请使用 Rng 的独立随机流。" }
+"random.weibullvariate" = { msg = "请使用 Rng 的独立随机流。" }
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src/human"]
