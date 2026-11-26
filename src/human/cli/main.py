@@ -183,6 +183,10 @@ def llm_ping(
         reply, sample = asyncio.run(
             diagnostics.ping(_real_llm_config(ctx, config, route, model), route, model)
         )
+        if sample is None:
+            typer.echo("未读取到本次结算记录，请检查数据库记账状态。", err=True)
+            typer.echo(f"回复 {reply.reply}")
+            return
         typer.echo(f"模型 {sample.model}，耗时 {sample.latency_ms} ms")
         typer.echo(
             f"token 输入 {sample.input_tokens}，缓存命中 {sample.cached_tokens}，"

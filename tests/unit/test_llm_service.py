@@ -7,6 +7,7 @@ from typing import cast
 from uuid import UUID
 
 import pytest
+from psycopg.errors import QueryCanceled
 from psycopg_pool import AsyncConnectionPool
 from pydantic import BaseModel, ConfigDict
 
@@ -508,6 +509,101 @@ async def test_cancellation_during_terminal_write_waits_before_releasing_slot(
             "timeout" if deadline_first else "abandoned"
         )
         assert len(provider.requests) == 2
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+async def test_settlement_retries_identical_outcome_before_returning_slot(
+    settings, monkeypatch
+) -> None:
+    changed = tuned(settings, deadline_seconds=0.25)
+    changed = changed.model_copy(
+        update={"provider": changed.provider.model_copy(update={"max_concurrency": 1})}
+    )
+    clock, provider, ledger, service = rig(changed, OK, OK)
+    writes = []
+    finish = ledger.finish
+
+    async def finish_with_one_failure(call_id, outcome, *, event=None):
+        if call_id == ledger.requests[0].call_id:
+            writes.append((clock.now(), call_id, outcome, event))
+            if len(writes) == 1:
+                raise QueryCanceled()
+        await finish(call_id, outcome, event=event)
+
+    monkeypatch.setattr(ledger, "finish", finish_with_one_failure)
+    await clock.advance(timedelta(0))
+    first = clock.spawn(service.call(route="chat", messages=MESSAGES, output=Output), name="first")
+    second = clock.spawn(
+        service.call(route="digest", messages=MESSAGES, output=Output), name="next"
+    )
+    try:
+        await clock.advance(timedelta(seconds=0.5))
+        assert len(writes) == 1
+        assert len(provider.requests) == 1 and not ledger.outcomes
+        assert not first.done() and not second.done()
+
+        await clock.advance(timedelta(seconds=0.5))
+        (call_id,) = first.result().call_ids
+        assert ledger.outcomes[call_id].status == "ok"
+        assert second.result().output.reply == "你好呀"
+        assert len(provider.requests) == 2
+        assert len(writes) == 2 and writes[1][1:] == writes[0][1:]
+        assert writes[1][0] - writes[0][0] == timedelta(seconds=1)
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth_failed", [False, True])
+async def test_permanent_settlement_failure_stops_admission_and_preserves_original_outcome(
+    settings, monkeypatch, caplog, auth_failed
+) -> None:
+    changed = tuned(settings, deadline_seconds=0.25)
+    engine_error = LLMAuthError()
+    clock, provider, ledger, service = rig(changed, engine_error if auth_failed else OK)
+    writes = []
+    returned_slots = []
+    release = service._slots.release
+
+    def track_release():
+        returned_slots.append(True)
+        release()
+
+    async def fail_finish(call_id, outcome, *, event=None):
+        writes.append((clock.now(), call_id, outcome, event))
+        raise QueryCanceled("private database error")
+
+    monkeypatch.setattr(service._slots, "release", track_release)
+    monkeypatch.setattr(ledger, "finish", fail_finish)
+    await clock.advance(timedelta(0))
+    first = clock.spawn(service.call(route="chat", messages=MESSAGES, output=Output), name="first")
+    try:
+        await clock.advance(timedelta(seconds=1))
+        assert len(writes) == 2 and not first.done()
+        await clock.advance(timedelta(seconds=1))
+        call_id = ledger.requests[0].call_id
+        if auth_failed:
+            with pytest.raises(LLMAuthError) as error:
+                first.result()
+            assert error.value is engine_error
+        else:
+            assert first.result().output.reply == "你好呀"
+            assert first.result().call_ids == (call_id,)
+        assert [entry[0] - START for entry in writes] == [timedelta(seconds=i) for i in range(3)]
+        assert all(entry[1:] == writes[0][1:] for entry in writes)
+        assert not returned_slots and not ledger.outcomes
+        assert str(call_id) in caplog.text and "private database error" not in caplog.text
+
+        second = clock.spawn(
+            service.call(route="digest", messages=MESSAGES, output=Output), name="refused"
+        )
+        await clock.advance(timedelta(0))
+        with pytest.raises(LLMUnavailable, match="检查数据库"):
+            second.result()
+        assert len(provider.requests) == len(ledger.requests) == 1
+        assert not returned_slots
     finally:
         await clock.close()
 

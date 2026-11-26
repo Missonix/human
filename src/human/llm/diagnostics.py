@@ -5,6 +5,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from math import ceil
 
+from psycopg import Error as DatabaseError
 from pydantic import BaseModel, ConfigDict
 
 from human.config import Config
@@ -27,7 +28,7 @@ def probe_messages(prompt: str) -> list[Message]:
 
 async def ping(
     config: Config, route: str, model: str | None
-) -> tuple[ProbeOutput, CallMeasurement]:
+) -> tuple[ProbeOutput, CallMeasurement | None]:
     clock = RealClock()
     llm = await LLM.open(config, clock)
     try:
@@ -39,8 +40,11 @@ async def ping(
             messages=probe_messages("请用一句简短的中文问候。"),
             output=ProbeOutput,
         )
-        measurements = await llm.read_measurements([trace])
-        return result.output, measurements[trace]
+        try:
+            measurements = await llm.read_measurements([trace])
+        except DatabaseError:
+            return result.output, None
+        return result.output, measurements.get(trace)
     finally:
         await llm.close()
 

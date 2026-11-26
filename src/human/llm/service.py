@@ -14,6 +14,7 @@ from math import isfinite
 from typing import Literal
 from uuid import UUID
 
+from psycopg import Error as DatabaseError
 from pydantic import BaseModel, ValidationError
 from pydantic_core import from_json
 
@@ -119,6 +120,7 @@ class LLM:
         self._slots = clock.semaphore(config.provider.max_concurrency)
         self._circuit = Circuit(config.circuit)
         self._backoff = rng.stream("llm.backoff")
+        self._admission_stopped = False
 
     @classmethod
     async def open(
@@ -197,6 +199,7 @@ class LLM:
         model: str | None = None,
         single_attempt: bool = False,
     ) -> LLMResult[Output]:
+        self._ensure_admission()
         started = self._clock.now()
         settings = self._config.routes.get(route)
         if settings is None:
@@ -209,33 +212,33 @@ class LLM:
         cancellation: CancelledError | None = None
         try:
             deadline = started + timedelta(seconds=settings.deadline_seconds)
-            async with self._clock.timeout_at(deadline):
-                guided = _guided_messages(messages, output)
-                model_name = model if model is not None else settings.model
-                effort = settings.reasoning_effort
-                fallback = settings.fallback
-                if model is not None and fallback is not None and model == fallback.model:
-                    effort = fallback.reasoning_effort
-                primary = self._request(settings, model_name, effort, guided)
-                soft = None
-                if route != "chat" and settings.soft_limit_model is not None:
-                    soft_effort = settings.reasoning_effort
-                    if fallback is not None and settings.soft_limit_model == fallback.model:
-                        soft_effort = fallback.reasoning_effort
-                    soft = self._request(settings, settings.soft_limit_model, soft_effort, guided)
-                result = await self._try_model(
-                    call, primary, output, soft, single_attempt, deadline
-                )
-                if result is None and not single_attempt and fallback is not None:
-                    backup = self._request(
-                        settings, fallback.model, fallback.reasoning_effort, guided
-                    )
-                    if (backup.model, backup.reasoning_effort) not in call.models_used:
-                        result = await self._try_model(call, backup, output, soft, False, deadline)
-                if result is None:
-                    raise LLMUnavailable()
-                value, actual_model = result
-                return LLMResult(value, actual_model, tuple(call.call_ids), call.soft_limited)
+            guided = _guided_messages(messages, output)
+            model_name = model if model is not None else settings.model
+            effort = settings.reasoning_effort
+            fallback = settings.fallback
+            if model is not None and fallback is not None and model == fallback.model:
+                effort = fallback.reasoning_effort
+            primary = self._request(settings, model_name, effort, guided)
+            soft = None
+            if route != "chat" and settings.soft_limit_model is not None:
+                soft_effort = settings.reasoning_effort
+                if fallback is not None and settings.soft_limit_model == fallback.model:
+                    soft_effort = fallback.reasoning_effort
+                soft = self._request(settings, settings.soft_limit_model, soft_effort, guided)
+            result = await self._try_model(call, primary, output, soft, single_attempt, deadline)
+            if (
+                result is None
+                and not single_attempt
+                and fallback is not None
+                and not self._admission_stopped
+            ):
+                backup = self._request(settings, fallback.model, fallback.reasoning_effort, guided)
+                if (backup.model, backup.reasoning_effort) not in call.models_used:
+                    result = await self._try_model(call, backup, output, soft, False, deadline)
+            if result is None:
+                raise LLMUnavailable()
+            value, actual_model = result
+            return LLMResult(value, actual_model, tuple(call.call_ids), call.soft_limited)
         except TimeoutError:
             status, error_kind = "timeout", "deadline"
             if call.active is not None and call.active.awaiting_response:
@@ -292,12 +295,16 @@ class LLM:
                     ),
                 )
             try:
-                request, response = await self._send(call, request, alternate)
+                request, response = await self._send(call, request, alternate, deadline)
             except GatewayError as error:
                 active_request = call.last_request
                 if active_request is not None:
                     request = active_request
-                if single_attempt or gateway_retries >= self._config.retry.max_gateway_retries:
+                if (
+                    single_attempt
+                    or self._admission_stopped
+                    or gateway_retries >= self._config.retry.max_gateway_retries
+                ):
                     return None
                 await self._wait_to_retry(error, gateway_retries, deadline)
                 gateway_retries += 1
@@ -321,13 +328,18 @@ class LLM:
                 await self._finish(call, "invalid_output", "truncated")
                 ceiling = self._config.models[request.model].max_output_tokens
                 max_tokens = min(2 * request.max_tokens, ceiling)
-                if single_attempt or expanded or max_tokens == request.max_tokens:
+                if (
+                    single_attempt
+                    or self._admission_stopped
+                    or expanded
+                    or max_tokens == request.max_tokens
+                ):
                     return None
                 expanded = True
                 request = replace(request, max_tokens=max_tokens)
                 continue
             await self._finish(call, "invalid_output", "invalid_output")
-            if single_attempt or repaired:
+            if single_attempt or self._admission_stopped or repaired:
                 return None
             repaired = True
             repair: list[Message] = [
@@ -340,6 +352,39 @@ class LLM:
             request = replace(request, messages=[*request.messages, *repair])
 
     async def _send(
+        self, call: _Call, request: Request, soft: Request | None, deadline: datetime
+    ) -> tuple[Request, Response]:
+        self._ensure_admission()
+        try:
+            # Keep the call deadline on dispatch and gateway waits. An outcome already
+            # received from the gateway must survive independent settlement retries.
+            async with self._clock.timeout_at(deadline):
+                return await self._transmit(call, request, soft)
+        except (GatewayError, LLMAuthError, RequestRejected, CassetteMiss) as error:
+            active = call.active
+            assert active is not None and active.ticket is not None
+            active.awaiting_response = False
+            active.error_payload = provider_error_body(error)
+            status: CallStatus = "error"
+            circuit_outcome: Literal["gateway", "auth", "response"] | None
+            if isinstance(error, GatewayError):
+                circuit_outcome, kind = "gateway", "gateway"
+                if error.timeout:
+                    status = "timeout"
+            elif isinstance(error, LLMAuthError):
+                circuit_outcome, kind = "auth", "auth"
+            elif isinstance(error, RequestRejected):
+                circuit_outcome, kind = "response", "request_rejected"
+            else:
+                circuit_outcome, kind = None, "cassette_miss"
+            if circuit_outcome is not None:
+                active.circuit_event = self._circuit.settle(
+                    active.ticket, circuit_outcome, self._clock.now()
+                )
+            await self._finish(call, status, kind)
+            raise
+
+    async def _transmit(
         self, call: _Call, request: Request, soft: Request | None
     ) -> tuple[Request, Response]:
         try:
@@ -359,6 +404,7 @@ class LLM:
         now = self._clock.now()
 
         def admit(reservation: Reservation) -> None:
+            self._ensure_admission()
             if prepared is None:
                 # Keep budget refusal ahead of circuit refusal without queuing for a slot.
                 raise CircuitOpen()
@@ -396,6 +442,7 @@ class LLM:
             if call.active is not None:
                 self._release(call)
             raise
+        self._ensure_admission()
         if soft is not None and reservation.request.model == soft.model:
             request = soft
         call.call_ids.append(active.call_id)
@@ -406,29 +453,7 @@ class LLM:
         active.started = self._clock.now()
         assert active.ticket is not None
         active.awaiting_response = True
-        try:
-            active.response = await self._provider.complete(request)
-        except (GatewayError, LLMAuthError, RequestRejected, CassetteMiss) as error:
-            active.awaiting_response = False
-            active.error_payload = provider_error_body(error)
-            status: CallStatus = "error"
-            circuit_outcome: Literal["gateway", "auth", "response"] | None
-            if isinstance(error, GatewayError):
-                circuit_outcome, kind = "gateway", "gateway"
-                if error.timeout:
-                    status = "timeout"
-            elif isinstance(error, LLMAuthError):
-                circuit_outcome, kind = "auth", "auth"
-            elif isinstance(error, RequestRejected):
-                circuit_outcome, kind = "response", "request_rejected"
-            else:
-                circuit_outcome, kind = None, "cassette_miss"
-            if circuit_outcome is not None:
-                active.circuit_event = self._circuit.settle(
-                    active.ticket, circuit_outcome, self._clock.now()
-                )
-            await self._finish(call, status, kind)
-            raise
+        active.response = await self._provider.complete(request)
         active.awaiting_response = False
         active.circuit_event = self._circuit.settle(active.ticket, "response", self._clock.now())
         return request, active.response
@@ -442,6 +467,7 @@ class LLM:
         active = call.active
         assert active is not None
         cancellation: CancelledError | None = None
+        settled = False
         try:
             settlement = self._clock.spawn(
                 self._settle(call, active, status, error_kind),
@@ -449,13 +475,13 @@ class LLM:
             )
             while True:
                 try:
-                    await settlement.join()
+                    settled = await settlement.join()
                     break
                 except CancelledError as error:
                     if cancellation is None:
                         cancellation = error
         finally:
-            self._release(call)
+            self._release(call, return_slot=settled)
         if cancellation is not None:
             raise cancellation
 
@@ -465,7 +491,7 @@ class LLM:
         active: _Attempt,
         status: CallStatus,
         error_kind: str | None,
-    ) -> None:
+    ) -> bool:
         elapsed = (
             0
             if active.started is None
@@ -521,21 +547,43 @@ class LLM:
                 trace_id=call.trace_id,
                 span_id=active.span_id,
             )
-        await self._ledger.finish(active.call_id, outcome, event=ledger_event)
+        for attempt in range(3):
+            try:
+                await self._ledger.finish(active.call_id, outcome, event=ledger_event)
+                break
+            except DatabaseError as error:
+                if attempt == 2:
+                    self._admission_stopped = True
+                    _logger.error(
+                        "模型调用结账失败，已停止准入。call_id=%s status=%s error_kind=%s cost=%s database_error=%s",
+                        active.call_id,
+                        outcome.status,
+                        outcome.error_kind,
+                        outcome.cost,
+                        type(error).__name__,
+                    )
+                    return False
+                await self._clock.sleep_until(self._clock.now() + timedelta(seconds=1))
         if response is not None and isinstance(self._provider, RecordingProvider):
             assert active.request is not None
             try:
                 self._provider.record(active.request, response)
             except Exception:
                 _logger.warning("模型回复录制失败，账本已结算。")
+        return True
 
-    def _release(self, call: _Call) -> None:
+    def _release(self, call: _Call, *, return_slot: bool = True) -> None:
         active = call.active
         assert active is not None
         if active.ticket is not None:
             self._circuit.release(active.ticket)
         call.active = None
-        self._slots.release()
+        if return_slot:
+            self._slots.release()
+
+    def _ensure_admission(self) -> None:
+        if self._admission_stopped:
+            raise LLMUnavailable("模型调用已暂停，请检查数据库记账状态。")
 
     async def _wait_to_retry(self, error: GatewayError, retries: int, deadline: datetime) -> None:
         now = self._clock.now()
@@ -545,7 +593,8 @@ class LLM:
             cap = min(policy.backoff_max_seconds, policy.backoff_base_seconds * 2**retries)
             delay = self._backoff.uniform(cap / 2, cap)
         remaining = max(0, (deadline - now).total_seconds())
-        await self._clock.sleep_until(now + timedelta(seconds=min(delay, remaining)))
+        async with self._clock.timeout_at(deadline):
+            await self._clock.sleep_until(now + timedelta(seconds=min(delay, remaining)))
 
 
 def _guided_messages(messages: Sequence[Message], output: type[BaseModel]) -> list[Message]:

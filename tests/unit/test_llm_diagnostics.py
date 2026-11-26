@@ -1,11 +1,16 @@
 import asyncio
 from dataclasses import replace
 from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from psycopg.errors import QueryCanceled
 
+from human.config import load_config
 from human.core.clock import RealClock
-from human.llm.diagnostics import _drain_workers, _failure_counts
+from human.llm.diagnostics import ProbeOutput, _drain_workers, _failure_counts, ping
+from human.llm.service import LLM
 from human.store.llm_ledger import CallMeasurement
 
 
@@ -73,3 +78,32 @@ async def test_diagnostics_waits_for_cancelled_workers_before_shutdown() -> None
                 await drain
             await clock.close()
     assert handle.done()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_failed", [False, True])
+async def test_diagnostic_retains_reply_when_settlement_measurement_is_unavailable(
+    monkeypatch, read_failed
+) -> None:
+    closed = []
+
+    class Client:
+        async def probe(self, **kwargs):
+            return SimpleNamespace(output=ProbeOutput(reply="已收到"))
+
+        async def read_measurements(self, traces):
+            if read_failed:
+                raise QueryCanceled()
+            return {}
+
+        async def close(self):
+            closed.append(True)
+
+    async def open_client(*args, **kwargs):
+        return Client()
+
+    monkeypatch.setattr(LLM, "open", open_client)
+    config = load_config(Path("config/rehearsal.toml"), read_dotenv=False)
+    output, measurement = await ping(config, "chat", None)
+    assert output.reply == "已收到" and measurement is None
+    assert closed == [True]
