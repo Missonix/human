@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from itertools import count
 from pathlib import Path
 from secrets import token_hex
+from shutil import copyfile
 from typing import Protocol
 
 import pytest
@@ -88,6 +89,7 @@ async def database_factory(
     active_database_tests: None,
 ) -> AsyncIterator[DatabaseFactory]:
     created: list[Config] = []
+    copyfile(Path(__file__).resolve().parents[1] / "config/llm.toml", tmp_path / "llm.toml")
 
     async def create(
         environment: Environment = Environment.SANDBOX,

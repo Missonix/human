@@ -2,7 +2,9 @@
 
 import os
 import tomllib
+from decimal import Decimal
 from pathlib import Path
+from typing import Annotated, Literal
 
 from pydantic import (
     AwareDatetime,
@@ -25,6 +27,8 @@ DEFAULT_CONFIG = _ROOT / "config/sandbox.toml"
 TEST_PREFIX = "human_test_"
 CREATING_SUFFIX = "__creating"
 _MAX_DATABASE_NAME_BYTES = 63 - len(CREATING_SUFFIX)
+_DEFAULT_LLM_FILE = Path("llm.toml")
+_OPENDESIGN_KEY = "OPENDESIGN_API_KEY"
 
 
 def _password_variable(environment: Environment) -> str:
@@ -67,14 +71,127 @@ class ChannelsConfig(_ConfigModel):
     qq: QQConfig = Field(default_factory=QQConfig)
 
 
-class Config(_ConfigModel):
+type Vendor = Literal["deepseek", "glm"]
+type Cost = Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
+type PositiveSeconds = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+
+
+class ProviderConfig(_ConfigModel):
+    base_url: str = Field(min_length=1)
+    max_concurrency: int = Field(ge=1)
+    request_timeout_seconds: PositiveSeconds
+
+
+class RetryConfig(_ConfigModel):
+    max_gateway_retries: int = Field(ge=0)
+    backoff_base_seconds: PositiveSeconds
+    backoff_max_seconds: PositiveSeconds
+
+    def model_post_init(self, __context: object) -> None:
+        if self.backoff_base_seconds > self.backoff_max_seconds:
+            raise ConfigError("LLM 退避初始时长不能大于最长时长。")
+
+
+class CircuitConfig(_ConfigModel):
+    failure_threshold: int = Field(ge=1)
+    cooldown_seconds: PositiveSeconds
+    cooldown_max_seconds: PositiveSeconds
+
+    def model_post_init(self, __context: object) -> None:
+        if self.cooldown_seconds > self.cooldown_max_seconds:
+            raise ConfigError("LLM 熔断初始冷却时长不能大于最长时长。")
+
+
+def _validate_budget_pair(soft: Decimal | None, hard: Decimal | None) -> None:
+    if soft is not None and hard is not None and soft > hard:
+        raise ConfigError("LLM 预算软上限不能大于硬上限。")
+
+
+class BudgetConfig(_ConfigModel):
+    daily_soft: Cost | None = None
+    daily_hard: Cost | None = None
+    monthly_soft: Cost | None = None
+    monthly_hard: Cost | None = None
+
+    def model_post_init(self, __context: object) -> None:
+        _validate_budget_pair(self.daily_soft, self.daily_hard)
+        _validate_budget_pair(self.monthly_soft, self.monthly_hard)
+
+
+class PayloadConfig(_ConfigModel):
+    retain_days: int = Field(ge=1)
+
+
+class EmbedderConfig(_ConfigModel):
+    dimension: int = Field(default=1024, ge=1)
+
+
+class ModelConfig(_ConfigModel):
+    vendor: Vendor
+    input_per_mtok: Cost
+    cached_input_per_mtok: Cost
+    output_per_mtok: Cost
+    max_output_tokens: int = Field(ge=1)
+    supports_images: bool
+
+
+class ModelChoice(_ConfigModel):
+    model: str = Field(min_length=1)
+    reasoning_effort: str = Field(min_length=1)
+
+
+class RouteConfig(ModelChoice):
+    fallback: ModelChoice | None = None
+    soft_limit_model: str | None = None
+    max_tokens: int = Field(ge=1)
+    deadline_seconds: PositiveSeconds
+    temperature: dict[Vendor, float] = Field(default_factory=dict)
+    daily_soft: Cost | None = None
+    daily_hard: Cost | None = None
+
+    def model_post_init(self, __context: object) -> None:
+        _validate_budget_pair(self.daily_soft, self.daily_hard)
+        maximum: dict[Vendor, int] = {"deepseek": 2, "glm": 1}
+        for vendor, temperature in self.temperature.items():
+            if not 0 <= temperature <= maximum[vendor]:
+                raise ConfigError("LLM 路由 temperature 必须在 DeepSeek 0–2、GLM 0–1 范围内。")
+
+
+class LLMConfig(_ConfigModel):
+    provider: ProviderConfig
+    retry: RetryConfig
+    circuit: CircuitConfig
+    budget: BudgetConfig = Field(default_factory=BudgetConfig)
+    payloads: PayloadConfig
+    embedder: EmbedderConfig = Field(default_factory=EmbedderConfig)
+    models: dict[str, ModelConfig] = Field(min_length=1)
+    routes: dict[str, RouteConfig] = Field(min_length=1)
+
+    def model_post_init(self, __context: object) -> None:
+        for name, route in self.routes.items():
+            choices = [route.model]
+            if route.fallback is not None:
+                choices.append(route.fallback.model)
+            if route.soft_limit_model is not None:
+                choices.append(route.soft_limit_model)
+            for choice in choices:
+                model = self.models.get(choice)
+                if model is None:
+                    raise ConfigError("LLM 路由引用了模型表中不存在的模型。")
+                if route.max_tokens > model.max_output_tokens:
+                    raise ConfigError("LLM 路由 max_tokens 超过了所用模型的输出上限。")
+                if name == "vision" and not model.supports_images:
+                    raise ConfigError("LLM vision 路由的模型必须支持图片。")
+
+
+class _EnvironmentConfig(_ConfigModel):
     environment: Environment
     character: str = Field(min_length=1)
     clock: ClockConfig
     random: RandomConfig = Field(default_factory=RandomConfig)
     database: DatabaseConfig
     channels: ChannelsConfig = Field(default_factory=ChannelsConfig)
-    _database_password: SecretStr | None = PrivateAttr(default=None)
+    llm_config: Path = _DEFAULT_LLM_FILE
 
     def model_post_init(self, __context: object) -> None:
         if self.clock.mode != self.environment.clock_mode:
@@ -92,10 +209,29 @@ class Config(_ConfigModel):
             if self.channels.qq.credential_dir is None:
                 raise ConfigError("开启 QQ 需要设置 channels.qq.credential_dir。")
 
+
+class Config(_EnvironmentConfig):
+    llm: LLMConfig
+    _database_password: SecretStr | None = PrivateAttr(default=None)
+    _read_dotenv: bool = PrivateAttr(default=False)
+
     def require_database_password(self) -> SecretStr:
         if self._database_password is None or not self._database_password.get_secret_value():
             raise ConfigError(f"缺少数据库密码，请设置 {_password_variable(self.environment)}。")
         return self._database_password
+
+    def require_opendesign_api_key(self) -> SecretStr:
+        process_key = os.environ.get(_OPENDESIGN_KEY)
+        key: SecretStr | None
+        if process_key is not None:
+            key = SecretStr(process_key)
+        elif self._read_dotenv:
+            key = _load_credentials(_OpenDesignCredentials, self._read_dotenv).OPENDESIGN_API_KEY
+        else:
+            key = None
+        if key is None or not key.get_secret_value():
+            raise ConfigError("缺少 OpenDesign 凭证，请设置 OPENDESIGN_API_KEY。")
+        return key
 
 
 class _SecretSettings(BaseSettings):
@@ -118,7 +254,11 @@ class _AdminCredentials(_SecretSettings):
     POSTGRES_PASSWORD: SecretStr | None = Field(default=None, exclude=True, repr=False)
 
 
-def validate_database_names(config: Config, *, for_test: bool = False) -> None:
+class _OpenDesignCredentials(_SecretSettings):
+    OPENDESIGN_API_KEY: SecretStr | None = Field(default=None, exclude=True, repr=False)
+
+
+def validate_database_names(config: _EnvironmentConfig, *, for_test: bool = False) -> None:
     database = config.database
     if (
         not database.name
@@ -149,15 +289,37 @@ def _load_credentials[Settings: _SecretSettings](
     try:
         return settings(env_file=_ROOT / ".env" if read_dotenv else None)
     except (ValueError, SettingsError, OSError):
-        raise ConfigError("无法加载数据库凭证，请检查环境变量和项目的本地配置。") from None
+        raise ConfigError("无法加载凭证，请检查环境变量和项目的本地配置。") from None
 
 
 def admin_password(*, read_dotenv: bool = True) -> SecretStr:
-    credentials = _load_credentials(_AdminCredentials, read_dotenv)
-    password = credentials.POSTGRES_PASSWORD
+    process_password = os.environ.get("POSTGRES_PASSWORD")
+    password = (
+        SecretStr(process_password)
+        if process_password is not None
+        else _load_credentials(_AdminCredentials, read_dotenv).POSTGRES_PASSWORD
+    )
     if password is None or not password.get_secret_value():
         raise ConfigError("缺少管理员凭证，请设置 POSTGRES_PASSWORD。")
     return password
+
+
+def _load_llm_config(path: Path) -> LLMConfig:
+    try:
+        with path.open("rb") as file:
+            data = tomllib.load(file, parse_float=Decimal)
+    except (OSError, ValueError):
+        raise ConfigError(
+            "无法读取 LLM TOML 配置，请检查 llm_config 或同目录下的 llm.toml。"
+        ) from None
+
+    try:
+        return LLMConfig.model_validate(data)
+    except ValidationError as exc:
+        details = exc.errors(include_input=False, include_context=False, include_url=False)
+        if any(error["type"] == "extra_forbidden" for error in details):
+            raise ConfigError("LLM 配置含有未知字段，请检查字段名。") from None
+        raise ConfigError("LLM 配置有缺失字段或无效值，请参考 config/llm.toml。") from None
 
 
 def load_config(
@@ -173,7 +335,7 @@ def load_config(
         ) from None
 
     try:
-        config = Config.model_validate(data)
+        environment = _EnvironmentConfig.model_validate(data)
     except ValidationError as exc:
         # Validation messages can contain the original TOML input, including accidental secrets.
         details = exc.errors(include_input=False, include_context=False, include_url=False)
@@ -181,7 +343,10 @@ def load_config(
             raise ConfigError("配置含有未知字段，请按 config 下的示例检查字段名。") from None
         raise ConfigError("配置有缺失字段或值的格式不正确，请参考 config 下的示例。") from None
 
-    validate_database_names(config, for_test=for_test)
+    validate_database_names(environment, for_test=for_test)
+    llm = _load_llm_config(path.absolute().parent / environment.llm_config)
+    config = Config(**environment.model_dump(), llm=llm)
+    config._read_dotenv = read_dotenv
     directory = config.channels.qq.credential_dir
     if directory is not None and not directory.is_absolute():
         qq = config.channels.qq.model_copy(

@@ -1,0 +1,140 @@
+[provider]
+base_url = "https://amr-link.open-design.ai/v1"
+max_concurrency = 3
+request_timeout_seconds = 60
+
+[retry]
+max_gateway_retries = 2
+backoff_base_seconds = 1
+backoff_max_seconds = 20
+
+[circuit]
+failure_threshold = 5
+cooldown_seconds = 60
+cooldown_max_seconds = 600
+
+[budget]
+# 金额单位为人民币，未设置表示不限。
+# daily_soft =
+# daily_hard =
+# monthly_soft =
+# monthly_hard =
+
+[payloads]
+retain_days = 30
+
+[embedder]
+dimension = 1024
+
+# 以下价格用于估算，每百万 token 的人民币价格。
+# DeepSeek 采用官方 Flash 空闲时段价格。
+[models."deepseek-v4-flash"]
+vendor = "deepseek"
+input_per_mtok = 1.0
+cached_input_per_mtok = 0.02
+output_per_mtok = 4.0
+max_output_tokens = 32768
+supports_images = false
+
+[models."deepseek-v4.1-flash"]
+vendor = "deepseek"
+input_per_mtok = 1.0
+cached_input_per_mtok = 0.02
+output_per_mtok = 4.0
+max_output_tokens = 131072
+supports_images = true
+
+[models."deepseek-v4.1-flash-eco"]
+vendor = "deepseek"
+input_per_mtok = 1.0
+cached_input_per_mtok = 0.02
+output_per_mtok = 4.0
+max_output_tokens = 131072
+supports_images = false
+
+[models."glm-5.3-flash"]
+vendor = "glm"
+input_per_mtok = 0.8
+cached_input_per_mtok = 0.23
+output_per_mtok = 2.8
+max_output_tokens = 32768
+supports_images = true
+
+[models."glm-5.3-flashx"]
+vendor = "glm"
+input_per_mtok = 2
+cached_input_per_mtok = 0.57
+output_per_mtok = 7
+max_output_tokens = 32768
+supports_images = true
+
+[models."glm-5.2"]
+vendor = "glm"
+input_per_mtok = 8
+cached_input_per_mtok = 2
+output_per_mtok = 28
+max_output_tokens = 32768
+supports_images = false
+
+[routes.chat]
+model = "deepseek-v4.1-flash"
+reasoning_effort = "none"
+fallback = { model = "glm-5.3-flash", reasoning_effort = "none" }
+max_tokens = 1024
+deadline_seconds = 90
+
+[routes.group_filter]
+model = "deepseek-v4.1-flash"
+reasoning_effort = "none"
+fallback = { model = "glm-5.3-flash", reasoning_effort = "none" }
+max_tokens = 256
+deadline_seconds = 30
+
+[routes.offense_check]
+model = "deepseek-v4.1-flash"
+reasoning_effort = "none"
+fallback = { model = "glm-5.3-flash", reasoning_effort = "none" }
+max_tokens = 256
+deadline_seconds = 30
+
+[routes.schedule]
+model = "deepseek-v4.1-flash"
+reasoning_effort = "low"
+fallback = { model = "glm-5.3-flash", reasoning_effort = "low" }
+max_tokens = 4096
+deadline_seconds = 180
+
+[routes.consolidate]
+model = "deepseek-v4.1-flash"
+reasoning_effort = "low"
+fallback = { model = "glm-5.3-flash", reasoning_effort = "low" }
+max_tokens = 4096
+deadline_seconds = 180
+
+[routes.digest]
+model = "deepseek-v4.1-flash"
+reasoning_effort = "none"
+fallback = { model = "glm-5.3-flash", reasoning_effort = "none" }
+max_tokens = 2048
+deadline_seconds = 120
+
+[routes.life_detail]
+model = "deepseek-v4.1-flash"
+reasoning_effort = "none"
+fallback = { model = "glm-5.3-flash", reasoning_effort = "none" }
+max_tokens = 1024
+deadline_seconds = 60
+
+[routes.browse]
+model = "deepseek-v4.1-flash"
+reasoning_effort = "none"
+fallback = { model = "glm-5.3-flash", reasoning_effort = "none" }
+max_tokens = 1024
+deadline_seconds = 60
+
+[routes.vision]
+model = "deepseek-v4.1-flash"
+reasoning_effort = "none"
+fallback = { model = "glm-5.3-flash", reasoning_effort = "none" }
+max_tokens = 512
+deadline_seconds = 60
