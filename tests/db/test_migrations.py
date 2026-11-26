@@ -45,6 +45,52 @@ async def test_migration_creates_schema_and_rerun_preserves_ledger(empty_databas
 
 
 @pytest.mark.asyncio
+async def test_llm_migration_preserves_v1_call_and_supports_abandoned(
+    empty_database: Config, tmp_path: Path
+) -> None:
+    migrations = files("human").joinpath("store", "migrations")
+    (tmp_path / "0001_init.sql").write_bytes(migrations.joinpath("0001_init.sql").read_bytes())
+    character_id, legacy_id, fresh_id = uuid4(), uuid4(), uuid4()
+    async with connect(empty_database) as conn:
+        assert await migrate(conn, directory=tmp_path) == (1,)
+        await conn.execute(
+            "INSERT INTO public.characters (id, slug, display_name) VALUES (%s, 'test', '测试')",
+            (character_id,),
+        )
+        await conn.execute(
+            """
+            INSERT INTO public.llm_calls (
+                call_id, character_id, trace_id, span_id, route, provider, model,
+                status, started_at, world_time, cost, currency
+            ) VALUES (%s, %s, 'trace', 'span', 'chat', 'opendesign', 'legacy',
+                      'ok', now(), now(), 1.5, 'CNY')
+            """,
+            (legacy_id, character_id),
+        )
+        assert await migrate(conn) == (2,)
+        assert await (
+            await conn.execute(
+                "SELECT status, cost, reserved_cost, finish_reason, cost_source "
+                "FROM public.llm_calls WHERE call_id = %s",
+                (legacy_id,),
+            )
+        ).fetchone() == ("ok", 1.5, None, None, None)
+        assert await (
+            await conn.execute(
+                """
+                INSERT INTO public.llm_calls (
+                    call_id, character_id, trace_id, span_id, route, provider, model,
+                    status, world_time, reserved_cost
+                ) VALUES (%s, %s, 'trace', 'span', 'chat', 'opendesign', 'new',
+                          'abandoned', now(), 0.05)
+                RETURNING started_at = world_time, status
+                """,
+                (fresh_id, character_id),
+            )
+        ).fetchone() == (True, "abandoned")
+
+
+@pytest.mark.asyncio
 async def test_concurrent_migrations_apply_once(empty_database: Config, tmp_path: Path) -> None:
     (tmp_path / "0001_init.sql").write_text("CREATE TABLE public.new_table (id integer);")
     async with connect(empty_database) as first, connect(empty_database) as second:
