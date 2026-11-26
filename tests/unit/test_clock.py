@@ -885,6 +885,37 @@ async def test_real_clock_finishes_work_that_completes_before_deadline_cancellat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("body_suspends", [False, True])
+async def test_real_clock_eager_factory_cannot_interrupt_before_timeout_body_starts(
+    body_suspends: bool,
+) -> None:
+    deadline = at(1)
+    times = iter((START, deadline))
+    clock = RealClock(time_source=lambda: next(times, deadline))
+    loop = asyncio.get_running_loop()
+    previous_factory = loop.get_task_factory()
+    completed = timed_out = False
+    try:
+        loop.set_task_factory(asyncio.eager_task_factory)
+        try:
+            async with clock.timeout_at(deadline):
+                if body_suspends:
+                    await asyncio.sleep(0)
+                completed = True
+        except TimeoutError:
+            timed_out = True
+        # Python 3.12 uncancel() alone cannot retract an undelivered cancellation.
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            pytest.fail("取消泄漏到了截止块结束后的 await")
+        assert (completed, timed_out) == (not body_suspends, body_suspends)
+    finally:
+        loop.set_task_factory(previous_factory)
+        await clock.close()
+
+
+@pytest.mark.asyncio
 async def test_sim_clock_deadline_at_sleep_wake_precedes_work() -> None:
     async with driving() as clock:
         deadline = at(60)
@@ -916,16 +947,22 @@ async def test_clock_participant_cannot_cancel_itself_through_its_handle() -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["real", "sim"])
 @pytest.mark.parametrize("cleanup_io", [False, True])
-async def test_sim_clock_close_forbids_clock_waits_but_allows_cleanup_io(cleanup_io: bool) -> None:
+async def test_clock_close_forbids_clock_waits_but_allows_cleanup_io(
+    mode: str, cleanup_io: bool, caplog: pytest.LogCaptureFixture
+) -> None:
     async def scenario() -> None:
-        clock = SimClock(START)
-        await clock.advance(timedelta(0))
+        clock = RealClock() if mode == "real" else SimClock(START)
+        if isinstance(clock, SimClock):
+            await clock.advance(timedelta(0))
         stopped = clock.event()
+        started = asyncio.Event()
         cleaned: list[str] = []
 
         async def resident() -> None:
             try:
+                started.set()
                 await stopped.wait()
             finally:
                 if cleanup_io:
@@ -935,14 +972,62 @@ async def test_sim_clock_close_forbids_clock_waits_but_allows_cleanup_io(cleanup
                 cleaned.append("resident")
 
         task = clock.spawn(resident(), name="resident-cleanup")
-        await clock.advance(timedelta(0))
+        await started.wait()
         if cleanup_io:
             await clock.close()
         else:
             with pytest.raises(RuntimeError, match="resident-cleanup.*sleep_until"):
                 await clock.close()
+            if mode == "real":
+                assert any("resident-cleanup" in record.getMessage() for record in caplog.records)
         assert task.done()
         assert cleaned == (["resident"] if cleanup_io else [])
+
+    await asyncio.wait_for(scenario(), timeout=0.5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["real", "sim"])
+async def test_clock_close_retry_waits_without_interrupting_cleanup(mode: str) -> None:
+    async def scenario() -> None:
+        clock = RealClock() if mode == "real" else SimClock(START, idle_timeout=0.03)
+        if isinstance(clock, SimClock):
+            await clock.advance(timedelta(0))
+        stop = clock.event()
+        started = asyncio.Event()
+        cleaning = asyncio.Event()
+        release = asyncio.Event()
+        cleaned = asyncio.Event()
+
+        async def resident() -> None:
+            try:
+                started.set()
+                await stop.wait()
+            finally:
+                cleaning.set()
+                await release.wait()
+                cleaned.set()
+
+        async def finish_cleanup() -> None:
+            await asyncio.sleep(0)
+            release.set()
+
+        task = clock.spawn(resident(), name="resident-retry")
+        await started.wait()
+        with pytest.raises(TimeoutError, match="resident-retry"):
+            if isinstance(clock, SimClock):
+                await clock.close()
+            else:
+                await clock.close(timeout=0.01)
+        assert cleaning.is_set()
+        assert not cleaned.is_set()
+        finisher = asyncio.create_task(finish_cleanup())
+        try:
+            await clock.close()
+            assert task.done()
+            assert cleaned.is_set()
+        finally:
+            await finisher
 
     await asyncio.wait_for(scenario(), timeout=0.5)
 

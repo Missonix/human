@@ -7,7 +7,6 @@ from asyncio import (
     Event,
     Future,
     Task,
-    create_task,
     current_task,
     get_running_loop,
     sleep,
@@ -156,6 +155,7 @@ class _ClockBase:
         self._tasks: set[Task[object]] = set()
         self._unobserved: dict[Task[object], BaseException] = {}
         self._no_park: dict[Task[object], list[str]] = {}
+        self._close_wait_errors: dict[Task[object], RuntimeError] = {}
         self._closed = False
 
     def now(self) -> datetime:
@@ -234,7 +234,10 @@ class _ClockBase:
         if self._closed:
             caller = _caller()
             name = caller.get_name() if caller is not None else "事件循环回调"
-            raise RuntimeError(f"时钟正在关闭，任务 {name} 不能进入等待点 {operation}。")
+            error = RuntimeError(f"时钟正在关闭，任务 {name} 不能进入等待点 {operation}。")
+            if caller is not None and caller in self._tasks:
+                self._close_wait_errors.setdefault(caller, error)
+            raise error
         task = self._participant(operation)
         reasons = self._no_park.get(task)
         if reasons:
@@ -277,12 +280,14 @@ class _ClockBase:
         if deadline <= self.now():
             raise TimeoutError
 
+        active = True
         fired = False
         previous_cancels = owner.cancelling()
 
         def expire() -> None:
             nonlocal fired
-            fired = self._cancel(owner)
+            if active:
+                fired = self._cancel(owner)
 
         disarm = self._set_deadline(deadline, expire)
         try:
@@ -296,6 +301,7 @@ class _ClockBase:
             if own_cancellation:
                 raise TimeoutError
         finally:
+            active = False
             disarm()
             if fired:
                 owner.uncancel()
@@ -315,15 +321,26 @@ class _ClockBase:
     async def _close_tasks(self, limit: float | None) -> None:
         if _caller() in self._tasks:
             raise RuntimeError("参与者不能关闭自己的时钟")
-        self._closed = True
         tasks = tuple(self._tasks)
-        for task in tasks:
-            self._cancel(task)
+        if not self._closed:
+            self._closed = True
+            for task in tasks:
+                self._cancel(task)
         if tasks:
             _, pending = await wait(tasks, timeout=limit)
             if pending:
                 names = "、".join(sorted(task.get_name() for task in pending))
                 raise TimeoutError(f"关闭时钟超时，仍未结束的任务：{names}。")
+
+    def _raise_close_failures(self, failures: list[BaseException], message: str) -> None:
+        for error in self._close_wait_errors.values():
+            if not any(error is failure for failure in failures):
+                failures.append(error)
+        self._close_wait_errors.clear()
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise BaseExceptionGroup(message, failures)
 
 
 class RealClock(_ClockBase):
@@ -355,6 +372,7 @@ class RealClock(_ClockBase):
             if self._closed:
                 for task in tuple(self._unobserved):
                     self._joiners_drained(task)
+        self._raise_close_failures([], "真实时钟收尾失败")
 
     def now(self) -> datetime:
         if self._time_source is None:
@@ -374,7 +392,7 @@ class RealClock(_ClockBase):
             await self._sleep(when)
             action()
 
-        return create_task(alarm()).cancel
+        return Task(alarm(), loop=get_running_loop(), eager_start=False).cancel
 
 
 @dataclass(order=True, slots=True)
@@ -535,10 +553,7 @@ class SimClock(_ClockBase):
         self._unobserved.clear()
         if self._violation is not None:
             failures.insert(0, RuntimeError(self._violation))
-        if len(failures) == 1:
-            raise failures[0]
-        if failures:
-            raise BaseExceptionGroup("模拟时钟收尾失败", failures)
+        self._raise_close_failures(failures, "模拟时钟收尾失败")
 
 
 def _describe(task: Task[object]) -> str:
