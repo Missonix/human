@@ -1,5 +1,6 @@
 import asyncio
 import json
+from base64 import encodebytes
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -214,6 +215,33 @@ async def test_reply_only_data_image_is_not_restored_and_follows_normal_repair(
             "error",
         ]
         assert data_url not in path.read_text()
+    finally:
+        await replay.close()
+        await clock.close()
+
+
+@pytest.mark.asyncio
+async def test_replay_finds_recorded_repair_after_large_image_field_is_digested(
+    settings, tmp_path
+) -> None:
+    folded = encodebytes(b"a" * 40_000).decode()
+    first = Response(json.dumps({"notes": f"data:image/png;base64,{folded}"}), "stop")
+    path = tmp_path / "folded-image.json"
+    clock = RealClock()
+    recorder = RecordingProvider(FakeProvider(clock, [first, OK]), path)
+    online = LLM(settings, clock, Rng(5), recorder, cast(LLMLedger, MemoryLedger()))
+    try:
+        original = await online.call(route="vision", messages=MESSAGES, output=Output)
+        assert "[image field sha256=" in path.read_text()
+        assert "data:image/" not in path.read_text()
+    finally:
+        await online.close()
+
+    replay = LLM(settings, clock, Rng(5), ReplayProvider(path), cast(LLMLedger, MemoryLedger()))
+    try:
+        repeated = await replay.call(route="vision", messages=MESSAGES, output=Output)
+        assert repeated.output == original.output
+        assert len(repeated.call_ids) == len(original.call_ids) == 2
     finally:
         await replay.close()
         await clock.close()

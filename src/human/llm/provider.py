@@ -554,6 +554,7 @@ def _cassette_key(request: Request) -> str:
             and (
                 "[image sha256=" in previous_content
                 or "[image reference_sha256=" in previous_content
+                or "[image field sha256=" in previous_content
             )
             and repair["role"] == "user"
             and isinstance(repair_content, str)
