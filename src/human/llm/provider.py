@@ -52,6 +52,7 @@ _inline_image = compile_pattern(
 _escaped_slash = compile_pattern(r"\\+/")
 _inline_image_start = compile_pattern(r"data:image\\*/", IGNORECASE)
 _image_field_limit = 32 * 1024
+_remote_reference_limit = 4096
 _image_entities = {"&": "amp;", "<": "lt;", ">": "gt;", '"': "quot;", "'": "#39;"}
 
 
@@ -127,14 +128,6 @@ def _image_summary(url: str) -> str:
     return f"[image reference_sha256={str(metadata['reference_sha256'])[:12]} reference_bytes={reference_bytes}]"
 
 
-def _reference_summary(url: str) -> str:
-    summary = _image_summary(url)
-    if summary.startswith("[image sha256="):
-        # The exact URI distinguishes equal image bytes encoded with different MIME types.
-        return f"{summary[:-1]} reference_sha256={sha256(url.encode()).hexdigest()}]"
-    return summary
-
-
 def _image_references(messages: Sequence[Message], secret: str = "") -> dict[str, str]:
     urls = {
         part["image_url"]["url"]
@@ -145,14 +138,12 @@ def _image_references(messages: Sequence[Message], secret: str = "") -> dict[str
     }
     references: dict[str, str] = {}
     for url in urls:
-        if not url:
+        if not url[:8].lower().startswith(("http://", "https://")):
             continue
-        summary = _reference_summary(url)
         sent = url.replace(secret, "[redacted]") if secret else url
-        references[url] = summary
+        references[url] = _image_summary(url)
         if sent != url:
-            # An alias produced by credential redaction must not restore the secret.
-            references[sent] = _reference_summary(sent)
+            references[sent] = _image_summary(sent)
     return dict(sorted(references.items(), key=lambda item: (-len(item[0]), item[0])))
 
 
@@ -171,31 +162,23 @@ def _reference_char_pattern(character: str) -> str:
 
 
 def _without_image_text(value: str, references: Mapping[str, str]) -> str:
-    # Structured image parts are digested separately. In free text, only complete
-    # references sent in this request are replaced, including mixed encodings.
-    # Unsent lookalikes and percent-reencoded links signed again elsewhere stay
-    # unchanged. A truncated echo can retain a partial signature.
+    # Structured image parts are digested separately. In free text, use tolerant
+    # matching for sent HTTP(S) references up to 4096 characters. Longer remote
+    # references have only raw and JSON slash-escaped spellings matched. Inline
+    # data uses the syntax match and whole-field bound below. Unsent lookalikes and
+    # re-signed links stay unchanged. A truncated echo can retain a partial signature.
     original = value
     for reference, summary in references.items():
-        if len(reference) > _image_field_limit:
-            value = value.replace(reference, summary)
-            if len(reference) <= len(value) and _inline_image_start.match(reference):
-                # Compare syntactically complete inline echoes with the sent URI,
-                # avoiding a per-byte regex expansion for large slash-escaped images.
-                value = _inline_image.sub(
-                    lambda match: (
-                        summary
-                        if _escaped_slash.sub("/", match.group()) == reference
-                        else match.group()
-                    ),
-                    value,
-                )
-            prefix = "".join(map(_reference_char_pattern, reference[:16]))
-            if not compile_pattern(prefix).search(value):
-                continue
-        if len(reference) <= len(value):
+        if len(reference) > len(value) or not reference[:8].lower().startswith(
+            ("http://", "https://")
+        ):
+            continue
+        if len(reference) <= _remote_reference_limit:
             pattern = "".join(map(_reference_char_pattern, reference))
-            value = compile_pattern(pattern).sub(summary, value)
+        else:
+            slash_escaped = reference.replace("/", r"\/")
+            pattern = f"(?:{escape(reference)}|{escape(slash_escaped)})"
+        value = compile_pattern(pattern).sub(summary, value)
 
     # Bound fields containing inline data URLs even if a folded base64 run cannot
     # be consumed by the inline syntax matcher. Hash the entire original field.

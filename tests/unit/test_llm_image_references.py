@@ -5,6 +5,7 @@ from base64 import b64encode, encodebytes
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+from time import perf_counter
 from urllib.parse import quote
 
 import httpx
@@ -69,25 +70,32 @@ def _percent(text: str) -> str:
     return quote(text, safe=":/?&=()")
 
 
-_FORMS = [
-    ("raw", _REFERENCE),
-    ("escaped-slash", _REFERENCE.replace("/", r"\/")),
-    ("go", _go(_REFERENCE)),
-    ("uppercase-hex", _go(_REFERENCE).replace(r"\u003c", r"\u003C").replace(r"\u003e", r"\u003E")),
-    ("unicode", json.dumps(_REFERENCE)[1:-1]),
-    ("php", _php(_REFERENCE)),
-    ("go-and-slash", _go(_REFERENCE).replace("/", r"\/")),
-    ("nested-go", _nest(_go(_REFERENCE))),
-    ("nested-php", _nest(_php(_REFERENCE))),
-    ("html", html.escape(_REFERENCE, quote=False)),
-    ("percent", _percent(_REFERENCE)),
-    (
-        "lowercase-percent",
-        re.sub(r"%[0-9A-F]{2}", lambda match: match.group().lower(), _percent(_REFERENCE)),
-    ),
-    ("percent-entire-url", quote(_REFERENCE, safe="")),
-    ("percent-and-go", _go(_percent(_REFERENCE))),
-]
+def _forms(reference: str) -> list[tuple[str, str]]:
+    return [
+        ("raw", reference),
+        ("escaped-slash", reference.replace("/", r"\/")),
+        ("go", _go(reference)),
+        (
+            "uppercase-hex",
+            _go(reference).replace(r"\u003c", r"\u003C").replace(r"\u003e", r"\u003E"),
+        ),
+        ("unicode", json.dumps(reference)[1:-1]),
+        ("php", _php(reference)),
+        ("go-and-slash", _go(reference).replace("/", r"\/")),
+        ("nested-go", _nest(_go(reference))),
+        ("nested-php", _nest(_php(reference))),
+        ("html", html.escape(reference, quote=False)),
+        ("percent", _percent(reference)),
+        (
+            "lowercase-percent",
+            re.sub(r"%[0-9A-F]{2}", lambda match: match.group().lower(), _percent(reference)),
+        ),
+        ("percent-entire-url", quote(reference, safe="")),
+        ("percent-and-go", _go(_percent(reference))),
+    ]
+
+
+_FORMS = _forms(_REFERENCE)
 
 
 @pytest.mark.asyncio
@@ -165,37 +173,68 @@ def test_uses_longest_exact_reference_and_does_not_fold_url_case() -> None:
     )
 
 
-@pytest.mark.parametrize("folded", [False, True], ids=["continuous", "folded"])
-def test_large_inline_image_storage_is_bounded(folded: bool) -> None:
-    data = b"x" * 96_000 + b"unique image tail"
-    encoded = (encodebytes(data) if folded else b64encode(data)).decode()
-    original = f"data:image/png;base64,{encoded}"
-    stored = Response(original, "stop").stored_body()["choices"][0]["message"]["content"]
-    if folded:
+@pytest.mark.parametrize("style", ["continuous", "folded", "slash-escaped"])
+def test_large_sent_inline_image_storage_is_bounded(style: str, monkeypatch) -> None:
+    tail = b"unique image tail"
+    data = b"x" * (500 * 1024 - len(tail)) + tail
+    reference = f"data:image/png;base64,{b64encode(data).decode()}"
+    if style == "folded":
+        original = f"data:image/png;base64,{encodebytes(data).decode()}"
+    elif style == "slash-escaped":
+        original = reference.replace("/", r"\/", 1)
+    else:
+        original = reference
+
+    def unexpected_pattern(pattern: str):
+        pytest.fail("data URL 不应编译引用正则")
+
+    monkeypatch.setattr(provider_module, "compile_pattern", unexpected_pattern)
+    request = _request(reference)
+    started = perf_counter()
+    stored = Response(original, "stop").stored_body(request)["choices"][0]["message"]["content"]
+    elapsed = perf_counter() - started
+    assert elapsed < 0.5, f"{style}: {elapsed:.3f} 秒"
+    if style == "folded":
         raw = original.encode()
         assert stored == f"[image field sha256={sha256(raw).hexdigest()} bytes={len(raw)}]"
     else:
         assert stored == f"[image sha256={sha256(data).hexdigest()[:12]} bytes={len(data)}]"
     assert len(stored.encode()) < 32 * 1024
-    assert encoded.splitlines()[-1][-16:] not in stored
+    assert original.splitlines()[-1][-16:] not in stored
 
 
-def test_large_slash_escaped_sent_image_uses_exact_inline_fast_path(monkeypatch) -> None:
-    data = b"x" * 60_000
-    reference = f"data:image/png;base64,{b64encode(data).decode()}"
-    original = reference.replace("/", r"\/", 1)
-    compile_pattern = provider_module.compile_pattern
+def _sized_reference(length: int) -> str:
+    prefix, query = _REFERENCE.split("?", 1)
+    return prefix + "x" * (length - len(_REFERENCE)) + "?" + query
 
-    def bounded_pattern(pattern: str):
-        assert len(pattern) < 1024, "不能为大图回显展开整张图的正则"
-        return compile_pattern(pattern)
 
-    monkeypatch.setattr(provider_module, "compile_pattern", bounded_pattern)
+def test_remote_link_at_length_limit_handles_all_echo_forms_promptly() -> None:
+    reference = _sized_reference(4096)
+    request = _request(reference)
+    forms = _forms(reference)
+    expected = _reference_summary(reference)
+    re.purge()
+    started = perf_counter()
+    for variant, echoed in forms:
+        stored = Response(echoed, "stop").stored_body(request)
+        assert stored["choices"][0]["message"]["content"] == expected, variant
+    elapsed = perf_counter() - started
+    assert elapsed < 0.5, f"14 种回显合计 {elapsed:.3f} 秒"
+
+
+def test_remote_link_over_length_limit_uses_only_two_literal_spellings(monkeypatch) -> None:
+    reference = _sized_reference(4097)
+    slash_escaped = reference.replace("/", r"\/")
+    go_escaped = _go(reference)
+    summary = _reference_summary(reference)
+
+    def unexpected_character_pattern(character: str):
+        pytest.fail("超长链接不应展开逐字符正则")
+
+    monkeypatch.setattr(provider_module, "_reference_char_pattern", unexpected_character_pattern)
+    original = f"{reference}\n{slash_escaped}\n{go_escaped}"
     stored = Response(original, "stop").stored_body(_request(reference))
-    assert stored["choices"][0]["message"]["content"] == (
-        f"[image sha256={sha256(data).hexdigest()[:12]} bytes={len(data)} "
-        f"reference_sha256={sha256(reference.encode()).hexdigest()}]"
-    )
+    assert stored["choices"][0]["message"]["content"] == f"{summary}\n{summary}\n{go_escaped}"
 
 
 @pytest.mark.asyncio

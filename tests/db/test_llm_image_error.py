@@ -83,8 +83,7 @@ async def test_gateway_error_stores_only_image_digests(sandbox_database: Config)
         "body": {
             "error": {
                 "message": (
-                    f"Invalid image [image sha256={sha256(image).hexdigest()[:12]} bytes={len(image)} "
-                    f"reference_sha256={sha256(url.encode()).hexdigest()}] at "
+                    f"Invalid image [image sha256={sha256(image).hexdigest()[:12]} bytes={len(image)}] at "
                     f"[image reference_sha256={sha256(external.encode()).hexdigest()[:12]} "
                     f"reference_bytes={len(external.encode())}]"
                 ),
