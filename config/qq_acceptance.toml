@@ -1,0 +1,15 @@
+environment = "qq_acceptance"
+character = "jiang-haiyi"
+
+[clock]
+mode = "real"
+
+[database]
+host = "127.0.0.1"
+port = 55432
+name = "human_qq_acceptance"
+user = "human_qq_acceptance"
+
+[channels.qq]
+enabled = true
+credential_dir = "../var/qq/qq_acceptance"

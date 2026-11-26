@@ -1,0 +1,15 @@
+environment = "production"
+character = "jiang-haiyi"
+
+[clock]
+mode = "real"
+
+[database]
+host = "127.0.0.1"
+port = 55432
+name = "human_production"
+user = "human_production"
+
+[channels.qq]
+enabled = true
+credential_dir = "../var/qq/production"

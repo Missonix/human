@@ -1,0 +1,147 @@
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from itertools import count
+from pathlib import Path
+from secrets import token_hex
+from typing import Protocol
+
+import pytest
+import pytest_asyncio
+from psycopg import sql
+
+from human.config import Config, DatabaseConfig, load_config
+from human.core.environment import ClockMode, Environment
+from human.core.errors import DatabaseUnavailable
+from human.store.db import connect_admin
+from human.store.provision import TEST_PREFIX, TEST_SUITE_LOCK, create_database
+
+_LAYERS = {"unit", "db", "scenario", "live"}
+_SIM_START = "2026-11-26T08:00:00+08:00"
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    tests = Path(__file__).parent
+    for item in items:
+        layer = item.path.relative_to(tests).parts[0]
+        if layer in _LAYERS:
+            item.add_marker(getattr(pytest.mark, layer))
+
+
+@dataclass(frozen=True)
+class TestDatabase:
+    path: Path
+    config: Config
+
+
+class DatabaseFactory(Protocol):
+    async def __call__(
+        self, environment: Environment = Environment.SANDBOX, *, initialize: bool = True
+    ) -> TestDatabase: ...
+
+
+@pytest.fixture(scope="session")
+def test_database_suffix() -> str:
+    return token_hex(12)
+
+
+@pytest.fixture(scope="session")
+def test_database_numbers() -> count:
+    return count()
+
+
+def _check_test_names(config: Config) -> None:
+    assert config.database.name.startswith(TEST_PREFIX), "测试库名必须以 human_test_ 开头"
+    assert config.database.user.startswith(TEST_PREFIX), "测试账号必须以 human_test_ 开头"
+
+
+@pytest_asyncio.fixture(scope="session", loop_scope="session")
+async def active_database_tests() -> AsyncIterator[None]:
+    maintenance = DatabaseConfig(
+        host="127.0.0.1",
+        port=55432,
+        name=f"{TEST_PREFIX}maintenance",
+        user=f"{TEST_PREFIX}maintenance",
+    )
+    try:
+        async with connect_admin(maintenance) as admin:
+            await admin.execute("SELECT pg_catalog.pg_advisory_lock_shared(%s)", (TEST_SUITE_LOCK,))
+            yield
+    except DatabaseUnavailable as error:
+        pytest.fail(str(error), pytrace=False)
+
+
+@pytest_asyncio.fixture
+async def database_factory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    test_database_suffix: str,
+    test_database_numbers: count,
+    active_database_tests: None,
+) -> AsyncIterator[DatabaseFactory]:
+    created: list[Config] = []
+
+    async def create(
+        environment: Environment = Environment.SANDBOX, *, initialize: bool = True
+    ) -> TestDatabase:
+        name = f"{TEST_PREFIX}{test_database_suffix}_{next(test_database_numbers)}"
+        password = token_hex(24)
+        monkeypatch.setenv(f"HUMAN_DB_PASSWORD_{environment.value.upper()}", password)
+        path = tmp_path / f"{name}.toml"
+        start = f'start = "{_SIM_START}"\n' if environment.clock_mode == ClockMode.SIM else ""
+        path.write_text(
+            f'environment = "{environment.value}"\n'
+            'character = "jiang-haiyi"\n'
+            f'[clock]\nmode = "{environment.clock_mode.value}"\n{start}'
+            f'[database]\nhost = "127.0.0.1"\nport = 55432\nname = "{name}"\nuser = "{name}"\n',
+            encoding="utf-8",
+        )
+        config = load_config(path, read_dotenv=False)
+        _check_test_names(config)
+        ident = sql.Identifier(name)
+        try:
+            created.append(config)
+            if not initialize:
+                async with connect_admin(config.database) as admin:
+                    verifier = admin.pgconn.encrypt_password(
+                        password.encode(), name.encode(), b"scram-sha-256"
+                    ).decode()
+                    await admin.execute(
+                        sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+                            ident, sql.Literal(verifier)
+                        )
+                    )
+                    await admin.execute(sql.SQL("CREATE DATABASE {} OWNER {}").format(ident, ident))
+                    await admin.execute(
+                        sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC").format(ident)
+                    )
+            else:
+                await create_database(
+                    config, confirm_production=environment == Environment.PRODUCTION
+                )
+        except DatabaseUnavailable as error:
+            pytest.fail(str(error), pytrace=False)
+        return TestDatabase(path, config)
+
+    yield create
+
+    for config in reversed(created):
+        _check_test_names(config)
+        async with connect_admin(config.database) as admin:
+            await admin.execute(
+                sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
+                    sql.Identifier(config.database.name)
+                )
+            )
+            await admin.execute(
+                sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(config.database.user))
+            )
+
+
+@pytest_asyncio.fixture
+async def empty_database(database_factory: DatabaseFactory) -> Config:
+    return (await database_factory(initialize=False)).config
+
+
+@pytest_asyncio.fixture
+async def sandbox_database(database_factory: DatabaseFactory) -> Config:
+    return (await database_factory()).config

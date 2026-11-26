@@ -1,0 +1,14 @@
+environment = "rehearsal"
+character = "jiang-haiyi"
+
+[clock]
+mode = "real"
+
+[database]
+host = "127.0.0.1"
+port = 55432
+name = "human_rehearsal"
+user = "human_rehearsal"
+
+[channels.qq]
+enabled = false
