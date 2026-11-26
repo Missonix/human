@@ -5,6 +5,8 @@ description = "姜海怡的生活模拟"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "httpx>=0.29.0",
+    "openai>=3.60.0",
     "psycopg[binary,pool]>=3.3.9",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.3",

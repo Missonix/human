@@ -4,3 +4,8 @@ from enum import StrEnum
 class EventType(StrEnum):
     DB_CREATED = "system.db_created"
     MIGRATED = "system.migrated"
+    LLM_CIRCUIT_OPENED = "llm.circuit_opened"
+    LLM_CIRCUIT_CLOSED = "llm.circuit_closed"
+    LLM_BUDGET_SOFT = "llm.budget_soft"
+    LLM_BUDGET_HARD = "llm.budget_hard"
+    LLM_BUDGET_CLEARED = "llm.budget_cleared"
