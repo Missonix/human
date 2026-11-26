@@ -45,6 +45,7 @@ from human.llm.provider import (
 )
 from human.store.llm_ledger import (
     BudgetState,
+    CallMeasurement,
     CallOutcome,
     CallRequest,
     CallStatus,
@@ -148,6 +149,9 @@ class LLM:
 
     async def budget_state(self, route: str | None = None) -> BudgetState:
         return await self._ledger.budget_state(route)
+
+    async def read_measurements(self, traces: Sequence[str]) -> dict[str, CallMeasurement]:
+        return await self._ledger.read_measurements(traces)
 
     async def call[Output: BaseModel](
         self,

@@ -1,21 +1,19 @@
 """Shared prompts and per-request measurements for humanctl llm."""
 
-from collections.abc import Sequence
-from dataclasses import dataclass
-from decimal import Decimal
+from asyncio import CancelledError
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from math import ceil
-from typing import cast
 
 from pydantic import BaseModel, ConfigDict
 
 from human.config import Config
-from human.core.clock import RealClock
+from human.core.clock import RealClock, TaskHandle
 from human.core.errors import LLMFailure
 from human.core.ids import new_trace_id
 from human.llm.provider import Message
 from human.llm.service import LLM
-from human.store.db import connect
-from human.store.llm_ledger import calculate_cost
+from human.store.llm_ledger import CallMeasurement
 
 
 class ProbeOutput(BaseModel):
@@ -23,49 +21,13 @@ class ProbeOutput(BaseModel):
     reply: str
 
 
-@dataclass(frozen=True)
-class Measurement:
-    model: str
-    latency_ms: int
-    input_tokens: int
-    cached_tokens: int
-    output_tokens: int
-    reasoning_tokens: int
-    finish_reason: str | None
-    estimated_cost: Decimal
-
-
 def probe_messages(prompt: str) -> list[Message]:
     return [{"role": "user", "content": prompt}]
 
 
-async def read_measurements(config: Config, traces: Sequence[str]) -> dict[str, Measurement]:
-    async with connect(config) as conn:
-        rows = await (
-            await conn.execute(
-                """
-                SELECT trace_id, model, latency_ms, COALESCE(input_tokens, 0),
-                       COALESCE(cached_tokens, 0), COALESCE(output_tokens, 0),
-                       COALESCE(reasoning_tokens, 0), finish_reason
-                FROM public.llm_calls
-                WHERE trace_id = ANY(%s) AND finished_at IS NOT NULL
-                """,
-                (list(traces),),
-            )
-        ).fetchall()
-    result: dict[str, Measurement] = {}
-    for row in rows:
-        trace, model, latency, inputs, cached, outputs, reasoning, reason = cast(
-            tuple[str, str, int, int, int, int, int, str | None], row
-        )
-        cost, _ = calculate_cost(inputs, cached, outputs, None, config.llm.models[model])
-        result[trace] = Measurement(
-            model, latency, inputs, cached, outputs, reasoning, reason, cost
-        )
-    return result
-
-
-async def ping(config: Config, route: str, model: str | None) -> tuple[ProbeOutput, Measurement]:
+async def ping(
+    config: Config, route: str, model: str | None
+) -> tuple[ProbeOutput, CallMeasurement]:
     clock = RealClock()
     llm = await LLM.open(config, clock)
     try:
@@ -77,7 +39,7 @@ async def ping(config: Config, route: str, model: str | None) -> tuple[ProbeOutp
             messages=probe_messages("请用一句简短的中文问候。"),
             output=ProbeOutput,
         )
-        measurements = await read_measurements(config, [trace])
+        measurements = await llm.read_measurements([trace])
         return result.output, measurements[trace]
     finally:
         await llm.close()
@@ -85,11 +47,12 @@ async def ping(config: Config, route: str, model: str | None) -> tuple[ProbeOutp
 
 async def bench(
     config: Config, route: str, model: str | None, *, calls: int, concurrency: int, prefix: str
-) -> tuple[list[Measurement | None], dict[str, int]]:
+) -> tuple[list[CallMeasurement | None], dict[str, int]]:
     clock = RealClock()
     llm = await LLM.open(config, clock)
     traces = [new_trace_id() for _ in range(calls)]
-    errors: dict[str, int] = {}
+    failures: dict[str, str] = {}
+    workers: list[TaskHandle[None]] = []
 
     async def sample(index: int) -> None:
         try:
@@ -101,8 +64,7 @@ async def bench(
                 messages=probe_messages(f"{prefix}\n请在问候中包含数字 {index + 1}。"),
             )
         except LLMFailure as error:
-            kind = type(error).__name__
-            errors[kind] = errors.get(kind, 0) + 1
+            failures[traces[index]] = type(error).__name__
 
     async def worker(offset: int) -> None:
         for index in range(offset, calls, concurrency):
@@ -110,22 +72,58 @@ async def bench(
 
     try:
         await sample(0)
-        workers = [
+        workers.extend(
             clock.spawn(worker(index), name=f"llm-bench-{index}")
             for index in range(1, min(calls, concurrency + 1))
-        ]
+        )
         for handle in workers:
             await handle.join()
-        measurements = await read_measurements(config, traces)
-        return [measurements.get(trace) for trace in traces], errors
+        measurements = await llm.read_measurements(traces)
+        return [measurements.get(trace) for trace in traces], _failure_counts(
+            failures, measurements
+        )
     finally:
         try:
-            await clock.close()
+            await _drain_workers(workers)
         finally:
-            await llm.close()
+            try:
+                await clock.close()
+            finally:
+                await llm.close()
 
 
-def percentiles(samples: Sequence[Measurement]) -> tuple[int, int, int]:
+async def _drain_workers(workers: Sequence[TaskHandle[None]]) -> None:
+    for handle in workers:
+        if not handle.done():
+            handle.cancel()
+
+    cancelled: CancelledError | None = None
+    for handle in workers:
+        while True:
+            try:
+                await handle.join()
+            except CancelledError as error:
+                cancelled = cancelled or error
+                continue
+            except Exception:
+                # Observe secondary worker failures without masking the original error.
+                pass
+            break
+    if cancelled is not None:
+        raise cancelled
+
+
+def _failure_counts(
+    failures: Mapping[str, str], measurements: Mapping[str, CallMeasurement]
+) -> dict[str, int]:
+    counts: Counter[str] = Counter()
+    for trace, failure in failures.items():
+        sample = measurements.get(trace)
+        counts[(sample.error_kind if sample is not None else None) or failure] += 1
+    return dict(counts)
+
+
+def percentiles(samples: Sequence[CallMeasurement]) -> tuple[int, int, int]:
     ordered = sorted(sample.latency_ms for sample in samples)
     size = len(ordered)
     return ordered[ceil(size * 0.50) - 1], ordered[ceil(size * 0.95) - 1], ordered[-1]
