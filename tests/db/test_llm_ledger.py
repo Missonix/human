@@ -369,6 +369,7 @@ async def test_realclock_http_interruption_finishes_and_returns_connection(
     )
     config = db.config.model_copy(update={"llm": settings})
     entered = asyncio.Event()
+    interrupted = asyncio.Event()
     requests = 0
 
     async def respond(request: httpx.Request) -> httpx.Response:
@@ -376,7 +377,11 @@ async def test_realclock_http_interruption_finishes_and_returns_connection(
         requests += 1
         if requests == 1:
             entered.set()
-            await asyncio.sleep(20)
+            try:
+                await asyncio.sleep(20)
+            except asyncio.CancelledError:
+                interrupted.set()
+                raise
         return httpx.Response(200, json=_REPLY.stored_body())
 
     clock = RealClock()
@@ -399,6 +404,7 @@ async def test_realclock_http_interruption_finishes_and_returns_connection(
                 await llm.call(route="chat", messages=_MESSAGES, output=Reply)
             assert entered.is_set()
 
+        assert interrupted.is_set()
         assert llm._ledger.pool_stats()["pool_available"] == 1
         result = await llm.call(route="chat", messages=_MESSAGES, output=Reply)
         assert result.output.reply == "好" and requests == 2
