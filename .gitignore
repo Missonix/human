@@ -1,0 +1,23 @@
+# secrets & local env
+.env
+.env.*
+!.env.example
+
+# python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# local data / backups / recordings
+/data/
+/backups/
+/var/
+
+# os
+.DS_Store
