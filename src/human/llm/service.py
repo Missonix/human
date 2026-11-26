@@ -19,7 +19,8 @@ from pydantic_core import from_json
 
 from human import startup
 from human.config import Config, LLMConfig, RouteConfig
-from human.core.clock import Clock
+from human.core.clock import Clock, SimClock
+from human.core.environment import ClockMode
 from human.core.errors import (
     BudgetExceeded,
     CassetteMiss,
@@ -101,9 +102,16 @@ async def open_ledger(config: Config, clock: Clock, *, recover: bool = True) -> 
 
 
 class LLM:
+    """Share one LLM across all routes in a runtime.
+
+    Cancel and drain active calls before closing the LLM and its clock so in-flight
+    settlements can finish while the clock still accepts participants.
+    """
+
     def __init__(
         self, config: LLMConfig, clock: Clock, rng: Rng, provider: Provider, ledger: LLMLedger
     ) -> None:
+        ledger.attach()
         self._config = config
         self._clock = clock
         self._provider = provider
@@ -121,6 +129,8 @@ class LLM:
         rng: Rng | None = None,
         provider: Provider | None = None,
     ) -> LLM:
+        if provider is None and (isinstance(clock, SimClock) or config.clock.mode == ClockMode.SIM):
+            raise ConfigError("模拟时钟必须显式传入 LLM Provider。")
         ledger = await open_ledger(config, clock)
         try:
             if provider is None:

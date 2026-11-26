@@ -55,7 +55,11 @@ class Circuit:
         outcome: Literal["gateway", "auth", "response"],
         now: datetime,
     ) -> CircuitEvent | None:
-        if ticket.generation != self._generation:
+        already_open = self._open_until is not None
+        if outcome == "auth":
+            if already_open and (not ticket.probe or ticket.generation != self._generation):
+                return None
+        elif ticket.generation != self._generation:
             return None
         if outcome == "response":
             previous_failures, self._failures = self._failures, 0
@@ -73,10 +77,12 @@ class Circuit:
             self._failures += 1
             if self._failures < self._config.failure_threshold and not ticket.probe:
                 return None
-        if ticket.probe:
+        if already_open and ticket.probe:
             self._cooldown = min(self._cooldown * 2, self._config.cooldown_max_seconds)
         self._generation += 1
         self._open_until = now + timedelta(seconds=self._cooldown)
         self._probing = False
+        if outcome == "auth" and already_open:
+            return None
         reason = "auth" if outcome == "auth" else "probe_failed" if ticket.probe else "gateway"
         return CircuitEvent(EventType.LLM_CIRCUIT_OPENED, reason, self._failures)

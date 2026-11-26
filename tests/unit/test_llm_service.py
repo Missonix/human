@@ -7,6 +7,7 @@ from typing import cast
 from uuid import UUID
 
 import pytest
+from psycopg_pool import AsyncConnectionPool
 from pydantic import BaseModel, ConfigDict
 
 from human.config import LLMConfig, load_config
@@ -14,12 +15,15 @@ from human.core.clock import SimClock
 from human.core.errors import (
     BudgetExceeded,
     CircuitOpen,
+    ConfigError,
     DeadlineExceeded,
     LLMAuthError,
     LLMUnavailable,
 )
 from human.core.events import EventType
+from human.core.ids import new_id
 from human.core.rng import Rng
+from human.llm import service as llm_service
 from human.llm.provider import (
     FakeProvider,
     FakeStep,
@@ -51,6 +55,9 @@ class MemoryLedger:
         self.requests: list[CallRequest] = []
         self.outcomes: dict[UUID, CallOutcome] = {}
         self.events: list[LedgerEvent] = []
+
+    def attach(self) -> None:
+        pass
 
     async def reserve(
         self,
@@ -103,6 +110,31 @@ def rig(settings: LLMConfig, *steps: Response | BaseException | FakeStep, soft_l
     provider = FakeProvider(clock, steps)
     service = LLM(settings, clock, Rng(5), provider, cast(LLMLedger, ledger))
     return clock, provider, ledger, service
+
+
+def test_ledger_cannot_be_shared_by_two_llms(settings) -> None:
+    clock = SimClock(START)
+    provider = FakeProvider(clock, [])
+    ledger = LLMLedger(settings, clock, new_id(), AsyncConnectionPool(open=False))
+    assert LLM(settings, clock, Rng(5), provider, ledger) is not None
+    with pytest.raises(RuntimeError, match="LLM"):
+        LLM(settings, clock, Rng(5), provider, ledger)
+
+
+@pytest.mark.asyncio
+async def test_simclock_requires_injected_provider_before_opening_ledger(monkeypatch) -> None:
+    config = load_config(Path("config/sandbox.toml"), read_dotenv=False)
+    clock = SimClock(START)
+
+    async def fail_to_open(*args, **kwargs):
+        pytest.fail("模拟时钟缺 Provider 时，应在打开账本前拒绝")
+
+    monkeypatch.setattr(llm_service, "open_ledger", fail_to_open)
+    try:
+        with pytest.raises(ConfigError, match="显式传入"):
+            await LLM.open(config, clock)
+    finally:
+        await clock.close()
 
 
 @pytest.mark.asyncio
@@ -517,6 +549,64 @@ async def test_auth_opens_circuit_without_fallback(settings) -> None:
         assert len(provider.requests) == 1
         assert [event.event_type for event in ledger.events] == [EventType.LLM_CIRCUIT_OPENED]
         assert ledger.events[0].payload["reason"] == "auth"
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after_recovery", [False, True])
+async def test_late_auth_reopens_recovered_circuit_and_does_not_duplicate_open(
+    settings, after_recovery
+) -> None:
+    changed = settings.model_copy(
+        update={
+            "circuit": settings.circuit.model_copy(
+                update={"failure_threshold": 1, "cooldown_seconds": 3}
+            )
+        }
+    )
+    auth_delay = 5 if after_recovery else 1
+    clock, provider, ledger, service = rig(
+        changed, FakeStep(LLMAuthError(), delay_seconds=auth_delay), GatewayError(), OK
+    )
+    await clock.advance(timedelta(0))
+
+    def probe(name):
+        return clock.spawn(service.probe(route="chat", messages=MESSAGES, output=Output), name=name)
+
+    slow = probe("old credentials")
+    trigger = probe("trigger open")
+    try:
+        await clock.advance(timedelta(0))
+        with pytest.raises(LLMUnavailable):
+            trigger.result()
+
+        if not after_recovery:
+            await clock.advance(timedelta(seconds=1))
+            with pytest.raises(LLMAuthError):
+                slow.result()
+            assert [event.event_type for event in ledger.events] == [EventType.LLM_CIRCUIT_OPENED]
+
+        await clock.advance_to(START + timedelta(seconds=3))
+        trial = probe("recover gateway")
+        await clock.advance(timedelta(0))
+        assert trial.result().output.reply == "你好呀"
+        assert [event.event_type for event in ledger.events] == [
+            EventType.LLM_CIRCUIT_OPENED,
+            EventType.LLM_CIRCUIT_CLOSED,
+        ]
+
+        if after_recovery:
+            await clock.advance(timedelta(seconds=2))
+            with pytest.raises(LLMAuthError):
+                slow.result()
+            assert ledger.events[-1].event_type == EventType.LLM_CIRCUIT_OPENED
+            assert ledger.events[-1].payload["reason"] == "auth"
+            refused = probe("must stay open")
+            await clock.advance(timedelta(0))
+            with pytest.raises(CircuitOpen):
+                refused.result()
+        assert len(provider.requests) == 3
     finally:
         await clock.close()
 
