@@ -13,8 +13,25 @@ from human.store.llm_ledger import CallOutcome, CallRequest, LLMLedger
 
 
 @pytest.mark.asyncio
-async def test_second_runner_is_rejected_before_recovery(sandbox_database: Config) -> None:
+@pytest.mark.parametrize("different_character", [False, True])
+async def test_second_runner_is_rejected_before_recovery(
+    sandbox_database: Config, different_character: bool
+) -> None:
     clock = RealClock()
+    successor_config = sandbox_database
+    if different_character:
+        other_id = new_id()
+        slug = "another-character"
+        async with connect(sandbox_database) as conn, conn.transaction():
+            await conn.execute(
+                "INSERT INTO public.characters (id, slug, display_name) VALUES (%s, %s, %s)",
+                (other_id, slug, "第二个测试角色"),
+            )
+            await conn.execute(
+                "INSERT INTO public.character_state (character_id, life_progress_at) VALUES (%s, %s)",
+                (other_id, clock.now()),
+            )
+        successor_config = sandbox_database.model_copy(update={"character": slug})
     request = CallRequest(
         call_id=new_id(),
         trace_id=new_trace_id(),
@@ -34,7 +51,7 @@ async def test_second_runner_is_rejected_before_recovery(sandbox_database: Confi
         try:
             await ledger.reserve(request, admit=lambda _: None)
             with pytest.raises(StartupRefused, match="已有一个运行实例在使用这个库，请先停掉它"):
-                await open_ledger(sandbox_database, clock)
+                await open_ledger(successor_config, clock)
 
             maintenance = await open_ledger(sandbox_database, clock, recover=False)
             try:
@@ -58,7 +75,7 @@ async def test_second_runner_is_rejected_before_recovery(sandbox_database: Confi
         finally:
             await ledger.close()
 
-        successor = await open_ledger(sandbox_database, clock)
+        successor = await open_ledger(successor_config, clock)
         try:
             async with connect(sandbox_database) as conn:
                 call = await (

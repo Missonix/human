@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from human.llm.provider import Message
 
 _BUDGET_LOCK = 0x48554D414E4C4C4D  # HUMANLLM
+_RUNNER_DATABASE_LOCK = 0x48554D414E52554E  # HUMANRUN
 _SCALE = Decimal("0.000001")
 _MILLION = Decimal(1_000_000)
 _ZERO = Decimal(0)
@@ -227,14 +228,21 @@ class LLMLedger:
         return ledger
 
     async def _lock_runner(self, config: Config) -> None:
-        # PostgreSQL uses a separate key space for two-integer advisory locks.
+        # The database-local key fences recovery across characters. The two-integer
+        # character key uses PostgreSQL's separate advisory-lock key space.
         digest = blake2b(self._character_id.bytes, digest_size=8, person=b"human-llm-runner")
         key = unpack("!ii", digest.digest())
         with self._clock.no_park("llm runner lock"):
             conn = await self._runner_session.enter_async_context(connect(config))
             await conn.execute("SET statement_timeout = '2s'")
             acquired = await (
-                await conn.execute("SELECT pg_catalog.pg_try_advisory_lock(%s, %s)", key)
+                await conn.execute(
+                    """
+                    SELECT CASE WHEN pg_catalog.pg_try_advisory_lock(%s::bigint)
+                        THEN pg_catalog.pg_try_advisory_lock(%s, %s) ELSE false END
+                    """,
+                    (_RUNNER_DATABASE_LOCK, *key),
+                )
             ).fetchone()
             if acquired != (True,):
                 raise StartupRefused("已有一个运行实例在使用这个库，请先停掉它。")
