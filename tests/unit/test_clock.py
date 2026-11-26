@@ -864,3 +864,167 @@ async def test_real_clock_logs_only_unobserved_failure_at_task_completion(
         assert len(messages) == (0 if observe else 1)
     finally:
         await clock.close()
+
+
+@pytest.mark.asyncio
+async def test_real_clock_finishes_work_that_completes_before_deadline_cancellation() -> None:
+    clock = RealClock()
+    try:
+        for _ in range(50):
+            deadline = clock.now() + timedelta(milliseconds=5)
+            completed = timed_out = False
+            try:
+                async with clock.timeout_at(deadline):
+                    await clock.sleep_until(deadline)
+                    completed = True
+            except TimeoutError:
+                timed_out = True
+            assert completed != timed_out
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+async def test_sim_clock_deadline_at_sleep_wake_precedes_work() -> None:
+    async with driving() as clock:
+        deadline = at(60)
+        completed: list[datetime] = []
+
+        async def operation() -> None:
+            with pytest.raises(TimeoutError):
+                async with clock.timeout_at(deadline):
+                    await clock.sleep_until(deadline)
+                    completed.append(clock.now())
+
+        task = clock.spawn(operation(), name="tied deadline")
+        await clock.advance_to(deadline)
+        task.result()
+        assert completed == []
+
+
+@pytest.mark.asyncio
+async def test_clock_participant_cannot_cancel_itself_through_its_handle() -> None:
+    async with driving() as clock:
+
+        async def operation() -> None:
+            with pytest.raises(RuntimeError, match="return 或 raise"):
+                task.cancel()
+
+        task = clock.spawn(operation(), name="self-canceller")
+        await clock.advance(timedelta(0))
+        task.result()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_io", [False, True])
+async def test_sim_clock_close_forbids_clock_waits_but_allows_cleanup_io(cleanup_io: bool) -> None:
+    async def scenario() -> None:
+        clock = SimClock(START)
+        await clock.advance(timedelta(0))
+        stopped = clock.event()
+        cleaned: list[str] = []
+
+        async def resident() -> None:
+            try:
+                await stopped.wait()
+            finally:
+                if cleanup_io:
+                    await asyncio.sleep(IO_DELAY)
+                else:
+                    await clock.sleep_until(at(1))
+                cleaned.append("resident")
+
+        task = clock.spawn(resident(), name="resident-cleanup")
+        await clock.advance(timedelta(0))
+        if cleanup_io:
+            await clock.close()
+        else:
+            with pytest.raises(RuntimeError, match="resident-cleanup.*sleep_until"):
+                await clock.close()
+        assert task.done()
+        assert cleaned == (["resident"] if cleanup_io else [])
+
+    await asyncio.wait_for(scenario(), timeout=0.5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["real", "sim", "sim without advance watchdog"])
+async def test_clock_close_times_out_with_name_of_unfinished_participant(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(clock_module, "_DEFAULT_CLOSE_TIMEOUT", 0.01)
+
+    async def scenario() -> None:
+        clock = (
+            RealClock()
+            if mode == "real"
+            else SimClock(START, idle_timeout=0.01 if mode == "sim" else None)
+        )
+        if isinstance(clock, SimClock):
+            await clock.advance(timedelta(0))
+        parked = clock.event()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        finished = asyncio.Event()
+
+        async def resident() -> None:
+            try:
+                started.set()
+                await parked.wait()
+            finally:
+                await release.wait()
+                finished.set()
+
+        task = clock.spawn(resident(), name="unfinished-cleanup")
+        await started.wait()
+        try:
+            with pytest.raises(TimeoutError, match="unfinished-cleanup"):
+                if isinstance(clock, SimClock):
+                    await clock.close()
+                else:
+                    await clock.close(timeout=0.01)
+            assert not task.done()
+        finally:
+            release.set()
+            await finished.wait()
+            await clock.close()
+
+    await asyncio.wait_for(scenario(), timeout=0.5)
+
+
+@pytest.mark.asyncio
+async def test_real_clock_logs_failure_if_awakened_joiner_is_cancelled(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clock = RealClock()
+    release = clock.event()
+    joining = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def schedule_joiner_cancellation() -> None:
+        # The completion callback wakes the joiner between these two callback turns.
+        loop.call_soon(waiter.cancel)
+
+    async def fail() -> None:
+        await release.wait()
+        loop.call_soon(schedule_joiner_cancellation)
+        raise ValueError("unread failure")
+
+    async def observe() -> None:
+        joining.set()
+        await task.join()
+
+    task = clock.spawn(fail(), name="failed-child")
+    waiter = clock.spawn(observe(), name="cancelled-awakened-joiner")
+    try:
+        await joining.wait()
+        release.set()
+        with pytest.raises(TaskCancelled):
+            await waiter.join()
+        failures = [record for record in caplog.records if "failed-child" in record.getMessage()]
+        assert len(failures) == 1
+        assert failures[0].exc_info is not None
+        assert str(failures[0].exc_info[1]) == "unread failure"
+    finally:
+        await clock.close()
+    assert sum("failed-child" in record.getMessage() for record in caplog.records) == 1

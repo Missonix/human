@@ -9,10 +9,10 @@ from asyncio import (
     Task,
     create_task,
     current_task,
-    gather,
     get_running_loop,
     sleep,
     timeout,
+    wait,
 )
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
@@ -33,6 +33,7 @@ from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("Asia/Shanghai")
 _logger = getLogger(__name__)
+_DEFAULT_CLOSE_TIMEOUT = 10.0
 
 
 class TaskCancelled(Exception):
@@ -106,6 +107,8 @@ class TaskHandle[T]:
 
     def cancel(self) -> bool:
         self._clock._check_signal("cancel")
+        if self.__task is _caller():
+            raise RuntimeError("参与者不能取消自己。要结束自己，用 return 或 raise。")
         return self._clock._cancel(self.__task)
 
     async def join(self) -> T:
@@ -117,9 +120,11 @@ class TaskHandle[T]:
             self._joiners.append(waiter)
             try:
                 await self._clock._wait(waiter)
+                return self.result()
             finally:
-                if waiter in self._joiners:
-                    self._joiners.remove(waiter)
+                self._joiners.remove(waiter)
+                if not self._joiners:
+                    self._clock._joiners_drained(self.__task)
         return self.result()
 
     def _check_result(self) -> None:
@@ -143,13 +148,13 @@ class TaskHandle[T]:
         for waiter in self._joiners:
             if self._clock._wake(waiter, None):
                 woken = True
-        self._joiners.clear()
         return woken
 
 
 class _ClockBase:
     def __init__(self) -> None:
         self._tasks: set[Task[object]] = set()
+        self._unobserved: dict[Task[object], BaseException] = {}
         self._no_park: dict[Task[object], list[str]] = {}
         self._closed = False
 
@@ -205,11 +210,13 @@ class _ClockBase:
         pass
 
     def _observe(self, task: Task[object]) -> None:
+        self._unobserved.pop(task, None)
+
+    def _joiners_drained(self, task: Task[object]) -> None:
         pass
 
     def _report_failure(self, task: Task[object], error: BaseException, joined: bool) -> None:
-        if not joined:
-            _logger.error("参与者 %s 异常结束", task.get_name(), exc_info=error)
+        self._unobserved[task] = error
 
     def _cancel(self, task: Task[object]) -> bool:
         if task.done():
@@ -224,6 +231,10 @@ class _ClockBase:
         return task
 
     def _waiting_task(self, operation: str) -> Task[object]:
+        if self._closed:
+            caller = _caller()
+            name = caller.get_name() if caller is not None else "事件循环回调"
+            raise RuntimeError(f"时钟正在关闭，任务 {name} 不能进入等待点 {operation}。")
         task = self._participant(operation)
         reasons = self._no_park.get(task)
         if reasons:
@@ -282,7 +293,7 @@ class _ClockBase:
             raise
         else:
             own_cancellation = fired and owner.cancelling() <= previous_cancels + 1
-            if own_cancellation or (not fired and deadline <= self.now()):
+            if own_cancellation:
                 raise TimeoutError
         finally:
             disarm()
@@ -301,14 +312,18 @@ class _ClockBase:
     def queue[T](self) -> ClockQueue[T]:
         return ClockQueue(self)
 
-    async def close(self) -> None:
+    async def _close_tasks(self, limit: float | None) -> None:
         if _caller() in self._tasks:
             raise RuntimeError("参与者不能关闭自己的时钟")
         self._closed = True
-        for task in self._tasks:
+        tasks = tuple(self._tasks)
+        for task in tasks:
             self._cancel(task)
-        if self._tasks:
-            await gather(*self._tasks, return_exceptions=True)
+        if tasks:
+            _, pending = await wait(tasks, timeout=limit)
+            if pending:
+                names = "、".join(sorted(task.get_name() for task in pending))
+                raise TimeoutError(f"关闭时钟超时，仍未结束的任务：{names}。")
 
 
 class RealClock(_ClockBase):
@@ -323,6 +338,23 @@ class RealClock(_ClockBase):
             raise ValueError("每段睡眠必须大于 0 秒且最多 30 秒")
         self._time_source = time_source
         self._max_sleep = max_sleep
+
+    def _report_failure(self, task: Task[object], error: BaseException, joined: bool) -> None:
+        super()._report_failure(task, error, joined)
+        if not joined:
+            self._joiners_drained(task)
+
+    def _joiners_drained(self, task: Task[object]) -> None:
+        if (error := self._unobserved.pop(task, None)) is not None:
+            _logger.error("参与者 %s 异常结束", task.get_name(), exc_info=error)
+
+    async def close(self, timeout: float = _DEFAULT_CLOSE_TIMEOUT) -> None:
+        try:
+            await self._close_tasks(timeout)
+        finally:
+            if self._closed:
+                for task in tuple(self._unobserved):
+                    self._joiners_drained(task)
 
     def now(self) -> datetime:
         if self._time_source is None:
@@ -375,7 +407,6 @@ class SimClock(_ClockBase):
         self._order = count()
         self._driver: Task[object] | None = None
         self._violation: str | None = None
-        self._unobserved: dict[Task[object], BaseException] = {}
 
     def now(self) -> datetime:
         return self._now.astimezone(TZ)
@@ -418,12 +449,6 @@ class SimClock(_ClockBase):
         self._busy.discard(task)
         if not self._busy:
             self._idle.set()
-
-    def _observe(self, task: Task[object]) -> None:
-        self._unobserved.pop(task, None)
-
-    def _report_failure(self, task: Task[object], error: BaseException, joined: bool) -> None:
-        self._unobserved[task] = error
 
     def _schedule(self, when: datetime, priority: int, action: Callable[[], None]) -> _Timer:
         timer = _Timer(when, priority, next(self._order), action)
@@ -504,7 +529,7 @@ class SimClock(_ClockBase):
 
     async def close(self) -> None:
         self._claim_driver("close")
-        await super().close()
+        await self._close_tasks(self._idle_timeout or _DEFAULT_CLOSE_TIMEOUT)
         self._timers.clear()
         failures = list(self._unobserved.values())
         self._unobserved.clear()
