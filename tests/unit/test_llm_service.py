@@ -289,6 +289,61 @@ async def test_deadline_or_cancel_releases_slot_after_terminalization(settings, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("deadline_first", [False, True])
+async def test_cancellation_during_terminal_write_waits_before_releasing_slot(
+    settings, monkeypatch, deadline_first
+) -> None:
+    changed = tuned(settings, deadline_seconds=2)
+    changed = changed.model_copy(
+        update={"provider": changed.provider.model_copy(update={"max_concurrency": 1})}
+    )
+    clock, provider, ledger, service = rig(changed, FakeStep(OK, delay_seconds=20), OK)
+    await clock.advance(timedelta(0))
+    settling = clock.event()
+    allow_commit = clock.event()
+    finish = ledger.finish
+
+    async def controlled_finish(call_id, outcome, *, event=None):
+        if call_id == ledger.requests[0].call_id:
+            settling.set()
+            await allow_commit.wait()
+        await finish(call_id, outcome, event=event)
+
+    async def first_call():
+        with pytest.raises(asyncio.CancelledError):
+            await service.call(route="chat", messages=MESSAGES, output=Output)
+
+    monkeypatch.setattr(ledger, "finish", controlled_finish)
+    first = clock.spawn(first_call(), name="interrupted")
+    second = clock.spawn(
+        service.call(route="digest", messages=MESSAGES, output=Output), name="queued"
+    )
+    try:
+        await clock.advance(timedelta(0))
+        if deadline_first:
+            await clock.advance(timedelta(seconds=2))
+        else:
+            first.cancel()
+            await clock.advance(timedelta(0))
+        assert settling.is_set()
+        first.cancel()
+        await clock.advance(timedelta(0))
+        assert not first.done() and not second.done()
+        assert not ledger.outcomes and len(provider.requests) == 1
+
+        allow_commit.set()
+        await clock.advance(timedelta(0))
+        first.result()
+        assert second.result().output.reply == "你好呀"
+        assert ledger.outcomes[ledger.requests[0].call_id].status == (
+            "timeout" if deadline_first else "abandoned"
+        )
+        assert len(provider.requests) == 2
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
 async def test_retry_after_releases_slot_and_counts_toward_deadline(settings) -> None:
     changed = tuned(settings, deadline_seconds=3)
     changed = changed.model_copy(

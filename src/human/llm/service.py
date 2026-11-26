@@ -183,6 +183,7 @@ class LLM:
         call = _Call(route, trace_id if trace_id is not None else new_trace_id())
         status: Literal["error", "timeout", "abandoned"] = "error"
         error_kind = "interrupted"
+        cancellation: CancelledError | None = None
         try:
             deadline = started + timedelta(seconds=settings.deadline_seconds)
             async with self._clock.timeout_at(deadline):
@@ -221,16 +222,17 @@ class LLM:
                     active.ticket, "gateway", self._clock.now()
                 )
             raise DeadlineExceeded() from None
-        except CancelledError:
+        except CancelledError as error:
+            cancellation = error
             status, error_kind = "abandoned", "cancelled"
             raise
         finally:
             if call.active is not None:
                 try:
                     await self._finish(call, status, error_kind)
-                finally:
-                    if call.active is not None:
-                        self._release(call)
+                except CancelledError:
+                    if cancellation is None:
+                        raise
 
     def _request(
         self, route: RouteConfig, model: str, effort: str, messages: Sequence[Message]
@@ -383,29 +385,26 @@ class LLM:
         active.awaiting_response = True
         try:
             active.response = await self._provider.complete(request)
-        except GatewayError as error:
+        except (GatewayError, LLMAuthError, RequestRejected, CassetteMiss) as error:
             active.awaiting_response = False
             active.error_payload = provider_error_body(error)
-            active.circuit_event = self._circuit.settle(active.ticket, "gateway", self._clock.now())
-            await self._finish(call, "timeout" if error.timeout else "error", "gateway")
-            raise
-        except LLMAuthError as error:
-            active.awaiting_response = False
-            active.error_payload = provider_error_body(error)
-            active.circuit_event = self._circuit.settle(active.ticket, "auth", self._clock.now())
-            await self._finish(call, "error", "auth")
-            raise
-        except RequestRejected as error:
-            active.awaiting_response = False
-            active.error_payload = provider_error_body(error)
-            active.circuit_event = self._circuit.settle(
-                active.ticket, "response", self._clock.now()
-            )
-            await self._finish(call, "error", "request_rejected")
-            raise
-        except CassetteMiss:
-            active.awaiting_response = False
-            await self._finish(call, "error", "cassette_miss")
+            status: CallStatus = "error"
+            circuit_outcome: Literal["gateway", "auth", "response"] | None
+            if isinstance(error, GatewayError):
+                circuit_outcome, kind = "gateway", "gateway"
+                if error.timeout:
+                    status = "timeout"
+            elif isinstance(error, LLMAuthError):
+                circuit_outcome, kind = "auth", "auth"
+            elif isinstance(error, RequestRejected):
+                circuit_outcome, kind = "response", "request_rejected"
+            else:
+                circuit_outcome, kind = None, "cassette_miss"
+            if circuit_outcome is not None:
+                active.circuit_event = self._circuit.settle(
+                    active.ticket, circuit_outcome, self._clock.now()
+                )
+            await self._finish(call, status, kind)
             raise
         active.awaiting_response = False
         active.circuit_event = self._circuit.settle(active.ticket, "response", self._clock.now())
@@ -419,6 +418,31 @@ class LLM:
     ) -> None:
         active = call.active
         assert active is not None
+        cancellation: CancelledError | None = None
+        try:
+            settlement = self._clock.spawn(
+                self._settle(call, active, status, error_kind),
+                name=f"llm-settle-{active.call_id}",
+            )
+            while True:
+                try:
+                    await settlement.join()
+                    break
+                except CancelledError as error:
+                    if cancellation is None:
+                        cancellation = error
+        finally:
+            self._release(call)
+        if cancellation is not None:
+            raise cancellation
+
+    async def _settle(
+        self,
+        call: _Call,
+        active: _Attempt,
+        status: CallStatus,
+        error_kind: str | None,
+    ) -> None:
         elapsed = (
             0
             if active.started is None
@@ -468,7 +492,6 @@ class LLM:
                 span_id=active.span_id,
             )
         await self._ledger.finish(active.call_id, outcome, event=ledger_event)
-        self._release(call)
 
     def _release(self, call: _Call) -> None:
         active = call.active
