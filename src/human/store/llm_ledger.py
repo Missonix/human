@@ -81,6 +81,19 @@ def calculate_cost(
 
 
 @dataclass(frozen=True, slots=True)
+class CallMeasurement:
+    model: str
+    latency_ms: int
+    input_tokens: int
+    cached_tokens: int
+    output_tokens: int
+    reasoning_tokens: int
+    finish_reason: str | None
+    estimated_cost: Decimal
+    error_kind: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class CallRequest:
     call_id: UUID
     trace_id: str
@@ -310,24 +323,27 @@ class LLMLedger:
         previous = {name: (soft, hard, when) for name, soft, hard, when in rows}
         for scope in scopes:
             old_soft, old_hard, old_time = previous.get(scope.name, (False, False, scope.start))
+            events: list[tuple[EventType, bool, bool]] = []
+            if not scope.contains(old_time):
+                if old_soft or old_hard:
+                    events.append((EventType.LLM_BUDGET_CLEARED, False, False))
+                old_soft, old_hard = False, False
             if projected is not None:
                 soft, hard = scope.limited(*projected)
             else:
                 soft, hard = scope.limited(_ZERO, _ZERO)
-                if scope.contains(old_time):
-                    # An unaffordable projection can be active even if no reservation was made.
-                    # Only an observed crossing should clear it during the same period.
-                    measured_before = scope.limited(prior_spend_delta, prior_spend_delta)
-                    soft = soft or (scope.soft is not None and old_soft and not measured_before[0])
-                    hard = hard or (scope.hard is not None and old_hard and not measured_before[1])
-            events: list[EventType] = []
+                # An unaffordable projection can be active even if no reservation was made.
+                # Only an observed crossing should clear it during the same period.
+                measured_before = scope.limited(prior_spend_delta, prior_spend_delta)
+                soft = soft or (scope.soft is not None and old_soft and not measured_before[0])
+                hard = hard or (scope.hard is not None and old_hard and not measured_before[1])
             if (old_soft and not soft) or (old_hard and not hard):
-                events.append(EventType.LLM_BUDGET_CLEARED)
+                events.append((EventType.LLM_BUDGET_CLEARED, soft, hard))
             if soft and not old_soft:
-                events.append(EventType.LLM_BUDGET_SOFT)
+                events.append((EventType.LLM_BUDGET_SOFT, soft, hard))
             if hard and not old_hard:
-                events.append(EventType.LLM_BUDGET_HARD)
-            for event in events:
+                events.append((EventType.LLM_BUDGET_HARD, soft, hard))
+            for event, event_soft, event_hard in events:
                 await append_event(
                     conn,
                     character_id=self._character_id,
@@ -337,8 +353,8 @@ class LLMLedger:
                     payload={
                         "scope": scope.name,
                         "spent": str(scope.spent),
-                        "soft_limited": soft,
-                        "hard_limited": hard,
+                        "soft_limited": event_soft,
+                        "hard_limited": event_hard,
                     },
                     trace_id=trace_id,
                     span_id=span_id,
@@ -507,3 +523,57 @@ class LLMLedger:
                 "DELETE FROM public.llm_call_payloads WHERE retain_until <= now()"
             )
             return cursor.rowcount
+
+    async def read_measurements(self, traces: Sequence[str]) -> dict[str, CallMeasurement]:
+        """Read the outcome of each diagnostic probe by its unique trace."""
+        async with self._transaction() as conn:
+            rows = await (
+                await conn.execute(
+                    """
+                    SELECT trace_id, model, COALESCE(latency_ms, 0), COALESCE(input_tokens, 0),
+                           COALESCE(cached_tokens, 0), COALESCE(output_tokens, 0),
+                           COALESCE(reasoning_tokens, 0), finish_reason, cost, cost_source, error_kind
+                    FROM public.llm_calls
+                    WHERE character_id = %s AND trace_id = ANY(%s) AND finished_at IS NOT NULL
+                    """,
+                    (self._character_id, list(traces)),
+                )
+            ).fetchall()
+        result: dict[str, CallMeasurement] = {}
+        for row in rows:
+            (
+                trace,
+                model,
+                latency,
+                inputs,
+                cached,
+                outputs,
+                reasoning,
+                reason,
+                cost,
+                source,
+                error,
+            ) = cast(
+                tuple[
+                    str,
+                    str,
+                    int,
+                    int,
+                    int,
+                    int,
+                    int,
+                    str | None,
+                    Decimal | None,
+                    CostSource | None,
+                    str | None,
+                ],
+                row,
+            )
+            if source != "estimate" or cost is None:
+                cost, _ = calculate_cost(
+                    inputs, cached, outputs, None, self._settings.models[model]
+                )
+            result[trace] = CallMeasurement(
+                model, latency, inputs, cached, outputs, reasoning, reason, cost, error
+            )
+        return result

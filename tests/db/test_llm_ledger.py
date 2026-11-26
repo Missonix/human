@@ -207,6 +207,71 @@ async def test_reservations_are_atomic_and_roll_over_in_beijing(sandbox_database
 
 
 @pytest.mark.asyncio
+async def test_new_budget_period_clears_then_reenters_at_the_first_reservation(
+    sandbox_database: Config,
+) -> None:
+    limit = Decimal(".01")
+    routes = sandbox_database.llm.routes.copy()
+    routes["chat"] = routes["chat"].model_copy(update={"daily_hard": limit})
+    config = sandbox_database.model_copy(
+        update={
+            "llm": sandbox_database.llm.model_copy(
+                update={
+                    "budget": BudgetConfig(daily_hard=limit, monthly_hard=limit),
+                    "routes": routes,
+                }
+            )
+        }
+    )
+    clock = SimClock(datetime.fromisoformat("2026-11-30T15:59:00+00:00"))
+    await clock.advance(timedelta(0))
+    opened = clock.spawn(_open_ledger(config, clock), name="open ledger")
+    await clock.advance(timedelta(0))
+    ledger = opened.result()
+
+    async def reserve() -> None:
+        request = _request(clock)
+        await ledger.reserve(request, admit=lambda: None)
+        await ledger.finish(request.call_id, CallOutcome("abandoned", 0))
+
+    try:
+        previous = clock.spawn(reserve(), name="request before midnight")
+        await clock.advance(timedelta(minutes=2))
+        previous.result()
+        current = clock.spawn(reserve(), name="request after midnight")
+        await clock.advance(timedelta(0))
+        current.result()
+    finally:
+        await ledger.close()
+        await clock.close()
+
+    before = datetime(2026, 11, 30, 23, 59)
+    after = datetime(2026, 12, 1, 0, 1)
+    scopes = ("daily", "monthly", "route:chat")
+    async with connect(config) as conn:
+        events = await (
+            await conn.execute(
+                """
+                SELECT event_type, payload->>'scope', payload->'hard_limited',
+                       world_time AT TIME ZONE 'Asia/Shanghai'
+                FROM public.domain_events WHERE event_type LIKE 'llm.budget%' ORDER BY seq
+                """
+            )
+        ).fetchall()
+    assert events == [
+        *(("llm.budget_hard", scope, True, before) for scope in scopes),
+        *(
+            change
+            for scope in scopes
+            for change in (
+                ("llm.budget_cleared", scope, False, after),
+                ("llm.budget_hard", scope, True, after),
+            )
+        ),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_budget_events_track_observed_crossings_without_repeating_forecasts(
     sandbox_database: Config,
 ) -> None:
