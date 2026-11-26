@@ -11,10 +11,12 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
+from human.llm import provider as provider_module
 from human.llm.provider import (
     Message,
     OpenDesignProvider,
     RecordingProvider,
+    ReplayProvider,
     Request,
     RequestRejected,
     Response,
@@ -175,3 +177,65 @@ def test_large_inline_image_storage_is_bounded(folded: bool) -> None:
         assert stored == f"[image sha256={sha256(data).hexdigest()[:12]} bytes={len(data)}]"
     assert len(stored.encode()) < 32 * 1024
     assert encoded.splitlines()[-1][-16:] not in stored
+
+
+def test_large_slash_escaped_sent_image_uses_exact_inline_fast_path(monkeypatch) -> None:
+    data = b"x" * 60_000
+    reference = f"data:image/png;base64,{b64encode(data).decode()}"
+    original = reference.replace("/", r"\/", 1)
+    compile_pattern = provider_module.compile_pattern
+
+    def bounded_pattern(pattern: str):
+        assert len(pattern) < 1024, "不能为大图回显展开整张图的正则"
+        return compile_pattern(pattern)
+
+    monkeypatch.setattr(provider_module, "compile_pattern", bounded_pattern)
+    stored = Response(original, "stop").stored_body(_request(reference))
+    assert stored["choices"][0]["message"]["content"] == (
+        f"[image sha256={sha256(data).hexdigest()[:12]} bytes={len(data)} "
+        f"reference_sha256={sha256(reference.encode()).hexdigest()}]"
+    )
+
+
+@pytest.mark.asyncio
+async def test_storage_tracks_image_reference_after_provider_credential_redaction(tmp_path) -> None:
+    credential = "not-a-real-provider-key"
+    reference = f"https://images.invalid/file?debug={credential}&rkey={_SIGNATURE}"
+    sent_reference = reference.replace(credential, "[redacted]")
+    request = _request(reference)
+
+    def handle(outbound: httpx.Request) -> httpx.Response:
+        sent = json.loads(outbound.content)["messages"][0]["content"][0]["image_url"]["url"]
+        assert sent == sent_reference
+        text = json.dumps({"image": sent})
+        return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+
+    client = OpenDesignProvider(
+        SecretStr(credential),
+        base_url="https://mock.invalid/v1",
+        request_timeout_seconds=3,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)),
+    )
+    cassette = tmp_path / "outbound-image.json"
+    recorder = RecordingProvider(client, cassette)
+    try:
+        response = await recorder.complete(request)
+        assert json.loads(response.content) == {"image": sent_reference}
+        summary = _reference_summary(sent_reference)
+        body = response.stored_body(request)
+        assert json.loads(body["choices"][0]["message"]["content"]) == {"image": summary}
+        recorder.record(request, response)
+        repair = replace(
+            request,
+            messages=[*request.messages, {"role": "assistant", "content": response.content}],
+        )
+        stored_history = recorder.stored_request(repair)["messages"][-1]["content"]
+        assert json.loads(stored_history) == {"image": summary}
+        recorder.record(repair, response)
+    finally:
+        await recorder.close()
+
+    persisted = cassette.read_text()
+    assert _SIGNATURE not in persisted and credential not in persisted
+    replay = await ReplayProvider(cassette).complete(request)
+    assert json.loads(replay.content) == {"image": summary}

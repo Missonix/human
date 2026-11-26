@@ -150,7 +150,9 @@ def _image_references(messages: Sequence[Message], secret: str = "") -> dict[str
         summary = _reference_summary(url)
         sent = url.replace(secret, "[redacted]") if secret else url
         references[url] = summary
-        references[sent] = summary
+        if sent != url:
+            # An alias produced by credential redaction must not restore the secret.
+            references[sent] = _reference_summary(sent)
     return dict(sorted(references.items(), key=lambda item: (-len(item[0]), item[0])))
 
 
@@ -176,9 +178,21 @@ def _without_image_text(value: str, references: Mapping[str, str]) -> str:
     original = value
     for reference, summary in references.items():
         if len(reference) > _image_field_limit:
-            # Typical large attachments are echoed literally. Avoid building an
-            # expanded pattern when that replacement removes the only candidate.
             value = value.replace(reference, summary)
+            if len(reference) <= len(value) and _inline_image_start.match(reference):
+                # Compare syntactically complete inline echoes with the sent URI,
+                # avoiding a per-byte regex expansion for large slash-escaped images.
+                value = _inline_image.sub(
+                    lambda match: (
+                        summary
+                        if _escaped_slash.sub("/", match.group()) == reference
+                        else match.group()
+                    ),
+                    value,
+                )
+            prefix = "".join(map(_reference_char_pattern, reference[:16]))
+            if not compile_pattern(prefix).search(value):
+                continue
         if len(reference) <= len(value):
             pattern = "".join(map(_reference_char_pattern, reference))
             value = compile_pattern(pattern).sub(summary, value)
@@ -330,6 +344,7 @@ class Response:
     finish_reason: str | None
     usage: Usage = Usage(has_token_counts=False)
     body: dict[str, Any] | None = field(default=None, repr=False, compare=False)
+    sent_image_references: Mapping[str, str] | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def from_body(cls, body: dict[str, Any]) -> Response:
@@ -354,7 +369,9 @@ class Response:
             }
             if usage := self.usage.body():
                 body["usage"] = usage
-        references = _image_references(request.messages) if request is not None else {}
+        references = self.sent_image_references
+        if references is None:
+            references = _image_references(request.messages) if request is not None else {}
         return cast(dict[str, Any], _without_images(body, references))
 
 
@@ -442,8 +459,12 @@ class OpenDesignProvider:
         )
 
     def stored_request(self, request: Request) -> dict[str, Any]:
+        secret = self._api_key.get_secret_value()
         return cast(
-            dict[str, Any], _without_secret(request.stored_body(), self._api_key.get_secret_value())
+            dict[str, Any],
+            _without_images(
+                _without_secret(request.body(), secret), _image_references(request.messages, secret)
+            ),
         )
 
     async def complete(self, request: Request) -> Response:
@@ -462,7 +483,10 @@ class OpenDesignProvider:
                 )
             reply = _decode_body(raw.text)
             if _is_completion(reply):
-                return Response.from_body(_without_secret(reply, secret))
+                return replace(
+                    Response.from_body(_without_secret(reply, secret)),
+                    sent_image_references=_image_references(request.messages, secret),
+                )
             failure = GatewayError(
                 response_body={
                     "status_code": raw.status_code,
@@ -537,13 +561,12 @@ def _key(body: dict[str, Any]) -> str:
     return sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def _cassette_key(request: Request) -> str:
+def _cassette_key(request: Request, references: Mapping[str, str] | None = None) -> str:
     # A replayed repair uses the sanitized reply as history. Match that text while
     # keeping the full structured image reference and options in the digest.
-    body = cast(
-        dict[str, Any],
-        _without_images(request.body(), _image_references(request.messages), replace_parts=False),
-    )
+    if references is None:
+        references = _image_references(request.messages)
+    body = cast(dict[str, Any], _without_images(request.body(), references, replace_parts=False))
     messages = cast(list[Message], body["messages"])
     if len(messages) >= 2:
         previous, repair = messages[-2:]
@@ -590,7 +613,7 @@ class RecordingProvider:
     def record(self, request: Request, response: Response) -> None:
         """Publish a response to the cassette after the caller has settled its ledger."""
         body = self.stored_request(request)
-        self._cassette[_cassette_key(request)] = {
+        self._cassette[_cassette_key(request, response.sent_image_references)] = {
             "request": body,
             "response": response.stored_body(request),
         }
