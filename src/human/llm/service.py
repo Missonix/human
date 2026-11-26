@@ -1,0 +1,544 @@
+"""Route structured requests through the shared gateway and independent ledger."""
+
+from __future__ import annotations
+
+from asyncio import CancelledError
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
+from json import JSONDecodeError, dumps, loads
+from math import isfinite
+from typing import Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ValidationError
+
+from human import startup
+from human.config import Config, LLMConfig, RouteConfig
+from human.core.clock import Clock
+from human.core.errors import (
+    BudgetExceeded,
+    CassetteMiss,
+    CircuitOpen,
+    ConfigError,
+    DeadlineExceeded,
+    LLMAuthError,
+    LLMUnavailable,
+)
+from human.core.ids import new_id, new_span_id, new_trace_id
+from human.core.rng import Rng
+from human.llm.circuit import Circuit, CircuitEvent, CircuitTicket
+from human.llm.provider import (
+    GatewayError,
+    Message,
+    OpenDesignProvider,
+    Provider,
+    Request,
+    RequestRejected,
+    Response,
+    provider_error_body,
+)
+from human.store.llm_ledger import (
+    BudgetState,
+    CallOutcome,
+    CallRequest,
+    CallStatus,
+    LedgerEvent,
+    LLMLedger,
+    calculate_cost,
+    estimate_reservation,
+)
+
+
+@dataclass(frozen=True)
+class LLMResult[Output: BaseModel]:
+    output: Output
+    model: str
+    call_ids: tuple[UUID, ...]
+    soft_limited: bool
+
+
+@dataclass
+class _Attempt:
+    call_id: UUID
+    span_id: str
+    ticket: CircuitTicket | None = None
+    started: datetime | None = None
+    request: Request | None = None
+    response: Response | None = None
+    error_payload: Mapping[str, object] | None = None
+    awaiting_response: bool = False
+    circuit_event: CircuitEvent | None = None
+
+
+@dataclass
+class _Call:
+    route: str
+    trace_id: str
+    call_ids: list[UUID] = field(default_factory=list)
+    soft_limited: bool = False
+    active: _Attempt | None = None
+    last_request: Request | None = None
+    models_used: set[tuple[str, str]] = field(default_factory=set)
+
+
+async def open_ledger(config: Config, clock: Clock) -> LLMLedger:
+    with clock.no_park("llm ledger"):
+        async with startup.check(config) as conn:
+            character_id, _, _, _ = await startup.character_state(conn, config.character)
+    return await LLMLedger.open(config, clock, character_id)
+
+
+class LLM:
+    def __init__(
+        self, config: LLMConfig, clock: Clock, rng: Rng, provider: Provider, ledger: LLMLedger
+    ) -> None:
+        self._config = config
+        self._clock = clock
+        self._provider = provider
+        self._ledger = ledger
+        self._slots = clock.semaphore(config.provider.max_concurrency)
+        self._circuit = Circuit(config.circuit)
+        self._backoff = rng.stream("llm.backoff")
+
+    @classmethod
+    async def open(
+        cls,
+        config: Config,
+        clock: Clock,
+        *,
+        rng: Rng | None = None,
+        provider: Provider | None = None,
+    ) -> LLM:
+        ledger = await open_ledger(config, clock)
+        try:
+            if provider is None:
+                settings = config.llm.provider
+                provider = OpenDesignProvider(
+                    config.require_opendesign_api_key(),
+                    base_url=settings.base_url,
+                    request_timeout_seconds=settings.request_timeout_seconds,
+                )
+            return cls(
+                config.llm,
+                clock,
+                rng if rng is not None else Rng(config.random.seed),
+                provider,
+                ledger,
+            )
+        except BaseException:
+            await ledger.close()
+            raise
+
+    async def close(self) -> None:
+        try:
+            await self._provider.close()
+        finally:
+            await self._ledger.close()
+
+    async def budget_state(self, route: str | None = None) -> BudgetState:
+        return await self._ledger.budget_state(route)
+
+    async def call[Output: BaseModel](
+        self,
+        *,
+        route: str,
+        messages: Sequence[Message],
+        output: type[Output],
+        trace_id: str | None = None,
+    ) -> LLMResult[Output]:
+        return await self._call(route, messages, output, trace_id=trace_id)
+
+    async def probe[Output: BaseModel](
+        self,
+        *,
+        route: str,
+        messages: Sequence[Message],
+        output: type[Output],
+        model: str | None = None,
+        trace_id: str | None = None,
+    ) -> LLMResult[Output]:
+        """Run one billed diagnostic attempt, with the usual deadline and admission gates."""
+        return await self._call(
+            route, messages, output, trace_id=trace_id, model=model, single_attempt=True
+        )
+
+    async def _call[Output: BaseModel](
+        self,
+        route: str,
+        messages: Sequence[Message],
+        output: type[Output],
+        *,
+        trace_id: str | None = None,
+        model: str | None = None,
+        single_attempt: bool = False,
+    ) -> LLMResult[Output]:
+        started = self._clock.now()
+        settings = self._config.routes.get(route)
+        if settings is None:
+            raise ConfigError("未知的 LLM 路由。请检查 llm.toml。")
+        if model is not None and model not in self._config.models:
+            raise ConfigError("未知的 LLM 模型。请检查 llm.toml。")
+        call = _Call(route, trace_id if trace_id is not None else new_trace_id())
+        status: Literal["error", "timeout", "abandoned"] = "error"
+        error_kind = "interrupted"
+        try:
+            deadline = started + timedelta(seconds=settings.deadline_seconds)
+            async with self._clock.timeout_at(deadline):
+                guided = _guided_messages(messages, output)
+                model_name = model if model is not None else settings.model
+                effort = settings.reasoning_effort
+                fallback = settings.fallback
+                if model is not None and fallback is not None and model == fallback.model:
+                    effort = fallback.reasoning_effort
+                primary = self._request(settings, model_name, effort, guided)
+                soft = None
+                if model is None and route != "chat" and settings.soft_limit_model is not None:
+                    soft_effort = effort
+                    if fallback is not None and settings.soft_limit_model == fallback.model:
+                        soft_effort = fallback.reasoning_effort
+                    soft = self._request(settings, settings.soft_limit_model, soft_effort, guided)
+                result = await self._try_model(
+                    call, primary, output, soft, single_attempt, deadline
+                )
+                if result is None and not single_attempt and fallback is not None:
+                    backup = self._request(
+                        settings, fallback.model, fallback.reasoning_effort, guided
+                    )
+                    if (backup.model, backup.reasoning_effort) not in call.models_used:
+                        result = await self._try_model(call, backup, output, soft, False, deadline)
+                if result is None:
+                    raise LLMUnavailable()
+                value, actual_model = result
+                return LLMResult(value, actual_model, tuple(call.call_ids), call.soft_limited)
+        except TimeoutError:
+            status, error_kind = "timeout", "deadline"
+            if call.active is not None and call.active.awaiting_response:
+                active = call.active
+                assert active.ticket is not None
+                active.circuit_event = self._circuit.settle(
+                    active.ticket, "gateway", self._clock.now()
+                )
+            raise DeadlineExceeded() from None
+        except CancelledError:
+            status, error_kind = "abandoned", "cancelled"
+            raise
+        finally:
+            if call.active is not None:
+                try:
+                    await self._finish(call, status, error_kind)
+                finally:
+                    if call.active is not None:
+                        self._release(call)
+
+    def _request(
+        self, route: RouteConfig, model: str, effort: str, messages: Sequence[Message]
+    ) -> Request:
+        spec = self._config.models[model]
+        return Request(
+            model,
+            messages,
+            effort,
+            min(route.max_tokens, spec.max_output_tokens),
+            route.temperature.get(spec.vendor),
+        )
+
+    async def _try_model[Output: BaseModel](
+        self,
+        call: _Call,
+        request: Request,
+        output: type[Output],
+        soft: Request | None,
+        single_attempt: bool,
+        deadline: datetime,
+    ) -> tuple[Output, str] | None:
+        gateway_retries = 0
+        repaired = False
+        expanded = False
+        while True:
+            alternate = None
+            if (
+                soft is not None
+                and soft.model != request.model
+                and (soft.model, soft.reasoning_effort) not in call.models_used
+            ):
+                alternate = replace(
+                    soft,
+                    messages=request.messages,
+                    max_tokens=min(
+                        request.max_tokens, self._config.models[soft.model].max_output_tokens
+                    ),
+                )
+            try:
+                request, response = await self._send(call, request, alternate)
+            except GatewayError as error:
+                active_request = call.last_request
+                if active_request is not None:
+                    request = active_request
+                if single_attempt or gateway_retries >= self._config.retry.max_gateway_retries:
+                    return None
+                self._circuit.check(self._clock.now())
+                await self._wait_to_retry(error, gateway_retries, deadline)
+                gateway_retries += 1
+                continue
+            except RequestRejected:
+                return None
+            if response.finish_reason == "length":
+                await self._finish(call, "invalid_output", "truncated")
+                ceiling = self._config.models[request.model].max_output_tokens
+                max_tokens = min(2 * request.max_tokens, ceiling)
+                if single_attempt or expanded or max_tokens == request.max_tokens:
+                    return None
+                expanded = True
+                request = Request(
+                    request.model,
+                    request.messages,
+                    request.reasoning_effort,
+                    max_tokens,
+                    request.temperature,
+                )
+                continue
+            value, detail = _parse_output(response.content, output)
+            if value is not None:
+                await self._finish(call, "ok")
+                return value, request.model
+            await self._finish(call, "invalid_output", "invalid_output")
+            if single_attempt or repaired:
+                return None
+            repaired = True
+            repair: list[Message] = [
+                {"role": "assistant", "content": response.content or ""},
+                {
+                    "role": "user",
+                    "content": f"上条回复校验失败（{detail}）。请修正并只返回一个 json 对象。",
+                },
+            ]
+            request = Request(
+                request.model,
+                [*request.messages, *repair],
+                request.reasoning_effort,
+                request.max_tokens,
+                request.temperature,
+            )
+
+    async def _send(
+        self, call: _Call, request: Request, soft: Request | None
+    ) -> tuple[Request, Response]:
+        # A known-open gateway rejects even when its slots are all occupied.
+        self._circuit.check(self._clock.now())
+        await self._slots.acquire()
+        active = call.active = _Attempt(new_id(), new_span_id())
+        now = self._clock.now()
+
+        def admit() -> None:
+            active.ticket = self._circuit.admit(self._clock.now())
+
+        def row(candidate: Request) -> CallRequest:
+            return CallRequest(
+                call_id=active.call_id,
+                span_id=active.span_id,
+                trace_id=call.trace_id,
+                route=call.route,
+                provider="opendesign",
+                model=candidate.model,
+                reasoning_effort=candidate.reasoning_effort,
+                world_time=now,
+                attempt=len(call.call_ids) + 1,
+                fallback_of=call.call_ids[0] if call.call_ids else None,
+                reserved_cost=estimate_reservation(
+                    candidate.messages, candidate.max_tokens, self._config.models[candidate.model]
+                ),
+                payload=self._provider.stored_request(candidate),
+            )
+
+        try:
+            reservation = await self._ledger.reserve(
+                row(request), soft=row(soft) if soft else None, admit=admit
+            )
+        except (BudgetExceeded, CircuitOpen):
+            self._release(call)
+            raise
+        if soft is not None and reservation.request.model == soft.model:
+            request = soft
+        call.call_ids.append(active.call_id)
+        call.soft_limited |= reservation.soft_limited
+        active.request = call.last_request = request
+        call.models_used.add((request.model, request.reasoning_effort))
+        active.started = self._clock.now()
+        assert active.ticket is not None
+        active.awaiting_response = True
+        try:
+            active.response = await self._provider.complete(request)
+        except GatewayError as error:
+            active.awaiting_response = False
+            active.error_payload = provider_error_body(error)
+            active.circuit_event = self._circuit.settle(active.ticket, "gateway", self._clock.now())
+            await self._finish(call, "timeout" if error.timeout else "error", "gateway")
+            raise
+        except LLMAuthError as error:
+            active.awaiting_response = False
+            active.error_payload = provider_error_body(error)
+            active.circuit_event = self._circuit.settle(active.ticket, "auth", self._clock.now())
+            await self._finish(call, "error", "auth")
+            raise
+        except RequestRejected as error:
+            active.awaiting_response = False
+            active.error_payload = provider_error_body(error)
+            active.circuit_event = self._circuit.settle(
+                active.ticket, "response", self._clock.now()
+            )
+            await self._finish(call, "error", "request_rejected")
+            raise
+        except CassetteMiss:
+            active.awaiting_response = False
+            await self._finish(call, "error", "cassette_miss")
+            raise
+        active.awaiting_response = False
+        active.circuit_event = self._circuit.settle(active.ticket, "response", self._clock.now())
+        return request, active.response
+
+    async def _finish(
+        self,
+        call: _Call,
+        status: CallStatus,
+        error_kind: str | None = None,
+    ) -> None:
+        active = call.active
+        assert active is not None
+        elapsed = (
+            0
+            if active.started is None
+            else max(0, int((self._clock.now() - active.started).total_seconds() * 1000))
+        )
+        response = active.response
+        if response is None:
+            outcome = CallOutcome(
+                status=status,
+                latency_ms=elapsed,
+                error_kind=error_kind,
+                payload=active.error_payload,
+            )
+        else:
+            assert active.request is not None
+            usage = response.usage
+            cost, source = calculate_cost(
+                usage.input_tokens,
+                usage.cached_input_tokens,
+                usage.output_tokens,
+                usage.platform_cost,
+                self._config.models[active.request.model],
+            )
+            outcome = CallOutcome(
+                status=status,
+                latency_ms=elapsed,
+                error_kind=error_kind,
+                cost=cost,
+                cost_source=source,
+                input_tokens=usage.input_tokens,
+                cached_tokens=usage.cached_input_tokens,
+                output_tokens=usage.output_tokens,
+                reasoning_tokens=usage.reasoning_tokens,
+                finish_reason=response.finish_reason,
+                payload=response.stored_body(),
+            )
+        event = active.circuit_event
+        ledger_event = None
+        if event is not None:
+            ledger_event = LedgerEvent(
+                event.type,
+                payload={
+                    "reason": event.reason,
+                    "consecutive_failures": event.consecutive_failures,
+                },
+                trace_id=call.trace_id,
+                span_id=active.span_id,
+            )
+        await self._ledger.finish(active.call_id, outcome, event=ledger_event)
+        self._release(call)
+
+    def _release(self, call: _Call) -> None:
+        active = call.active
+        assert active is not None
+        if active.ticket is not None:
+            self._circuit.release(active.ticket)
+        call.active = None
+        self._slots.release()
+
+    async def _wait_to_retry(self, error: GatewayError, retries: int, deadline: datetime) -> None:
+        now = self._clock.now()
+        delay = _retry_after(error.retry_after, now)
+        if delay is None:
+            policy = self._config.retry
+            cap = min(policy.backoff_max_seconds, policy.backoff_base_seconds * 2**retries)
+            delay = self._backoff.uniform(cap / 2, cap)
+        remaining = max(0, (deadline - now).total_seconds())
+        await self._clock.sleep_until(now + timedelta(seconds=min(delay, remaining)))
+
+
+def _guided_messages(messages: Sequence[Message], output: type[BaseModel]) -> list[Message]:
+    extra = output.model_config.get("json_schema_extra")
+    example = extra.get("example") if isinstance(extra, dict) else None
+    if not isinstance(example, dict):
+        raise ValueError("LLM 输出模型必须在 json_schema_extra['example'] 中定义 JSON 对象样例。")
+    instruction = "请只输出一个 json 对象。样例：" + dumps(
+        example, ensure_ascii=False, allow_nan=False
+    )
+    guided = list(messages)
+    for index in range(len(guided) - 1, -1, -1):
+        if guided[index]["role"] == "system":
+            content = guided[index]["content"]
+            guided[index] = {
+                "role": "system",
+                "content": (
+                    f"{content}\n\n{instruction}"
+                    if isinstance(content, str)
+                    else [*content, {"type": "text", "text": instruction}]
+                ),
+            }
+            break
+    else:
+        guided.insert(0, {"role": "system", "content": instruction})
+    return guided
+
+
+def _invalid_constant(_: str) -> None:
+    raise ValueError("JSON 不支持非有限数值")
+
+
+def _parse_output[Output: BaseModel](
+    content: str | None, output: type[Output]
+) -> tuple[Output | None, str]:
+    if not content or not content.strip():
+        return None, "模型返回空内容"
+    try:
+        data = loads(content, parse_constant=_invalid_constant)
+    except JSONDecodeError as error:
+        return None, f"第 {error.lineno} 行第 {error.colno} 列的 JSON 格式有误"
+    except (ValueError, RecursionError):
+        return None, "JSON 格式有误"
+    if not isinstance(data, dict):
+        return None, "应返回 JSON 对象"
+    try:
+        return output.model_validate(data), ""
+    except ValidationError as error:
+        return None, "; ".join(
+            f"{'.'.join(map(str, item['loc']))} ({item['type']})"
+            for item in error.errors(include_input=False, include_context=False, include_url=False)
+        )
+
+
+def _retry_after(value: str | None, now: datetime) -> float | None:
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                return None
+            seconds = (retry_at - now).total_seconds()
+        except (ValueError, OverflowError):
+            return None
+    return max(0, seconds) if isfinite(seconds) else None

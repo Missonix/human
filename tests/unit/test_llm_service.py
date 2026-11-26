@@ -1,0 +1,411 @@
+import asyncio
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import cast
+from uuid import UUID
+
+import pytest
+from pydantic import BaseModel, ConfigDict
+
+from human.config import LLMConfig, load_config
+from human.core.clock import SimClock
+from human.core.errors import CircuitOpen, DeadlineExceeded, LLMAuthError, LLMUnavailable
+from human.core.events import EventType
+from human.core.rng import Rng
+from human.llm.provider import (
+    FakeProvider,
+    FakeStep,
+    GatewayError,
+    Message,
+    RequestRejected,
+    Response,
+)
+from human.llm.service import LLM
+from human.store.llm_ledger import CallOutcome, CallRequest, LedgerEvent, LLMLedger, Reservation
+
+
+class Output(BaseModel):
+    model_config = ConfigDict(json_schema_extra={"example": {"reply": "收到"}})
+    reply: str
+
+
+class NoExample(BaseModel):
+    reply: str
+
+
+class MemoryLedger:
+    def __init__(self, *, soft_limit: bool = False, soft_from_attempt: int = 2**31) -> None:
+        self.soft_limit = soft_limit
+        self.soft_from_attempt = soft_from_attempt
+        self.requests: list[CallRequest] = []
+        self.outcomes: dict[UUID, CallOutcome] = {}
+        self.events: list[LedgerEvent] = []
+
+    async def reserve(
+        self, primary: CallRequest, *, soft: CallRequest | None, admit: Callable[[], None]
+    ) -> Reservation:
+        admit()
+        limited = self.soft_limit or primary.attempt >= self.soft_from_attempt
+        chosen = soft if limited and soft is not None else primary
+        self.requests.append(chosen)
+        return Reservation(chosen, limited)
+
+    async def finish(
+        self, call_id: UUID, outcome: CallOutcome, *, event: LedgerEvent | None = None
+    ) -> None:
+        self.outcomes[call_id] = outcome
+        if event is not None:
+            self.events.append(event)
+
+
+@pytest.fixture
+def settings() -> LLMConfig:
+    return load_config(Path("config/sandbox.toml"), read_dotenv=False).llm
+
+
+START = datetime.fromisoformat("2026-11-26T08:00:00+08:00")
+MESSAGES: list[Message] = [
+    {"role": "system", "content": "人设"},
+    {"role": "user", "content": "你好"},
+]
+OK = Response('{"reply":"你好呀"}', "stop")
+
+
+def tuned(settings: LLMConfig, *, route: str = "chat", **changes: object) -> LLMConfig:
+    return settings.model_copy(
+        update={
+            "routes": {**settings.routes, route: settings.routes[route].model_copy(update=changes)}
+        }
+    )
+
+
+def rig(settings: LLMConfig, *steps: Response | BaseException | FakeStep, soft_limit: bool = False):
+    clock = SimClock(START)
+    ledger = MemoryLedger(soft_limit=soft_limit)
+    provider = FakeProvider(clock, steps)
+    service = LLM(settings, clock, Rng(5), provider, cast(LLMLedger, ledger))
+    return clock, provider, ledger, service
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("steps", "statuses", "uses_fallback"),
+    [
+        ([Response("bad json", "stop"), OK], ["invalid_output", "ok"], False),
+        (
+            [Response("  ", "stop"), Response('{"reply": 3}', "stop"), OK],
+            ["invalid_output", "invalid_output", "ok"],
+            True,
+        ),
+        ([RequestRejected(), OK], ["error", "ok"], True),
+    ],
+)
+async def test_repair_and_fallback(settings, steps, statuses, uses_fallback) -> None:
+    clock, provider, ledger, service = rig(settings, *steps)
+    await clock.advance(timedelta(0))
+    task = clock.spawn(service.call(route="chat", messages=MESSAGES, output=Output), name="chat")
+    try:
+        await clock.advance(timedelta(0))
+        result = task.result()
+        assert result.output.reply == "你好呀"
+        assert [ledger.outcomes[call_id].status for call_id in result.call_ids] == statuses
+        assert [row.attempt for row in ledger.requests] == list(range(1, len(statuses) + 1))
+        assert all(row.fallback_of == result.call_ids[0] for row in ledger.requests[1:])
+        assert len({row.trace_id for row in ledger.requests}) == 1
+        assert len({row.span_id for row in ledger.requests}) == len(statuses)
+        route = settings.routes["chat"]
+        assert route.fallback is not None
+        expected = route.fallback.model if uses_fallback else route.model
+        effort = route.fallback.reasoning_effort if uses_fallback else route.reasoning_effort
+        assert result.model == expected
+        assert provider.requests[-1].reasoning_effort == effort
+        assert "人设\n\n" in provider.requests[0].messages[0]["content"]
+        assert "json" in provider.requests[0].messages[0]["content"]
+        if not isinstance(steps[0], RequestRejected):
+            assert provider.requests[1].messages[-2]["content"] == steps[0].content
+            assert "校验失败" in provider.requests[1].messages[-1]["content"]
+        if uses_fallback:
+            assert len(provider.requests[-1].messages) == len(MESSAGES)
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+async def test_truncation_doubles_and_caps_tokens(settings) -> None:
+    base = settings.routes["chat"]
+    ceiling = settings.models[base.model].max_output_tokens
+    changed = tuned(settings, max_tokens=ceiling - 5)
+    clock, provider, ledger, service = rig(changed, Response('{"reply":"', "length"), OK)
+    await clock.advance(timedelta(0))
+    task = clock.spawn(service.call(route="chat", messages=MESSAGES, output=Output), name="chat")
+    try:
+        await clock.advance(timedelta(0))
+        result = task.result()
+        assert [req.max_tokens for req in provider.requests] == [ceiling - 5, ceiling]
+        assert provider.requests[0].messages == provider.requests[1].messages
+        assert ledger.outcomes[result.call_ids[0]].finish_reason == "length"
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+async def test_all_invalid_raises_and_missing_example_never_requests(settings) -> None:
+    invalid = Response(None, "stop")
+    clock, provider, _, service = rig(settings, invalid, invalid, invalid, invalid)
+    await clock.advance(timedelta(0))
+    missing = clock.spawn(
+        service.call(route="chat", messages=MESSAGES, output=NoExample), name="missing"
+    )
+    task = clock.spawn(service.call(route="chat", messages=MESSAGES, output=Output), name="chat")
+    try:
+        await clock.advance(timedelta(0))
+        with pytest.raises(ValueError, match="example"):
+            missing.result()
+        with pytest.raises(LLMUnavailable):
+            task.result()
+        assert len(provider.requests) == 4
+        assert provider.requests[1].model != provider.requests[2].model
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+async def test_soft_limit_only_switches_non_chat(settings) -> None:
+    cheap = "deepseek-v4.1-flash-eco"
+    changed = tuned(tuned(settings, soft_limit_model=cheap), route="digest", soft_limit_model=cheap)
+    clock, provider, _, service = rig(changed, OK, OK, soft_limit=True)
+    await clock.advance(timedelta(0))
+    chat = clock.spawn(service.call(route="chat", messages=MESSAGES, output=Output), name="chat")
+    digest = clock.spawn(
+        service.call(route="digest", messages=MESSAGES, output=Output), name="digest"
+    )
+    try:
+        await clock.advance(timedelta(0))
+        assert chat.result().model == settings.routes["chat"].model
+        assert digest.result().model == cheap
+        assert chat.result().soft_limited and digest.result().soft_limited
+        assert {req.model for req in provider.requests} == {cheap, settings.routes["chat"].model}
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", [Response('{"reply":', "length"), GatewayError("0")])
+async def test_retry_rechecks_soft_limit_with_current_request(settings, first) -> None:
+    cheap = "deepseek-v4.1-flash-eco"
+    changed = tuned(settings, route="digest", soft_limit_model=cheap)
+    clock, provider, ledger, service = rig(changed, first, OK)
+    ledger.soft_from_attempt = 2
+    await clock.advance(timedelta(0))
+    task = clock.spawn(
+        service.call(route="digest", messages=MESSAGES, output=Output), name="digest"
+    )
+    try:
+        await clock.advance(timedelta(0))
+        assert task.result().model == cheap
+        assert task.result().soft_limited
+        primary, retry = provider.requests
+        assert primary.model == settings.routes["digest"].model
+        assert retry.model == cheap
+        assert retry.max_tokens == primary.max_tokens * (2 if isinstance(first, Response) else 1)
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+async def test_five_calls_use_three_slots(settings) -> None:
+    clock, _, ledger, service = rig(settings, *[FakeStep(OK, delay_seconds=10)] * 5)
+    await clock.advance(timedelta(0))
+    tasks = [
+        clock.spawn(service.call(route="chat", messages=MESSAGES, output=Output), name=f"chat-{i}")
+        for i in range(5)
+    ]
+    try:
+        await clock.advance(timedelta(0))
+        assert len(ledger.requests) == 3 and not ledger.outcomes
+        await clock.advance(timedelta(seconds=10))
+        assert [task.done() for task in tasks] == [True, True, True, False, False]
+        assert len(ledger.requests) == 5 and len(ledger.outcomes) == 3
+        await clock.advance(timedelta(seconds=10))
+        for task in tasks:
+            assert task.result().output.reply == "你好呀"
+        assert [row.world_time for row in ledger.requests] == [START] * 3 + [
+            START + timedelta(seconds=10)
+        ] * 2
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_deadline_or_cancel_releases_slot_after_terminalization(settings, cancel) -> None:
+    changed = tuned(settings, deadline_seconds=5)
+    changed = changed.model_copy(
+        update={"provider": changed.provider.model_copy(update={"max_concurrency": 1})}
+    )
+    clock, _, ledger, service = rig(changed, FakeStep(OK, delay_seconds=20), OK)
+    await clock.advance(timedelta(0))
+
+    async def first() -> str:
+        try:
+            await service.call(route="chat", messages=MESSAGES, output=Output)
+        except asyncio.CancelledError:
+            assert cancel
+            return "cancelled"
+        return "unexpected success"
+
+    one = clock.spawn(first(), name="slow")
+    two = clock.spawn(
+        service.call(route="digest", messages=MESSAGES, output=Output), name="waiting"
+    )
+    try:
+        await clock.advance(timedelta(0))
+        assert len(ledger.requests) == 1
+        if cancel:
+            await clock.advance(timedelta(seconds=1))
+            one.cancel()
+            await clock.advance(timedelta(0))
+            assert one.result() == "cancelled"
+        else:
+            await clock.advance(timedelta(seconds=5))
+            with pytest.raises(DeadlineExceeded):
+                one.result()
+        assert ledger.outcomes[ledger.requests[0].call_id].status == (
+            "abandoned" if cancel else "timeout"
+        )
+        assert two.result().output.reply == "你好呀"
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+async def test_retry_after_releases_slot_and_counts_toward_deadline(settings) -> None:
+    changed = tuned(settings, deadline_seconds=3)
+    changed = changed.model_copy(
+        update={"provider": changed.provider.model_copy(update={"max_concurrency": 1})}
+    )
+    clock, provider, _, service = rig(changed, GatewayError(retry_after="4"), OK)
+    await clock.advance(timedelta(0))
+    one = clock.spawn(service.call(route="chat", messages=MESSAGES, output=Output), name="backoff")
+    two = clock.spawn(service.call(route="digest", messages=MESSAGES, output=Output), name="other")
+    try:
+        await clock.advance(timedelta(0))
+        assert two.result().output.reply == "你好呀"
+        assert not one.done()
+        await clock.advance(timedelta(seconds=3))
+        with pytest.raises(DeadlineExceeded):
+            one.result()
+        assert len(provider.requests) == 2
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+async def test_auth_opens_circuit_without_fallback(settings) -> None:
+    clock, provider, ledger, service = rig(settings, LLMAuthError(), OK)
+    await clock.advance(timedelta(0))
+    one = clock.spawn(service.call(route="chat", messages=MESSAGES, output=Output), name="auth")
+    two = clock.spawn(service.call(route="digest", messages=MESSAGES, output=Output), name="denied")
+    try:
+        await clock.advance(timedelta(0))
+        with pytest.raises(LLMAuthError):
+            one.result()
+        with pytest.raises(CircuitOpen):
+            two.result()
+        assert len(provider.requests) == 1
+        assert [event.event_type for event in ledger.events] == [EventType.LLM_CIRCUIT_OPENED]
+        assert ledger.events[0].payload["reason"] == "auth"
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+async def test_circuit_probes_once_then_doubles_cooldown(settings) -> None:
+    changed = settings.model_copy(
+        update={
+            "circuit": settings.circuit.model_copy(
+                update={"failure_threshold": 2, "cooldown_seconds": 5, "cooldown_max_seconds": 10}
+            )
+        }
+    )
+    clock, provider, ledger, service = rig(
+        changed,
+        GatewayError(),
+        GatewayError(),
+        FakeStep(GatewayError(), delay_seconds=1),
+        Response("bad JSON", "stop"),
+        OK,
+    )
+    await clock.advance(timedelta(0))
+
+    def probe(name):
+        return clock.spawn(service.probe(route="chat", messages=MESSAGES, output=Output), name=name)
+
+    async def check_failure(name, error, wait=0):
+        task = probe(name)
+        await clock.advance(timedelta(seconds=wait))
+        with pytest.raises(error):
+            task.result()
+
+    try:
+        await check_failure("gateway-1", LLMUnavailable)
+        await check_failure("gateway-2", LLMUnavailable)
+        await check_failure("open", CircuitOpen)
+        await clock.advance(timedelta(seconds=5))
+        first_probe = probe("single probe")
+        await check_failure("concurrent", CircuitOpen)
+        await clock.advance(timedelta(seconds=1))
+        with pytest.raises(LLMUnavailable):
+            first_probe.result()
+        await clock.advance(timedelta(seconds=9))
+        await check_failure("still open", CircuitOpen)
+        await clock.advance(timedelta(seconds=1))
+        await check_failure("bad JSON proves gateway reachable", LLMUnavailable)
+        success = probe("recovered")
+        await clock.advance(timedelta(0))
+        assert success.result().output.reply == "你好呀"
+        assert len(provider.requests) == 5
+        assert [event.event_type for event in ledger.events] == [
+            EventType.LLM_CIRCUIT_OPENED,
+            EventType.LLM_CIRCUIT_OPENED,
+            EventType.LLM_CIRCUIT_CLOSED,
+        ]
+        assert [event.payload["consecutive_failures"] for event in ledger.events] == [2, 3, 3]
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+async def test_half_open_rejects_while_probe_holds_only_slot(settings) -> None:
+    changed = settings.model_copy(
+        update={
+            "provider": settings.provider.model_copy(update={"max_concurrency": 1}),
+            "circuit": settings.circuit.model_copy(
+                update={"failure_threshold": 1, "cooldown_seconds": 1}
+            ),
+        }
+    )
+    clock, provider, _, service = rig(changed, GatewayError(), FakeStep(OK, delay_seconds=5))
+    await clock.advance(timedelta(0))
+
+    def probe(name):
+        return clock.spawn(service.probe(route="chat", messages=MESSAGES, output=Output), name=name)
+
+    try:
+        trigger = probe("open circuit")
+        await clock.advance(timedelta(seconds=1))
+        with pytest.raises(LLMUnavailable):
+            trigger.result()
+        trial = probe("trial")
+        await clock.advance(timedelta(0))
+        other = probe("must refuse now")
+        await clock.advance(timedelta(0))
+        with pytest.raises(CircuitOpen):
+            other.result()
+        assert not trial.done()
+        await clock.advance(timedelta(seconds=5))
+        assert trial.result().output.reply == "你好呀"
+        assert len(provider.requests) == 2
+    finally:
+        await clock.close()
