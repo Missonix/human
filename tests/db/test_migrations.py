@@ -45,7 +45,7 @@ async def test_migration_creates_schema_and_rerun_preserves_ledger(empty_databas
 
 
 @pytest.mark.asyncio
-async def test_llm_migration_preserves_v1_call_and_supports_abandoned(
+async def test_llm_migrations_preserve_existing_calls_and_create_nullable_runner_id(
     empty_database: Config, tmp_path: Path
 ) -> None:
     migrations = files("human").joinpath("store", "migrations")
@@ -67,7 +67,9 @@ async def test_llm_migration_preserves_v1_call_and_supports_abandoned(
             """,
             (legacy_id, character_id),
         )
-        assert await migrate(conn) == (2,)
+        second = "0002_llm_ledger.sql"
+        (tmp_path / second).write_bytes(migrations.joinpath(second).read_bytes())
+        assert await migrate(conn, directory=tmp_path) == (2,)
         assert await (
             await conn.execute(
                 "SELECT status, cost, reserved_cost, finish_reason, cost_source "
@@ -88,6 +90,10 @@ async def test_llm_migration_preserves_v1_call_and_supports_abandoned(
                 (fresh_id, character_id),
             )
         ).fetchone() == (True, "abandoned")
+        assert await migrate(conn) == (3,)
+        assert await (
+            await conn.execute("SELECT status, runner_id FROM public.llm_calls ORDER BY status")
+        ).fetchall() == [("abandoned", None), ("ok", None)]
 
 
 @pytest.mark.asyncio

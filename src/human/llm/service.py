@@ -90,11 +90,11 @@ class _Call:
     models_used: set[tuple[str, str]] = field(default_factory=set)
 
 
-async def open_ledger(config: Config, clock: Clock) -> LLMLedger:
+async def open_ledger(config: Config, clock: Clock, *, recover: bool = True) -> LLMLedger:
     with clock.no_park("llm ledger"):
         async with startup.check(config) as conn:
             character_id, _, _, _ = await startup.character_state(conn, config.character)
-    return await LLMLedger.open(config, clock, character_id)
+    return await LLMLedger.open(config, clock, character_id, recover=recover)
 
 
 class LLM:

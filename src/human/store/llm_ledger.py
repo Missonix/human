@@ -20,6 +20,7 @@ from human.config import Config, LLMConfig, ModelConfig
 from human.core.clock import TZ, Clock
 from human.core.errors import BudgetExceeded, CircuitOpen
 from human.core.events import EventType
+from human.core.ids import new_id
 from human.store.events import append_event
 
 if TYPE_CHECKING:
@@ -184,9 +185,13 @@ class LLMLedger:
         self._clock = clock
         self._character_id = character_id
         self._pool = pool
+        self._runner_id = new_id()
+        self._attached = False
 
     @classmethod
-    async def open(cls, config: Config, clock: Clock, character_id: UUID) -> LLMLedger:
+    async def open(
+        cls, config: Config, clock: Clock, character_id: UUID, *, recover: bool = True
+    ) -> LLMLedger:
         database = config.database
         pool = AsyncConnectionPool(
             kwargs={
@@ -207,11 +212,17 @@ class LLMLedger:
         ledger = cls(config.llm, clock, character_id, pool)
         try:
             await pool.open(wait=True, timeout=5)
-            await ledger._recover_abandoned()
+            if recover:
+                await ledger._recover_abandoned()
         except BaseException:
             await pool.close()
             raise
         return ledger
+
+    def attach(self) -> None:
+        if self._attached:
+            raise RuntimeError("同一个账本只能绑定一个 LLM。")
+        self._attached = True
 
     async def close(self) -> None:
         await self._pool.close()
@@ -236,9 +247,10 @@ class LLMLedger:
                 """
                 UPDATE public.llm_calls
                 SET status = 'abandoned', error_kind = 'process_interrupted', finished_at = now()
-                WHERE status = 'in_flight' AND started_at < now() - %s
+                WHERE status = 'in_flight'
+                  AND (runner_id IS DISTINCT FROM %s OR started_at < now() - %s)
                 """,
-                (timedelta(seconds=longest_deadline),),
+                (self._runner_id, timedelta(seconds=longest_deadline)),
             )
 
     async def _scopes(
@@ -398,8 +410,8 @@ class LLMLedger:
             """
             INSERT INTO public.llm_calls (
                 call_id, character_id, trace_id, span_id, route, provider, model, reasoning_effort,
-                status, reserved_cost, currency, world_time, attempt, fallback_of
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'in_flight', %s, 'CNY', %s, %s, %s)
+                status, reserved_cost, currency, world_time, attempt, fallback_of, runner_id
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'in_flight', %s, 'CNY', %s, %s, %s, %s)
             """,
             (
                 request.call_id,
@@ -414,6 +426,7 @@ class LLMLedger:
                 request.world_time,
                 request.attempt,
                 request.fallback_of,
+                self._runner_id,
             ),
         )
         await conn.execute(

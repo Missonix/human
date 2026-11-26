@@ -92,35 +92,32 @@ async def test_bookkeeping_survives_business_rollback_and_keeps_full_body(
 
 
 @pytest.mark.asyncio
-async def test_open_recovers_stale_only_and_purge_keeps_the_ledger(
-    sandbox_database: Config,
-) -> None:
+async def test_open_recovers_previous_runner_immediately(sandbox_database: Config) -> None:
     clock = RealClock()
-    stale, fresh = _request(clock), _request(clock)
+    previous, legacy = _request(clock), _request(clock)
     ledger = await _open_ledger(sandbox_database, clock)
     try:
-        await ledger.reserve(stale, admit=lambda: None)
-        await ledger.reserve(fresh, admit=lambda: None)
+        await ledger.reserve(previous, admit=lambda: None)
+        await ledger.reserve(legacy, admit=lambda: None)
     finally:
         await ledger.close()
 
     async with connect(sandbox_database) as conn:
+        started = await (
+            await conn.execute(
+                "SELECT COUNT(DISTINCT runner_id), bool_and(started_at > now() - interval '30 seconds') "
+                "FROM public.llm_calls"
+            )
+        ).fetchone()
+        assert started == (1, True)
         await conn.execute(
-            "UPDATE public.llm_calls SET started_at = now() - interval '1 day' WHERE call_id = %s",
-            (stale.call_id,),
-        )
-        await conn.execute(
-            "UPDATE public.llm_call_payloads SET retain_until = now() - interval '1 second' "
-            "WHERE call_id = %s",
-            (stale.call_id,),
+            "UPDATE public.llm_calls SET runner_id = NULL WHERE call_id = %s", (legacy.call_id,)
         )
     recovered = await _open_ledger(sandbox_database, clock)
     try:
         state = await recovered.budget_state("chat")
         assert state.daily_spend == state.monthly_spend == state.route_daily_spend == Decimal(".02")
-        assert await recovered.purge() == 1
-        assert await recovered.purge() == 0
-        await recovered.finish(stale.call_id, CallOutcome("ok", 0))
+        await recovered.finish(previous.call_id, CallOutcome("ok", 0))
     finally:
         await recovered.close()
         await clock.close()
@@ -129,15 +126,43 @@ async def test_open_recovers_stale_only_and_purge_keeps_the_ledger(
         assert await (
             await conn.execute(
                 """
-                SELECT status, error_kind, finished_at IS NOT NULL, p.call_id IS NOT NULL
-                FROM public.llm_calls AS c LEFT JOIN public.llm_call_payloads AS p USING (call_id)
-                ORDER BY c.call_id
+                SELECT status, error_kind, finished_at IS NOT NULL, runner_id IS NULL
+                FROM public.llm_calls ORDER BY call_id
                 """
             )
         ).fetchall() == [
             ("abandoned", "process_interrupted", True, False),
-            ("in_flight", None, False, True),
+            ("abandoned", "process_interrupted", True, True),
         ]
+
+
+@pytest.mark.asyncio
+async def test_recovery_preserves_current_runner_until_its_age_exceeds_deadline(
+    sandbox_database: Config,
+) -> None:
+    clock = RealClock()
+    fresh, stale = _request(clock), _request(clock)
+    ledger = await _open_ledger(sandbox_database, clock)
+    try:
+        await ledger.reserve(fresh, admit=lambda: None)
+        await ledger.reserve(stale, admit=lambda: None)
+        async with connect(sandbox_database) as conn:
+            await conn.execute(
+                "UPDATE public.llm_calls SET started_at = now() - interval '1 day' WHERE call_id = %s",
+                (stale.call_id,),
+            )
+            await ledger._recover_abandoned()
+            assert await (
+                await conn.execute(
+                    "SELECT call_id, status, error_kind FROM public.llm_calls ORDER BY call_id"
+                )
+            ).fetchall() == [
+                (fresh.call_id, "in_flight", None),
+                (stale.call_id, "abandoned", "process_interrupted"),
+            ]
+    finally:
+        await ledger.close()
+        await clock.close()
 
 
 @pytest.mark.asyncio

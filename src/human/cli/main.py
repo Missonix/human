@@ -248,7 +248,7 @@ def llm_bench(
 
 
 async def _purge_payloads(config: Config) -> int:
-    ledger = await open_ledger(config, RealClock())
+    ledger = await open_ledger(config, RealClock(), recover=False)
     try:
         return await ledger.purge()
     finally:
