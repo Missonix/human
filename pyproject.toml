@@ -50,6 +50,9 @@ markers = [
 target-version = "py312"
 line-length = 100
 
+[tool.ruff.format]
+exclude = ["docs/**/*.md"]
+
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I", "TID251"]
 

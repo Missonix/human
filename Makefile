@@ -11,11 +11,11 @@ db-down:
 
 lint:
 	uv run ruff check .
-	uv run ruff format --check --extend-exclude docs/plans/tasks/M1-llm.md .
+	uv run ruff format --check .
 	uv run mypy src/human
 
 fmt:
-	uv run ruff format --extend-exclude docs/plans/tasks/M1-llm.md .
+	uv run ruff format .
 	uv run ruff check --fix .
 
 test-fast:
