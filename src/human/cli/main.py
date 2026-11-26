@@ -188,11 +188,15 @@ def llm_ping(
             typer.echo(f"回复 {reply.reply}")
             return
         typer.echo(f"模型 {sample.model}，耗时 {sample.latency_ms} ms")
-        typer.echo(
-            f"token 输入 {sample.input_tokens}，缓存命中 {sample.cached_tokens}，"
-            f"输出 {sample.output_tokens}，思考 {sample.reasoning_tokens}"
-        )
-        typer.echo(f"finish_reason {sample.finish_reason}，估算 ¥{sample.estimated_cost:.6f}")
+        if sample.cost_source == "platform":
+            typer.echo("token 用量缺失")
+        else:
+            typer.echo(
+                f"token 输入 {sample.input_tokens}，缓存命中 {sample.cached_tokens}，"
+                f"输出 {sample.output_tokens}，思考 {sample.reasoning_tokens}"
+            )
+        cost_label = "实收" if sample.cost_source == "platform" else "估算"
+        typer.echo(f"finish_reason {sample.finish_reason}，{cost_label} ¥{sample.cost:.6f}")
         typer.echo(f"回复 {reply.reply}")
 
 
@@ -248,7 +252,12 @@ def llm_bench(
                 else "无用量"
             )
             typer.echo(f"第 {index} 次缓存命中比例 {ratio}")
-        typer.echo(f"估算总花费 ¥{sum(s.estimated_cost for s in measured):.6f}")
+        estimates = [sample.cost for sample in measured if sample.cost_source == "estimate"]
+        platform_costs = [sample.cost for sample in measured if sample.cost_source == "platform"]
+        if estimates or not platform_costs:
+            typer.echo(f"估算总花费 ¥{sum(estimates):.6f}")
+        if platform_costs:
+            typer.echo(f"实收总额 ¥{sum(platform_costs):.6f}")
 
 
 async def _purge_payloads(config: Config) -> int:

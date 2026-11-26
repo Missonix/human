@@ -37,8 +37,9 @@ def test_sandbox_ping_refuses_before_creating_a_caller(monkeypatch: pytest.Monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("has_token_counts", [True, False], ids=["tokens", "amount_only"])
 async def test_ping_prints_safe_usage_and_purge_preserves_accounting(
-    database_factory, monkeypatch: pytest.MonkeyPatch
+    database_factory, monkeypatch: pytest.MonkeyPatch, has_token_counts: bool
 ) -> None:
     rehearsal = await database_factory(Environment.REHEARSAL)
     dummy_key = "fake-ping-credential-not-for-output"
@@ -59,6 +60,14 @@ async def test_ping_prints_safe_usage_and_purge_preserves_accounting(
     def handle(request: httpx.Request) -> httpx.Response:
         assert request.headers["Authorization"] == f"Bearer {dummy_key}"
         calls.append(json.loads(request.content))
+        usage: dict[str, object] = {"cost_cny": "0.025"}
+        if has_token_counts:
+            usage.update(
+                prompt_tokens=12,
+                prompt_tokens_details={"cached_tokens": 4},
+                completion_tokens=8,
+                completion_tokens_details={"reasoning_tokens": 2},
+            )
         return httpx.Response(
             200,
             json={
@@ -72,13 +81,7 @@ async def test_ping_prints_safe_usage_and_purge_preserves_accounting(
                         },
                     }
                 ],
-                "usage": {
-                    "prompt_tokens": 12,
-                    "prompt_tokens_details": {"cached_tokens": 4},
-                    "completion_tokens": 8,
-                    "completion_tokens_details": {"reasoning_tokens": 2},
-                    "cost_cny": "0.025",
-                },
+                "usage": usage,
             },
         )
 
@@ -107,8 +110,12 @@ async def test_ping_prints_safe_usage_and_purge_preserves_accounting(
     assert len(measurement_traces) == 1
     assert calls[0]["model"] == model
     assert f"模型 {model}，耗时" in result.output
-    assert "token 输入 12，缓存命中 4，输出 8，思考 2" in result.output
-    assert "finish_reason stop，估算 ¥0.000296" in result.output
+    if has_token_counts:
+        assert "token 输入 12，缓存命中 4，输出 8，思考 2" in result.output
+        assert "finish_reason stop，估算 ¥0.000296" in result.output
+    else:
+        assert "token 用量缺失" in result.output
+        assert "finish_reason stop，实收 ¥0.025000" in result.output
     assert "回复 你好 [redacted]" in result.output
 
     stale_call = new_id()

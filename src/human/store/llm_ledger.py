@@ -93,7 +93,8 @@ class CallMeasurement:
     output_tokens: int
     reasoning_tokens: int
     finish_reason: str | None
-    estimated_cost: Decimal
+    cost: Decimal
+    cost_source: CostSource
     error_kind: str | None = None
 
 
@@ -566,8 +567,8 @@ class LLMLedger:
             rows = await (
                 await conn.execute(
                     """
-                    SELECT trace_id, model, COALESCE(latency_ms, 0), COALESCE(input_tokens, 0),
-                           COALESCE(cached_tokens, 0), COALESCE(output_tokens, 0),
+                    SELECT trace_id, model, COALESCE(latency_ms, 0), input_tokens,
+                           COALESCE(cached_tokens, 0), output_tokens,
                            COALESCE(reasoning_tokens, 0), finish_reason, cost, cost_source, error_kind
                     FROM public.llm_calls
                     WHERE character_id = %s AND trace_id = ANY(%s) AND finished_at IS NOT NULL
@@ -594,9 +595,9 @@ class LLMLedger:
                     str,
                     str,
                     int,
+                    int | None,
                     int,
-                    int,
-                    int,
+                    int | None,
                     int,
                     str | None,
                     Decimal | None,
@@ -605,11 +606,24 @@ class LLMLedger:
                 ],
                 row,
             )
-            if source != "estimate" or cost is None:
-                cost, _ = calculate_cost(
-                    inputs, cached, outputs, None, self._settings.models[model]
+            if (
+                cost is None
+                or source is None
+                or (source == "platform" and inputs is not None and outputs is not None)
+            ):
+                cost, source = calculate_cost(
+                    inputs or 0, cached, outputs or 0, None, self._settings.models[model]
                 )
             result[trace] = CallMeasurement(
-                model, latency, inputs, cached, outputs, reasoning, reason, cost, error
+                model,
+                latency,
+                inputs or 0,
+                cached,
+                outputs or 0,
+                reasoning,
+                reason,
+                cost,
+                source,
+                error,
             )
         return result

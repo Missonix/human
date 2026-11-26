@@ -23,7 +23,8 @@ def test_benchmark_uses_ledger_errors_for_sent_requests() -> None:
         output_tokens=0,
         reasoning_tokens=0,
         finish_reason=None,
-        estimated_cost=Decimal(0),
+        cost=Decimal(0),
+        cost_source="estimate",
     )
     failures = {
         "first": "LLMUnavailable",
