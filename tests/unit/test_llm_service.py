@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import cast
 from uuid import UUID
@@ -24,6 +25,7 @@ from human.llm.provider import (
     FakeStep,
     GatewayError,
     Message,
+    RecordingProvider,
     RequestRejected,
     Response,
 )
@@ -136,6 +138,75 @@ async def test_repair_and_fallback(settings, steps, statuses, uses_fallback) -> 
             assert "校验失败" in provider.requests[1].messages[-1]["content"]
         if uses_fallback:
             assert len(provider.requests[-1].messages) == len(MESSAGES)
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("usage", "cost_source", "expected_cost", "missing"),
+    [
+        (None, "estimate", None, True),
+        ({"prompt_tokens": 0, "completion_tokens": 0}, "estimate", Decimal("0"), False),
+        ({"cost_cny": "0.2"}, "platform", Decimal("0.2"), True),
+    ],
+)
+async def test_missing_usage_is_charged_without_overwriting_platform_cost(
+    settings, usage, cost_source, expected_cost, missing
+) -> None:
+    body = {"choices": [{"message": {"content": OK.content}, "finish_reason": "stop"}]}
+    if usage is not None:
+        body["usage"] = usage
+    clock, _, ledger, service = rig(settings, Response.from_body(body))
+    await clock.advance(timedelta(0))
+    task = clock.spawn(service.call(route="chat", messages=MESSAGES, output=Output), name="chat")
+    try:
+        await clock.advance(timedelta(0))
+        (call_id,) = task.result().call_ids
+        outcome = ledger.outcomes[call_id]
+        assert outcome.status == "ok" and outcome.cost_source == cost_source
+        if expected_cost is None:
+            assert outcome.cost == ledger.requests[0].reserved_cost > 0
+        else:
+            assert outcome.cost == expected_cost
+        assert outcome.input_tokens == (None if missing else 0)
+        assert outcome.payload.get("usage_missing", False) is missing
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+async def test_recording_failure_happens_after_charging_and_does_not_discard_reply(
+    settings, tmp_path, monkeypatch, caplog
+) -> None:
+    clock = SimClock(START)
+    ledger = MemoryLedger()
+    reply = Response.from_body(
+        {
+            "choices": [{"message": {"content": OK.content}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 10},
+        }
+    )
+    fake = FakeProvider(clock, [reply])
+    recorder = RecordingProvider(fake, tmp_path / "cassette.json")
+    attempted = []
+
+    def fail_to_record(request, response):
+        (outcome,) = ledger.outcomes.values()
+        assert outcome.cost == Decimal(".000140") and outcome.output_tokens == 10
+        assert request == fake.requests[0] and response is reply
+        attempted.append(True)
+        raise OSError("private file path")
+
+    monkeypatch.setattr(recorder, "record", fail_to_record)
+    service = LLM(settings, clock, Rng(5), recorder, cast(LLMLedger, ledger))
+    await clock.advance(timedelta(0))
+    task = clock.spawn(service.call(route="chat", messages=MESSAGES, output=Output), name="chat")
+    try:
+        await clock.advance(timedelta(0))
+        assert task.result().output.reply == "你好呀"
+        assert attempted == [True]
+        assert "账本已结算" in caplog.text and "private file path" not in caplog.text
     finally:
         await clock.close()
 

@@ -6,8 +6,10 @@ from asyncio import CancelledError
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from json import JSONDecodeError, dumps, loads
+from logging import getLogger
 from math import isfinite
 from typing import Literal
 from uuid import UUID
@@ -34,6 +36,7 @@ from human.llm.provider import (
     Message,
     OpenDesignProvider,
     Provider,
+    RecordingProvider,
     Request,
     RequestRejected,
     Response,
@@ -44,11 +47,14 @@ from human.store.llm_ledger import (
     CallOutcome,
     CallRequest,
     CallStatus,
+    CostSource,
     LedgerEvent,
     LLMLedger,
     calculate_cost,
     estimate_reservation,
 )
+
+_logger = getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -66,6 +72,7 @@ class _Attempt:
     ticket: CircuitTicket | None = None
     started: datetime | None = None
     request: Request | None = None
+    reserved_cost: Decimal | None = None
     response: Response | None = None
     error_payload: Mapping[str, object] | None = None
     awaiting_response: bool = False
@@ -379,6 +386,7 @@ class LLM:
         call.call_ids.append(active.call_id)
         call.soft_limited |= reservation.soft_limited
         active.request = call.last_request = request
+        active.reserved_cost = reservation.request.reserved_cost
         call.models_used.add((request.model, request.reasoning_effort))
         active.started = self._clock.now()
         assert active.ticket is not None
@@ -457,27 +465,34 @@ class LLM:
                 payload=active.error_payload,
             )
         else:
-            assert active.request is not None
+            assert active.request is not None and active.reserved_cost is not None
             usage = response.usage
-            cost, source = calculate_cost(
-                usage.input_tokens,
-                usage.cached_input_tokens,
-                usage.output_tokens,
-                usage.platform_cost,
-                self._config.models[active.request.model],
-            )
+            source: CostSource
+            if usage.platform_cost is not None or usage.has_token_counts:
+                cost, source = calculate_cost(
+                    usage.input_tokens,
+                    usage.cached_input_tokens,
+                    usage.output_tokens,
+                    usage.platform_cost,
+                    self._config.models[active.request.model],
+                )
+            else:
+                cost, source = active.reserved_cost, "estimate"
+            payload = response.stored_body()
+            if not usage.has_token_counts:
+                payload = {**payload, "usage_missing": True}
             outcome = CallOutcome(
                 status=status,
                 latency_ms=elapsed,
                 error_kind=error_kind,
                 cost=cost,
                 cost_source=source,
-                input_tokens=usage.input_tokens,
-                cached_tokens=usage.cached_input_tokens,
-                output_tokens=usage.output_tokens,
-                reasoning_tokens=usage.reasoning_tokens,
+                input_tokens=usage.input_tokens if usage.has_token_counts else None,
+                cached_tokens=usage.cached_input_tokens if usage.has_token_counts else None,
+                output_tokens=usage.output_tokens if usage.has_token_counts else None,
+                reasoning_tokens=usage.reasoning_tokens if usage.has_token_counts else None,
                 finish_reason=response.finish_reason,
-                payload=response.stored_body(),
+                payload=payload,
             )
         event = active.circuit_event
         ledger_event = None
@@ -492,6 +507,12 @@ class LLM:
                 span_id=active.span_id,
             )
         await self._ledger.finish(active.call_id, outcome, event=ledger_event)
+        if response is not None and isinstance(self._provider, RecordingProvider):
+            assert active.request is not None
+            try:
+                self._provider.record(active.request, response)
+            except Exception:
+                _logger.warning("模型回复录制失败，账本已结算。")
 
     def _release(self, call: _Call) -> None:
         active = call.active

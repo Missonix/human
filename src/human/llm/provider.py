@@ -14,9 +14,12 @@ from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from logging import Filter, LogRecord, getLogger
 from pathlib import Path
+from re import IGNORECASE
+from re import compile as compile_pattern
 from tempfile import NamedTemporaryFile
 from threading import Lock
 from typing import Any, Literal, NotRequired, Protocol, TypedDict, cast
+from urllib.parse import unquote_to_bytes
 
 import httpx
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, omit
@@ -41,6 +44,10 @@ _transport_loggers = tuple(
 _inside_opendesign_request = ContextVar("inside_opendesign_request", default=False)
 _transport_filter_lock = Lock()
 _active_transport_requests = 0
+_inline_image = compile_pattern(
+    r"""data:image/[a-z0-9.+_-]+(?:;[^;,\s"'<>]+)*;base64,(?:[a-z0-9+/=_-]|%[0-9a-f]{2})+""",
+    IGNORECASE,
+)
 
 
 class _TransportLogFilter(Filter):
@@ -97,7 +104,7 @@ def _image_metadata(url: str) -> dict[str, str | int]:
     mime = mime.casefold()
     if separator and mime.startswith("data:image/") and mime.endswith(";base64"):
         try:
-            data = b64decode(encoded, validate=True)
+            data = b64decode(unquote_to_bytes(encoded), validate=True)
         except ValueError:
             pass
         else:
@@ -107,16 +114,31 @@ def _image_metadata(url: str) -> dict[str, str | int]:
     return {"reference_sha256": sha256(url.encode("utf-8")).hexdigest()}
 
 
-def _without_images(value: Any) -> Any:
+def _image_summary(url: str) -> str:
+    metadata = _image_metadata(url)
+    if "sha256" in metadata:
+        return f"[image sha256={str(metadata['sha256'])[:12]} bytes={metadata['bytes']}]"
+    reference_bytes = len(url.encode("utf-8"))
+    return f"[image reference_sha256={str(metadata['reference_sha256'])[:12]} reference_bytes={reference_bytes}]"
+
+
+def _without_images(value: Any, references: dict[str, str] | None = None) -> Any:
     if isinstance(value, list):
-        return [_without_images(item) for item in value]
+        return [_without_images(item, references) for item in value]
     if isinstance(value, dict):
         image = value.get("image_url")
         if value.get("type") == "image_url" and isinstance(image, dict):
             url = image.get("url")
             if isinstance(url, str):
                 return {"type": "image_url", "image_url": _image_metadata(url)}
-        return {name: _without_images(item) for name, item in value.items()}
+        return {
+            _without_images(name, references): _without_images(item, references)
+            for name, item in value.items()
+        }
+    if isinstance(value, str) and references is not None:
+        for reference, summary in references.items():
+            value = value.replace(reference, summary)
+        return _inline_image.sub(lambda match: _image_summary(match.group()), value)
     return value
 
 
@@ -163,8 +185,8 @@ def _object(value: object) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _tokens(value: object) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+def _tokens(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
 def _platform_cost(usage: dict[str, Any]) -> Decimal | None:
@@ -188,31 +210,37 @@ class Usage:
     output_tokens: int = 0
     reasoning_tokens: int = 0
     platform_cost: Decimal | None = None
+    has_token_counts: bool = True
 
     @classmethod
     def from_body(cls, body: object) -> Usage:
         usage = _object(body)
+        input_tokens = _tokens(usage.get("prompt_tokens"))
+        output_tokens = _tokens(usage.get("completion_tokens"))
         prompt_details = _object(usage.get("prompt_tokens_details"))
         completion_details = _object(usage.get("completion_tokens_details"))
         return cls(
-            input_tokens=_tokens(usage.get("prompt_tokens")),
+            input_tokens=input_tokens or 0,
             cached_input_tokens=max(
-                _tokens(prompt_details.get("cached_tokens")),
-                _tokens(prompt_details.get("cached_read_tokens")),
-                _tokens(usage.get("cached_read_tokens")),
+                _tokens(prompt_details.get("cached_tokens")) or 0,
+                _tokens(prompt_details.get("cached_read_tokens")) or 0,
+                _tokens(usage.get("cached_read_tokens")) or 0,
             ),
-            output_tokens=_tokens(usage.get("completion_tokens")),
-            reasoning_tokens=_tokens(completion_details.get("reasoning_tokens")),
+            output_tokens=output_tokens or 0,
+            reasoning_tokens=_tokens(completion_details.get("reasoning_tokens")) or 0,
             platform_cost=_platform_cost(usage),
+            has_token_counts=input_tokens is not None and output_tokens is not None,
         )
 
     def body(self) -> dict[str, Any]:
-        body: dict[str, Any] = {
-            "prompt_tokens": self.input_tokens,
-            "prompt_tokens_details": {"cached_tokens": self.cached_input_tokens},
-            "completion_tokens": self.output_tokens,
-            "completion_tokens_details": {"reasoning_tokens": self.reasoning_tokens},
-        }
+        body: dict[str, Any] = {}
+        if self.has_token_counts:
+            body.update(
+                prompt_tokens=self.input_tokens,
+                prompt_tokens_details={"cached_tokens": self.cached_input_tokens},
+                completion_tokens=self.output_tokens,
+                completion_tokens_details={"reasoning_tokens": self.reasoning_tokens},
+            )
         if self.platform_cost is not None:
             body["cost_cny"] = str(self.platform_cost)
         return body
@@ -222,7 +250,7 @@ class Usage:
 class Response:
     content: str | None
     finish_reason: str | None
-    usage: Usage = Usage()
+    usage: Usage = Usage(has_token_counts=False)
     body: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
     @classmethod
@@ -245,8 +273,9 @@ class Response:
                 "choices": [
                     {"message": {"content": self.content}, "finish_reason": self.finish_reason}
                 ],
-                "usage": self.usage.body(),
             }
+            if usage := self.usage.body():
+                body["usage"] = usage
         return cast(dict[str, Any], _without_images(body))
 
 
@@ -283,12 +312,28 @@ def provider_error_body(error: BaseException) -> dict[str, Any] | None:
     return error.response_body if isinstance(error, _ProviderFailure) else None
 
 
-def _decode_body(text: str, secret: str) -> Any:
+def _decode_body(text: str) -> Any:
     try:
-        body = json.loads(text, parse_constant=str)
+        return json.loads(text, parse_constant=str)
     except ValueError:
-        body = text
-    return _without_secret(body, secret)
+        return text
+
+
+def _stored_error(reply: Any, request: Request, secret: str) -> Any:
+    urls = {
+        part["image_url"]["url"]
+        for message in request.messages
+        if not isinstance(content := message["content"], str)
+        for part in content
+        if part["type"] == "image_url"
+    }
+    references: dict[str, str] = {}
+    for url in sorted(urls, key=len, reverse=True):
+        sent = url.replace(secret, "[redacted]") if secret else url
+        for reference in (url, sent):
+            if reference and _inline_image.fullmatch(reference) is None:
+                references[reference] = _image_summary(url)
+    return _without_secret(_without_images(reply, references), secret)
 
 
 def _is_completion(reply: object) -> bool:
@@ -347,25 +392,28 @@ class OpenDesignProvider:
                     temperature=body.get("temperature", omit),
                     extra_body={"reasoning_effort": body["reasoning_effort"]},
                 )
-            reply = _decode_body(raw.text, secret)
+            reply = _decode_body(raw.text)
             if _is_completion(reply):
-                return Response.from_body(reply)
+                return Response.from_body(_without_secret(reply, secret))
             failure = GatewayError(
-                response_body={"status_code": raw.status_code, "body": _without_images(reply)}
+                response_body={
+                    "status_code": raw.status_code,
+                    "body": _stored_error(reply, request, secret),
+                }
             )
         except APITimeoutError:
             failure = GatewayError(timeout=True)
         except (APIConnectionError, ValueError):
             failure = GatewayError()
         except APIStatusError as exc:
-            failure = self._status_failure(exc)
+            failure = self._status_failure(exc, request)
         # SDK exceptions can contain the raw request or reflected credentials.
         raise failure
 
-    def _status_failure(self, exc: APIStatusError) -> HumanError:
+    def _status_failure(self, exc: APIStatusError, request: Request) -> HumanError:
         status = exc.status_code
         secret = self._api_key.get_secret_value()
-        reply = _without_images(_decode_body(exc.response.text, secret))
+        reply = _stored_error(_decode_body(exc.response.text), request, secret)
         response = {"status_code": status, "body": reply}
         if status in (401, 403):
             return _ProviderAuthError(response)
@@ -440,11 +488,10 @@ class RecordingProvider:
         self._cassette = _read_cassette(path)
 
     async def complete(self, request: Request) -> Response:
-        response = await self._provider.complete(request)
-        self.record(request, response)
-        return response
+        return await self._provider.complete(request)
 
     def record(self, request: Request, response: Response) -> None:
+        """Publish a response to the cassette after the caller has settled its ledger."""
         body = self.stored_request(request)
         self._cassette[_key(request.body())] = {
             "request": body,

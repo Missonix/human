@@ -97,6 +97,34 @@ async def test_wire_request_and_usage(cache_key: str) -> None:
 
 
 @pytest.mark.parametrize(
+    ("usage", "has_token_counts", "platform_cost"),
+    [
+        (None, False, None),
+        ({"prompt_tokens": 5, "completion_tokens": False}, False, None),
+        ({"prompt_tokens": 0, "completion_tokens": 0}, True, None),
+        ({"cost_cny": "0.000013"}, False, Decimal("0.000013")),
+    ],
+)
+async def test_transport_distinguishes_missing_usage_from_zero(
+    usage: dict[str, object] | None, has_token_counts: bool, platform_cost: Decimal | None
+) -> None:
+    reply: dict[str, object] = {
+        "choices": [{"finish_reason": "stop", "message": {"content": '{"reply":"好"}'}}],
+    }
+    if usage is not None:
+        reply["usage"] = usage
+    client = provider(httpx.MockTransport(lambda _: httpx.Response(200, json=reply)))
+    try:
+        response = await client.complete(REQUEST)
+    finally:
+        await client.close()
+
+    assert response.usage.has_token_counts is has_token_counts
+    assert response.usage.platform_cost == platform_cost
+    assert response.stored_body() == reply
+
+
+@pytest.mark.parametrize(
     ("status", "expected", "retry_after"),
     [
         (400, RequestRejected, None),
@@ -145,6 +173,42 @@ async def test_http_errors_are_classified_and_never_sdk_retried(
     assert error.__context__ is None
     assert KEY not in repr(error)
     assert KEY not in caplog.text
+
+
+@pytest.mark.parametrize(("status", "expected"), [(400, RequestRejected), (200, GatewayError)])
+async def test_gateway_diagnostics_replace_inline_and_sent_image_references(
+    status: int, expected: type[Exception]
+) -> None:
+    picture = b"mock image content"
+    url = f"data:image/png;base64,{b64encode(picture).decode()}"
+    external = "https://images.invalid/cat.png?signature=private"
+    parts: list[TextPart | ImagePart] = [
+        {"type": "image_url", "image_url": {"url": external}},
+    ]
+    request = replace(REQUEST, messages=[{"role": "user", "content": parts}])
+    message = f"Cannot process {url} or {external}, please resubmit."
+    client = provider(
+        httpx.MockTransport(lambda _: httpx.Response(status, json={"error": {"message": message}}))
+    )
+    try:
+        with pytest.raises(expected) as caught:
+            await client.complete(request)
+    finally:
+        await client.close()
+
+    assert provider_error_body(caught.value) == {
+        "status_code": status,
+        "body": {
+            "error": {
+                "message": (
+                    f"Cannot process [image sha256={sha256(picture).hexdigest()[:12]} "
+                    f"bytes={len(picture)}] or "
+                    f"[image reference_sha256={sha256(external.encode()).hexdigest()[:12]} "
+                    f"reference_bytes={len(external.encode())}], please resubmit."
+                ),
+            },
+        },
+    }
 
 
 @pytest.mark.parametrize(
@@ -215,9 +279,8 @@ async def test_transport_diagnostics_are_private_only_in_active_requests(
 async def test_record_and_replay_fake_using_canonical_payload(tmp_path: Path) -> None:
     clock = SimClock(datetime(2026, 11, 26, tzinfo=UTC))
     result = Response('{"reply":"好"}', "stop", Usage(12, 3, 8, 0))
-    recorder = RecordingProvider(
-        FakeProvider(clock, [FakeStep(result, 3)]), tmp_path / "sample.json"
-    )
+    path = tmp_path / "sample.json"
+    recorder = RecordingProvider(FakeProvider(clock, [FakeStep(result, 3)]), path)
 
     await clock.advance(timedelta(0))
     handle = clock.spawn(recorder.complete(REQUEST), name="record")
@@ -226,24 +289,28 @@ async def test_record_and_replay_fake_using_canonical_payload(tmp_path: Path) ->
         assert not handle.done()
         await clock.advance(timedelta(seconds=1))
         assert handle.result() == result
+        assert not path.exists()
+        recorder.record(REQUEST, handle.result())
     finally:
         await recorder.close()
         await clock.close()
 
-    replay = ReplayProvider(tmp_path / "sample.json")
+    replay = ReplayProvider(path)
     assert await replay.complete(REQUEST) == result
     assert await replay.complete(REQUEST) == result
     canonical = json.dumps(
         REQUEST.body(), sort_keys=True, ensure_ascii=False, separators=(",", ":")
     )
-    cassette = json.loads((tmp_path / "sample.json").read_text(encoding="utf-8"))
+    cassette = json.loads(path.read_text(encoding="utf-8"))
     assert cassette[sha256(canonical.encode()).hexdigest()] == {
         "request": REQUEST.body(),
         "response": result.stored_body(),
     }
 
 
-async def test_recording_redacts_key_and_image_and_misses_without_http(tmp_path: Path) -> None:
+async def test_recording_redacts_key_and_image_and_misses_without_http(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     image = b"example image bytes"
     url = f"data:image/png;base64,{b64encode(image).decode()}"
     image_references = [
@@ -282,6 +349,7 @@ async def test_recording_redacts_key_and_image_and_misses_without_http(tmp_path:
     recorder = RecordingProvider(client, path)
     try:
         response = await recorder.complete(request)
+        recorder.record(request, response)
     finally:
         await recorder.close()
 
@@ -303,6 +371,11 @@ async def test_recording_redacts_key_and_image_and_misses_without_http(tmp_path:
     replay = ReplayProvider(path)
     assert await replay.complete(request) == response
     changed = replace(request, max_tokens=request.max_tokens + 1)
+
+    async def unexpected_send(*args: object, **kwargs: object) -> httpx.Response:
+        pytest.fail("回放缺失时发出了 HTTP 请求")
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", unexpected_send)
     with pytest.raises(CassetteMiss):
         await replay.complete(changed)
     assert mock_requests == 1
