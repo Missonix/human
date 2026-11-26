@@ -1,6 +1,7 @@
 import json
 from base64 import b64encode
 from hashlib import sha256
+from pathlib import Path
 
 import httpx
 import pytest
@@ -9,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, SecretStr
 from human.config import Config
 from human.core.clock import RealClock
 from human.core.errors import LLMUnavailable
-from human.llm.provider import Message, OpenDesignProvider
+from human.llm.provider import Message, OpenDesignProvider, RecordingProvider, ReplayProvider
 from human.llm.service import LLM
 from human.store.db import connect
 
@@ -81,3 +82,84 @@ async def test_gateway_error_stores_only_image_digests(sandbox_database: Config)
             },
         },
     }
+
+
+@pytest.mark.asyncio
+async def test_invalid_completion_sanitizes_stored_reply_and_repair_history(
+    sandbox_database: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    image = b"inline png payload returned only by the gateway"
+    encoded = b64encode(image).decode()
+    inline = f"data:image/png;base64,{encoded}"
+    supplied = "https://images.invalid/opaque/another?image_key=private"
+    signed = f"{supplied}&X-Amz-Signature=private"
+    ordinary_link = "https://docs.invalid/usage"
+    escaped_signed = signed.replace("/", r"\/")
+    original = f"Invalid reply {inline}, {escaped_signed}, {supplied}. See {ordinary_link}."
+    messages: list[Message] = [
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": supplied}}]}
+    ]
+    requests: list[dict[str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        requests.append(body)
+        text = original if len(requests) == 1 else '{"reply":"好"}'
+        if len(requests) > 1:
+            assert body["messages"][-2] == {"role": "assistant", "content": original}
+        return httpx.Response(
+            200, json={"choices": [{"finish_reason": "stop", "message": {"content": text}}]}
+        )
+
+    cassette = tmp_path / "vision.json"
+    provider = RecordingProvider(
+        OpenDesignProvider(
+            SecretStr("mock-token"),
+            base_url="https://mock.invalid/v1",
+            request_timeout_seconds=3,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+        ),
+        cassette,
+    )
+    clock = RealClock()
+    llm = await LLM.open(sandbox_database, clock, provider=provider)
+    try:
+        result = await llm.call(route="vision", messages=messages, output=Reply)
+        assert result.output.reply == "好" and len(requests) == 2
+    finally:
+        await llm.close()
+        await clock.close()
+
+    async with connect(sandbox_database) as conn:
+        rows = await (
+            await conn.execute(
+                """
+                SELECT status, request, response FROM public.llm_calls
+                JOIN public.llm_call_payloads USING (call_id)
+                ORDER BY attempt
+                """
+            )
+        ).fetchall()
+    assert [row[0] for row in rows] == ["invalid_output", "ok"]
+    stored_reply = rows[0][2]["choices"][0]["message"]["content"]
+    assert rows[1][1]["messages"][-2] == {"role": "assistant", "content": stored_reply}
+    assert f"[image sha256={sha256(image).hexdigest()[:12]} bytes={len(image)}]" in stored_reply
+    assert all(sha256(url.encode()).hexdigest()[:12] in stored_reply for url in (signed, supplied))
+    assert ordinary_link in stored_reply
+    persisted = json.dumps(rows) + cassette.read_text()
+    assert all(
+        raw not in persisted for raw in (inline, encoded, "X-Amz-Signature", signed, supplied)
+    )
+
+    async def unexpected_send(*args: object, **kwargs: object) -> httpx.Response:
+        pytest.fail("修复回放发出了 HTTP 请求")
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", unexpected_send)
+    replay_clock = RealClock()
+    replay_llm = await LLM.open(sandbox_database, replay_clock, provider=ReplayProvider(cassette))
+    try:
+        replayed = await replay_llm.call(route="vision", messages=messages, output=Reply)
+        assert replayed.output == result.output and len(replayed.call_ids) == 2
+    finally:
+        await replay_llm.close()
+        await replay_clock.close()

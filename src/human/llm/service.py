@@ -519,7 +519,7 @@ class LLM:
                 )
             else:
                 cost, source = active.reserved_cost, "estimate"
-            payload = response.stored_body()
+            payload = response.stored_body(active.request)
             if not usage.has_token_counts:
                 payload = {**payload, "usage_missing": True}
             outcome = CallOutcome(

@@ -14,12 +14,12 @@ from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from logging import Filter, LogRecord, getLogger
 from pathlib import Path
-from re import IGNORECASE
+from re import IGNORECASE, Match
 from re import compile as compile_pattern
 from tempfile import NamedTemporaryFile
 from threading import Lock
 from typing import Any, Literal, NotRequired, Protocol, TypedDict, cast
-from urllib.parse import unquote_to_bytes
+from urllib.parse import parse_qsl, unquote_to_bytes
 
 import httpx
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, omit
@@ -45,9 +45,14 @@ _inside_opendesign_request = ContextVar("inside_opendesign_request", default=Fal
 _transport_filter_lock = Lock()
 _active_transport_requests = 0
 _inline_image = compile_pattern(
-    r"""data:image/[a-z0-9.+_-]+(?:;[^;,\s"'<>]+)*;base64,(?:[a-z0-9+/=_-]|%[0-9a-f]{2})+""",
+    r"""data:image\\?/[a-z0-9.+_-]+(?:;[^;,\s"'<>]+)*;base64,(?:[a-z0-9+/=_-]|\\/|%[0-9a-f]{2})+""",
     IGNORECASE,
 )
+_remote_link = compile_pattern(
+    r"""https?:(?:\\?/){2}(?:\\/|[^\s"'<>\\(){}、，。！？；])+""", IGNORECASE
+)
+_image_extensions = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".svg")
+_signature_parameters = {"signature", "sig", "x-amz-signature", "x-goog-signature"}
 
 
 class _TransportLogFilter(Filter):
@@ -122,23 +127,61 @@ def _image_summary(url: str) -> str:
     return f"[image reference_sha256={str(metadata['reference_sha256'])[:12]} reference_bytes={reference_bytes}]"
 
 
-def _without_images(value: Any, references: dict[str, str] | None = None) -> Any:
+def _image_references(messages: Sequence[Message], secret: str = "") -> dict[str, str]:
+    urls = {
+        part["image_url"]["url"]
+        for message in messages
+        if not isinstance(content := message["content"], str)
+        for part in content
+        if part["type"] == "image_url"
+    }
+    references: dict[str, str] = {}
+    for url in sorted(urls, key=len, reverse=True):
+        sent = url.replace(secret, "[redacted]") if secret else url
+        for reference in (url, sent, url.replace("/", r"\/"), sent.replace("/", r"\/")):
+            if reference and _inline_image.fullmatch(reference) is None:
+                references[reference] = _image_summary(url)
+    return references
+
+
+def _redact_remote_link(match: Match[str]) -> str:
+    text = match.group()
+    reference = text.rstrip(".,;:]")
+    url = reference.replace(r"\/", "/")
+    path, _, query = url.partition("#")[0].partition("?")
+    if _signature_parameters.intersection(
+        name.casefold() for name, _ in parse_qsl(query, keep_blank_values=True)
+    ) or path.casefold().endswith(_image_extensions):
+        return _image_summary(url) + text[len(reference) :]
+    return text
+
+
+def _without_images(value: Any, references: dict[str, str], *, replace_parts: bool = True) -> Any:
     if isinstance(value, list):
-        return [_without_images(item, references) for item in value]
+        return [_without_images(item, references, replace_parts=replace_parts) for item in value]
     if isinstance(value, dict):
         image = value.get("image_url")
         if value.get("type") == "image_url" and isinstance(image, dict):
             url = image.get("url")
             if isinstance(url, str):
-                return {"type": "image_url", "image_url": _image_metadata(url)}
+                return (
+                    {"type": "image_url", "image_url": _image_metadata(url)}
+                    if replace_parts
+                    else value
+                )
         return {
-            _without_images(name, references): _without_images(item, references)
+            _without_images(name, references, replace_parts=replace_parts): _without_images(
+                item, references, replace_parts=replace_parts
+            )
             for name, item in value.items()
         }
-    if isinstance(value, str) and references is not None:
+    if isinstance(value, str):
+        value = _remote_link.sub(_redact_remote_link, value)
         for reference, summary in references.items():
             value = value.replace(reference, summary)
-        return _inline_image.sub(lambda match: _image_summary(match.group()), value)
+        return _inline_image.sub(
+            lambda match: _image_summary(match.group().replace(r"\/", "/")), value
+        )
     return value
 
 
@@ -178,7 +221,7 @@ class Request:
         return body
 
     def stored_body(self) -> dict[str, Any]:
-        return cast(dict[str, Any], _without_images(self.body()))
+        return cast(dict[str, Any], _without_images(self.body(), _image_references(self.messages)))
 
 
 def _object(value: object) -> dict[str, Any]:
@@ -266,7 +309,7 @@ class Response:
             body=body,
         )
 
-    def stored_body(self) -> dict[str, Any]:
+    def stored_body(self, request: Request | None = None) -> dict[str, Any]:
         body = self.body
         if body is None:
             body = {
@@ -276,7 +319,8 @@ class Response:
             }
             if usage := self.usage.body():
                 body["usage"] = usage
-        return cast(dict[str, Any], _without_images(body))
+        references = _image_references(request.messages) if request is not None else {}
+        return cast(dict[str, Any], _without_images(body, references))
 
 
 class _ProviderFailure(HumanError):
@@ -320,20 +364,9 @@ def _decode_body(text: str) -> Any:
 
 
 def _stored_error(reply: Any, request: Request, secret: str) -> Any:
-    urls = {
-        part["image_url"]["url"]
-        for message in request.messages
-        if not isinstance(content := message["content"], str)
-        for part in content
-        if part["type"] == "image_url"
-    }
-    references: dict[str, str] = {}
-    for url in sorted(urls, key=len, reverse=True):
-        sent = url.replace(secret, "[redacted]") if secret else url
-        for reference in (url, sent):
-            if reference and _inline_image.fullmatch(reference) is None:
-                references[reference] = _image_summary(url)
-    return _without_secret(_without_images(reply, references), secret)
+    return _without_secret(
+        _without_images(reply, _image_references(request.messages, secret)), secret
+    )
 
 
 def _is_completion(reply: object) -> bool:
@@ -469,6 +502,14 @@ def _key(body: dict[str, Any]) -> str:
     return sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _cassette_key(request: Request) -> str:
+    # A replayed repair uses the sanitized reply as history. Match that text while
+    # keeping the full structured image reference and options in the digest.
+    return _key(
+        _without_images(request.body(), _image_references(request.messages), replace_parts=False)
+    )
+
+
 def _read_cassette(path: Path) -> dict[str, Any]:
     try:
         cassette = json.loads(path.read_text(encoding="utf-8"))
@@ -493,9 +534,9 @@ class RecordingProvider:
     def record(self, request: Request, response: Response) -> None:
         """Publish a response to the cassette after the caller has settled its ledger."""
         body = self.stored_request(request)
-        self._cassette[_key(request.body())] = {
+        self._cassette[_cassette_key(request)] = {
             "request": body,
-            "response": response.stored_body(),
+            "response": response.stored_body(request),
         }
         self._path.parent.mkdir(parents=True, exist_ok=True)
         temp_path: Path | None = None
@@ -523,7 +564,9 @@ class ReplayProvider:
         self._cassette = _read_cassette(path)
 
     async def complete(self, request: Request) -> Response:
-        entry = _object(self._cassette.get(_key(request.body())))
+        entry = _object(self._cassette.get(_cassette_key(request)))
+        if not entry:
+            entry = _object(self._cassette.get(_key(request.body())))
         reply = entry.get("response")
         if not isinstance(reply, dict):
             raise CassetteMiss()
