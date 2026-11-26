@@ -1,4 +1,5 @@
 import asyncio
+import json
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -9,12 +10,13 @@ from uuid import UUID
 import pytest
 from psycopg.errors import QueryCanceled
 from psycopg_pool import AsyncConnectionPool
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl
 
 from human.config import LLMConfig, load_config
-from human.core.clock import SimClock
+from human.core.clock import RealClock, SimClock
 from human.core.errors import (
     BudgetExceeded,
+    CassetteMiss,
     CircuitOpen,
     ConfigError,
     DeadlineExceeded,
@@ -29,8 +31,11 @@ from human.llm.provider import (
     FakeProvider,
     FakeStep,
     GatewayError,
+    ImagePart,
     Message,
     RecordingProvider,
+    ReplayProvider,
+    Request,
     RequestRejected,
     Response,
     Usage,
@@ -48,6 +53,18 @@ class NoExample(BaseModel):
     reply: str
 
 
+class ImageReply(BaseModel):
+    model_config = ConfigDict(json_schema_extra={"example": {"image": "https://images.invalid/a"}})
+    image: HttpUrl
+
+
+class InlineImageReply(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={"example": {"image": "data:image/png;base64,YQ=="}}
+    )
+    image: str = Field(pattern=r"^data:image/")
+
+
 class MemoryLedger:
     def __init__(self, *, soft_limit: bool = False, soft_from_attempt: int = 2**31) -> None:
         self.soft_limit = soft_limit
@@ -58,6 +75,9 @@ class MemoryLedger:
         self.events: list[LedgerEvent] = []
 
     def attach(self) -> None:
+        pass
+
+    async def close(self) -> None:
         pass
 
     async def reserve(
@@ -111,6 +131,124 @@ def rig(settings: LLMConfig, *steps: Response | BaseException | FakeStep, soft_l
     provider = FakeProvider(clock, steps)
     service = LLM(settings, clock, Rng(5), provider, cast(LLMLedger, ledger))
     return clock, provider, ledger, service
+
+
+def image_messages(*urls: str) -> list[Message]:
+    parts: list[ImagePart] = [{"type": "image_url", "image_url": {"url": url}} for url in urls]
+    return [{"role": "user", "content": [*parts]}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("quoted", [False, True])
+async def test_replay_restores_known_url_for_http_url_validation_without_repair(
+    settings, tmp_path, quoted
+) -> None:
+    url = (
+        'https://images.invalid/猫"abc\\def?rkey=PRIVATE'
+        if quoted
+        else ("https://images.invalid/download/猫(1)?fileid=A<b>&rkey=PRIVATE")
+    )
+    messages = image_messages(url)
+    raw = Response(json.dumps({"image": url}, ensure_ascii=False), "stop")
+    path = tmp_path / "known-image.json"
+    clock = RealClock()
+    fake = FakeProvider(clock, [raw])
+    recording = LLM(
+        settings, clock, Rng(5), RecordingProvider(fake, path), cast(LLMLedger, MemoryLedger())
+    )
+    try:
+        initial = await recording.call(route="vision", messages=messages, output=ImageReply)
+    finally:
+        await recording.close()
+
+    replay_provider = ReplayProvider(path)
+    replay = LLM(settings, clock, Rng(5), replay_provider, cast(LLMLedger, MemoryLedger()))
+    try:
+        repeated = await replay.call(route="vision", messages=messages, output=ImageReply)
+        assert repeated.output == initial.output
+        assert len(repeated.call_ids) == len(initial.call_ids) == len(fake.requests) == 1
+        restored = await replay_provider.complete(fake.requests[0])
+        assert json.loads(restored.content) == {"image": url}
+        assert "rkey=PRIVATE" not in path.read_text()
+    finally:
+        await replay.close()
+        await clock.close()
+
+
+@pytest.mark.asyncio
+async def test_reply_only_data_image_is_not_restored_and_follows_normal_repair(
+    settings, tmp_path
+) -> None:
+    data_url = "data:image/png;base64,YWJjZA=="
+    raw = Response(json.dumps({"image": data_url}), "stop")
+    path = tmp_path / "reply-only.json"
+    clock = RealClock()
+    recorded = FakeProvider(clock, [raw])
+    recording = LLM(
+        settings, clock, Rng(5), RecordingProvider(recorded, path), cast(LLMLedger, MemoryLedger())
+    )
+    try:
+        initial = await recording.call(route="vision", messages=MESSAGES, output=InlineImageReply)
+        assert initial.output.image == data_url
+    finally:
+        await recording.close()
+
+    replay_requests = []
+
+    class ObservedReplay(ReplayProvider):
+        async def complete(self, request: Request) -> Response:
+            replay_requests.append(request)
+            return await super().complete(request)
+
+    replay_ledger = MemoryLedger()
+    replay = LLM(settings, clock, Rng(5), ObservedReplay(path), cast(LLMLedger, replay_ledger))
+    try:
+        # The cassette has only the successful online reply. With no sent data URL
+        # to restore, validation fails and the normal repair looks for a new entry.
+        with pytest.raises(CassetteMiss):
+            await replay.call(route="vision", messages=MESSAGES, output=InlineImageReply)
+        assert len(replay_requests) == 2
+        assert "校验失败" in replay_requests[-1].messages[-1]["content"]
+        assert [outcome.status for outcome in replay_ledger.outcomes.values()] == [
+            "invalid_output",
+            "error",
+        ]
+        assert data_url not in path.read_text()
+    finally:
+        await replay.close()
+        await clock.close()
+
+
+@pytest.mark.asyncio
+async def test_same_image_bytes_with_different_media_types_have_distinct_replay_keys(
+    tmp_path,
+) -> None:
+    png = "data:image/png;base64,YQ=="
+    jpeg = "data:image/jpeg;base64,YQ=="
+    path = tmp_path / "image-types.json"
+    clock = RealClock()
+    recorder = RecordingProvider(FakeProvider(clock, []), path)
+    cases = [
+        (image_messages(png), png),
+        (image_messages(jpeg), jpeg),
+        (image_messages(png, jpeg), jpeg),
+    ]
+    try:
+        for messages, url in cases:
+            recorder.record(
+                Request("m", messages, "none", 50), Response(json.dumps({"image": url}), "stop")
+            )
+        stored = path.read_text()
+        assert len(json.loads(stored)) == len(cases)
+        assert png not in stored and jpeg not in stored
+
+        replay = ReplayProvider(path)
+        for messages, url in cases:
+            response = await replay.complete(Request("m", messages, "none", 50))
+            assert InlineImageReply.model_validate_json(response.content).image == url
+    finally:
+        await recorder.close()
+        await clock.close()
 
 
 def test_ledger_cannot_be_shared_by_two_llms(settings) -> None:

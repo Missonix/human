@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 from base64 import b64decode
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
@@ -614,6 +614,22 @@ class RecordingProvider:
         await self._provider.close()
 
 
+def _restore_replayed_images(content: str, request: Request) -> str:
+    references = _image_references(request.messages)
+    occurrences = Counter(references.values())
+    replacements = {
+        summary: json.dumps(reference, ensure_ascii=False)[1:-1]
+        for reference, summary in references.items()
+        if occurrences[summary] == 1
+    }
+    if not replacements:
+        return content
+    # Match only summaries belonging to this request. A summary written by the
+    # model itself is indistinguishable from a replacement made during recording.
+    pattern = compile_pattern("|".join(map(escape, replacements)))
+    return pattern.sub(lambda match: replacements[match.group()], content)
+
+
 class ReplayProvider:
     def __init__(self, path: Path) -> None:
         self._cassette = _read_cassette(path)
@@ -625,7 +641,13 @@ class ReplayProvider:
         reply = entry.get("response")
         if not isinstance(reply, dict):
             raise CassetteMiss()
-        return Response.from_body(reply)
+        response = Response.from_body(reply)
+        if response.content is not None:
+            # The recorded body stays sanitized, and restoration cannot affect lookup.
+            response = replace(
+                response, content=_restore_replayed_images(response.content, request)
+            )
+        return response
 
     def stored_request(self, request: Request) -> dict[str, Any]:
         return request.stored_body()
