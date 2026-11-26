@@ -19,3 +19,36 @@ Claude Code（Opus 5.5）是主 Agent，负责技术调研、产品方案、任�
 ## 文档治理
 
 Claude 定期组织文档巡检。执行治理任务时，以当前代码为准，删除整体失效的文档，修正仍有价值的说明，精简重复内容，保留有效的协作规则、组件规范及准确的代码入口。
+
+## 开发约定（oil-dev）
+
+- **命令**：
+
+  | 命令 | 作用 |
+  |---|---|
+  | `make install` | 装依赖（uv 管理的 CPython 3.12） |
+  | `make db-up` | 启动本机数据库（Docker，`127.0.0.1:55432`） |
+  | `make lint` | ruff 检查、格式检查、mypy strict |
+  | `make test-fast` | 单元测试，秒级；每次改动后跑 |
+  | `make test` | 单元、数据库、场景测试；里程碑完成和合并前跑 |
+  | `make test-live` | 调用真模型，要花钱，只按任务说明手动跑 |
+  | `make test-db-clean` | 清理测试中断后留下的 `human_test_` 库和账号 |
+
+- **她世界里的时间和并发一律走 `human.core.clock`**：
+  - 建任务用 `clock.spawn`，等子任务用 `handle.join()`；
+  - 等时间用 `sleep_until`，截止用 `timeout_at`；
+  - 事件、名额、锁、队列用 `clock.event()`、`semaphore()`、`lock()`、`queue()`；
+  - 持有数据库连接或事务的代码放进 `clock.no_park(...)`。
+- **禁止直接用 asyncio**：业务代码不得直接使用 asyncio 的任务、等待、同步原语，也不得调用事件循环的 `call_soon` 一类方法。ruff 的 TID251 会拦截。规则见架构 3.1。改时钟语义前，先读 `docs/archive/2026-11-26-M0-rework-clock-provision.md`。
+- **环境与建库**：
+  - 四个环境（沙盒、排练、QQ 验收、正式）各用 `human_<环境>` 库和同名账号；
+  - `human_test_` 前缀留给测试，`__creating` 后缀留给临时库；
+  - 建库流程见架构第 13 节。
+- **测试隔离**：测试只碰 `human_test_` 开头的库和账号；不连 QQ；不调用真模型（`live` 层除外）；不读 `.env`。
+- **高风险目录**：以下目录的改动要交 Astra 独立审查：
+  - `src/human/core/clock.py`
+  - `src/human/store/provision.py`
+  - `src/human/store/migrate.py`
+  - `src/human/store/migrations/`
+  - `src/human/startup.py`
+- **迁移**：已执行的迁移文件不得修改；新迁移用更大的编号。
