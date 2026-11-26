@@ -106,7 +106,9 @@ def db_create(
     """创建并初始化一个环境数据库。"""
     with _command_errors():
         settings = _config(ctx, config)
-        asyncio.run(create_database(settings, confirm_production=confirm_production))
+        asyncio.run(
+            create_database(settings, for_test=False, confirm_production=confirm_production)
+        )
         typer.echo(f"数据库已初始化（{settings.database.name}）。")
 
 

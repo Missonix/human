@@ -35,7 +35,11 @@ class TestDatabase:
 
 class DatabaseFactory(Protocol):
     async def __call__(
-        self, environment: Environment = Environment.SANDBOX, *, initialize: bool = True
+        self,
+        environment: Environment = Environment.SANDBOX,
+        *,
+        initialize: bool = True,
+        provision: bool = True,
     ) -> TestDatabase: ...
 
 
@@ -81,7 +85,10 @@ async def database_factory(
     created: list[Config] = []
 
     async def create(
-        environment: Environment = Environment.SANDBOX, *, initialize: bool = True
+        environment: Environment = Environment.SANDBOX,
+        *,
+        initialize: bool = True,
+        provision: bool = True,
     ) -> TestDatabase:
         name = f"{TEST_PREFIX}{test_database_suffix}_{next(test_database_numbers)}"
         password = token_hex(24)
@@ -97,10 +104,12 @@ async def database_factory(
         )
         config = load_config(path, read_dotenv=False)
         _check_test_names(config)
-        ident = sql.Identifier(name)
+        created.append(config)
+        if not provision:
+            return TestDatabase(path, config)
         try:
-            created.append(config)
             if not initialize:
+                ident = sql.Identifier(name)
                 async with connect_admin(config.database) as admin:
                     verifier = admin.pgconn.encrypt_password(
                         password.encode(), name.encode(), b"scram-sha-256"
@@ -110,13 +119,21 @@ async def database_factory(
                             ident, sql.Literal(verifier)
                         )
                     )
-                    await admin.execute(sql.SQL("CREATE DATABASE {} OWNER {}").format(ident, ident))
                     await admin.execute(
-                        sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC").format(ident)
+                        sql.SQL("CREATE DATABASE {} OWNER {} ALLOW_CONNECTIONS false").format(
+                            ident, ident
+                        )
                     )
+                    async with admin.transaction():
+                        await admin.execute(
+                            sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC").format(ident)
+                        )
+                        await admin.execute(
+                            sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS true").format(ident)
+                        )
             else:
                 await create_database(
-                    config, confirm_production=environment == Environment.PRODUCTION
+                    config, for_test=True, confirm_production=environment == Environment.PRODUCTION
                 )
         except DatabaseUnavailable as error:
             pytest.fail(str(error), pytrace=False)

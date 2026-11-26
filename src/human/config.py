@@ -113,7 +113,6 @@ class _DatabaseCredentials(_SecretSettings):
 
 class _AdminCredentials(_SecretSettings):
     POSTGRES_PASSWORD: SecretStr | None = Field(default=None, exclude=True, repr=False)
-    HUMAN_PG_ADMIN_DSN: SecretStr | None = Field(default=None, exclude=True, repr=False)
 
 
 def _load_credentials[Settings: _SecretSettings](
@@ -126,9 +125,12 @@ def _load_credentials[Settings: _SecretSettings](
         raise ConfigError("无法加载数据库凭证，请检查环境变量和项目的本地配置。") from None
 
 
-def admin_credentials(*, read_dotenv: bool = True) -> tuple[SecretStr | None, SecretStr | None]:
+def admin_password(*, read_dotenv: bool = True) -> SecretStr:
     credentials = _load_credentials(_AdminCredentials, read_dotenv)
-    return credentials.POSTGRES_PASSWORD, credentials.HUMAN_PG_ADMIN_DSN
+    password = credentials.POSTGRES_PASSWORD
+    if password is None or not password.get_secret_value():
+        raise ConfigError("缺少管理员凭证，请设置 POSTGRES_PASSWORD。")
+    return password
 
 
 def load_config(path: Path | None = None, *, read_dotenv: bool = True) -> Config:

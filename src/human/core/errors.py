@@ -34,7 +34,7 @@ class QQCredentialMismatch(StartupRefused):
 
 
 class DatabaseNotInitialized(StartupRefused):
-    default_message = "数据库尚未初始化。请核对目标库，或让管理员检查先前的初始化是否中断。"
+    default_message = "数据库尚未初始化。请运行 humanctl db create 完成初始化。"
 
 
 class SuperuserNotAllowed(StartupRefused):
