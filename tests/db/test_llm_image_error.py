@@ -108,8 +108,8 @@ async def test_invalid_completion_sanitizes_stored_reply_and_repair_history(
     unsent_lookalike = "https://docs.invalid/reference.png?signature=not-the-sent-image"
     escaped_signed = signed.replace("/", r"\/")
     references = (
-        f"{inline}, {escaped_signed}, {supplied}, {supplied_with_parentheses}. "
-        f"[图片]({signed_path})。 See {ordinary_link} and {unsent_lookalike}."
+        f"{inline}，{escaped_signed}，{supplied}，{supplied_with_parentheses}。 "
+        f'图片 "{signed_path}"。 See {ordinary_link} and {unsent_lookalike}.'
     )
     output_model: type[BaseModel]
     if malformed_json:

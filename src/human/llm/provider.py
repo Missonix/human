@@ -17,6 +17,7 @@ from logging import Filter, LogRecord, getLogger
 from pathlib import Path
 from re import IGNORECASE, escape
 from re import compile as compile_pattern
+from string import ascii_letters, digits
 from tempfile import NamedTemporaryFile
 from threading import Lock
 from typing import Any, Literal, NotRequired, Protocol, TypedDict, cast
@@ -54,6 +55,20 @@ _inline_image_start = compile_pattern(r"data:image\\*/", IGNORECASE)
 _image_field_limit = 32 * 1024
 _remote_reference_limit = 4096
 _image_entities = {"&": "amp;", "<": "lt;", ">": "gt;", '"': "quot;", "'": "#39;"}
+_url_characters = ascii_letters + digits + "-._~:/?#[]@!$&()*+,;="
+_url_unicode_escapes = "|".join(f"{ord(character):04x}" for character in _url_characters)
+# Quotes and angle brackets remain delimiters when HTML or JSON escapes them.
+_html_url_delimiter = (
+    r"(?:\\*&|\\+u0026)(?:amp;)?"
+    r"(?:quot;|apos;|#(?:0*(?:34|39)|[xX]0*(?:22|27));|lt;|gt;)"
+)
+_url_hex_digit = r"(?:\\*[0-9a-fA-F]|\\+u00(?:3[0-9]|[46][1-6]))"
+_url_percent_escape = rf"(?:\\*%|\\+u0025){_url_hex_digit}{{2}}"
+_raw_url_character = f"[{escape(_url_characters)}]"
+_url_end = (
+    rf"(?!(?!{_html_url_delimiter})(?:{_raw_url_character}|{_url_percent_escape}|"
+    rf"\\+(?:u(?i:{_url_unicode_escapes})|(?!u[0-9a-fA-F]{{4}}){_raw_url_character})))"
+)
 
 
 class _TransportLogFilter(Filter):
@@ -178,7 +193,7 @@ def _without_image_text(value: str, references: Mapping[str, str]) -> str:
         else:
             slash_escaped = reference.replace("/", r"\/")
             pattern = f"(?:{escape(reference)}|{escape(slash_escaped)})"
-        value = compile_pattern(pattern).sub(summary, value)
+        value = compile_pattern(pattern + _url_end).sub(summary, value)
 
     # Bound fields containing inline data URLs even if a folded base64 run cannot
     # be consumed by the inline syntax matcher. Hash the entire original field.

@@ -173,6 +173,77 @@ def test_uses_longest_exact_reference_and_does_not_fold_url_case() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "0",
+        "%30",
+        r"\%30",
+        r"\u0030",
+        r"\u002530",
+        r"\u0025\u0033\u0030",
+        r"\\u0061",
+        "&type=full",
+        "&amp;type=full",
+        r"\u0026type=full",
+        r"\/suffix",
+        ". ",
+        ", ",
+        ")。 ",
+        "%E4%B8%AD",
+        "%22",
+    ],
+)
+def test_image_reference_prefix_does_not_redact_another_url(suffix: str) -> None:
+    reference = "https://images.invalid/fetch?id=1"
+    original = f"{reference}{suffix}"
+    request = _request(reference)
+    assert (
+        Response(original, "stop").stored_body(request)["choices"][0]["message"]["content"]
+        == original
+    )
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "中文",
+        '"',
+        "'",
+        r"\"",
+        r"\\u0022",
+        "&quot;",
+        "&amp;quot;",
+        "&#39;",
+        "&#x27;",
+        "&apos;",
+        "&#34;",
+        r"\u0026quot;",
+        r"\u4E2D",
+    ],
+)
+def test_image_reference_is_redacted_before_chinese_or_quotes(suffix: str) -> None:
+    reference = "https://images.invalid/fetch?id=1"
+    request = _request(reference)
+    assert (
+        Response(f"{reference}{suffix}", "stop").stored_body(request)["choices"][0]["message"][
+            "content"
+        ]
+        == f"{_reference_summary(reference)}{suffix}"
+    )
+
+
+@pytest.mark.parametrize("escaped", [False, True], ids=["literal", "slash-escaped"])
+def test_long_image_reference_exact_matching_checks_url_boundary(escaped: bool) -> None:
+    reference = f"https://images.invalid/{'a' * 4096}?id=1"
+    echoed = reference.replace("/", r"\/") if escaped else reference
+    original = f'{echoed}0 "{echoed}"'
+    request = _request(reference)
+    assert Response(original, "stop").stored_body(request)["choices"][0]["message"]["content"] == (
+        f'{echoed}0 "{_reference_summary(reference)}"'
+    )
+
+
 @pytest.mark.parametrize("style", ["continuous", "folded", "slash-escaped"])
 def test_large_sent_inline_image_storage_is_bounded(style: str, monkeypatch) -> None:
     tail = b"unique image tail"
