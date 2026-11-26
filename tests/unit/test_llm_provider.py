@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from base64 import b64encode
@@ -8,8 +9,10 @@ from hashlib import sha256
 from math import hypot
 from pathlib import Path
 
+import httpcore
 import httpx
 import pytest
+from httpcore._trace import Trace
 from pydantic import SecretStr
 
 from human.core.clock import SimClock
@@ -19,6 +22,7 @@ from human.llm.provider import (
     FakeProvider,
     FakeStep,
     GatewayError,
+    ImagePart,
     Message,
     OpenDesignProvider,
     RecordingProvider,
@@ -26,6 +30,7 @@ from human.llm.provider import (
     Request,
     RequestRejected,
     Response,
+    TextPart,
     Usage,
     provider_error_body,
 )
@@ -162,6 +167,51 @@ async def test_transport_errors_without_reply(
     assert provider_error_body(caught.value) is None
 
 
+async def test_transport_diagnostics_are_private_only_in_active_requests(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    trace_logger = logging.getLogger("httpcore.http11")
+    http_logger = logging.getLogger("httpx")
+    original_filters = (tuple(trace_logger.filters), tuple(http_logger.filters))
+    caplog.set_level(logging.DEBUG, logger=trace_logger.name)
+    caplog.set_level(logging.DEBUG, logger=http_logger.name)
+    first_entered = asyncio.Event()
+    finish_first = asyncio.Event()
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        if json.loads(request.content)["max_tokens"] == REQUEST.max_tokens:
+            first_entered.set()
+            await finish_first.wait()
+        core_request = httpcore.Request(
+            request.method, str(request.url), extensions=request.extensions
+        )
+        async with Trace("receive_response_headers", trace_logger, core_request) as trace:
+            trace.return_value = (b"HTTP/1.1", 200, b"OK", [(b"x-reflected-key", KEY.encode())])
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"reply":"ok"}'}}]},
+            extensions={"reason_phrase": KEY.encode()},
+        )
+
+    client = provider(httpx.MockTransport(handle))
+    first = asyncio.create_task(client.complete(REQUEST))
+    try:
+        async with asyncio.timeout(2):
+            await first_entered.wait()
+            trace_logger.debug("unrelated HTTP trace during an OpenDesign request")
+            await client.complete(replace(REQUEST, max_tokens=REQUEST.max_tokens + 1))
+    finally:
+        finish_first.set()
+        try:
+            await first
+        finally:
+            await client.close()
+
+    assert KEY not in caplog.text
+    assert "unrelated HTTP trace during an OpenDesign request" in caplog.text
+    assert (tuple(trace_logger.filters), tuple(http_logger.filters)) == original_filters
+
+
 async def test_record_and_replay_fake_using_canonical_payload(tmp_path: Path) -> None:
     clock = SimClock(datetime(2026, 11, 26, tzinfo=UTC))
     result = Response('{"reply":"好"}', "stop", Usage(12, 3, 8, 0))
@@ -196,15 +246,18 @@ async def test_record_and_replay_fake_using_canonical_payload(tmp_path: Path) ->
 async def test_recording_redacts_key_and_image_and_misses_without_http(tmp_path: Path) -> None:
     image = b"example image bytes"
     url = f"data:image/png;base64,{b64encode(image).decode()}"
-    messages: list[Message] = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": f"看图，{KEY}"},
-                {"type": "image_url", "image_url": {"url": url, "detail": "low"}},
-            ],
-        }
+    image_references = [
+        "https://images.invalid/cat.png?signature=private",
+        "data:image/png;base64,@@",
     ]
+    parts: list[TextPart | ImagePart] = [
+        {"type": "text", "text": f"看图，{KEY}"},
+        {"type": "image_url", "image_url": {"url": url, "detail": "low"}},
+    ]
+    parts.extend(
+        {"type": "image_url", "image_url": {"url": reference}} for reference in image_references
+    )
+    messages: list[Message] = [{"role": "user", "content": parts}]
     request = replace(REQUEST, messages=messages)
     mock_requests = 0
 
@@ -235,12 +288,17 @@ async def test_recording_redacts_key_and_image_and_misses_without_http(tmp_path:
     assert response.content == '{"reply":"[redacted]"}'
     assert KEY not in repr(client) + repr(request) + repr(response)
     cassette = path.read_text(encoding="utf-8")
-    assert all(value not in cassette for value in (KEY, url, "request_headers"))
+    assert all(value not in cassette for value in (KEY, url, "request_headers", *image_references))
     stored = next(iter(json.loads(cassette).values()))["request"]
-    assert stored["messages"][0]["content"][1]["image_url"] == {
+    stored_parts = stored["messages"][0]["content"]
+    assert stored_parts[1]["image_url"] == {
         "sha256": sha256(image).hexdigest(),
         "bytes": len(image),
     }
+    assert [part["image_url"] for part in stored_parts[2:]] == [
+        {"reference_sha256": sha256(reference.encode()).hexdigest()}
+        for reference in image_references
+    ]
 
     replay = ReplayProvider(path)
     assert await replay.complete(request) == response

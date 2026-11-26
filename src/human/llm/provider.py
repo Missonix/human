@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import json
 from base64 import b64decode
-from binascii import Error as BinaryError
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
+from logging import Filter, LogRecord, getLogger
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from threading import Lock
 from typing import Any, Literal, NotRequired, Protocol, TypedDict, cast
 
 import httpx
@@ -22,6 +25,51 @@ from pydantic import SecretStr
 
 from human.core.clock import Clock
 from human.core.errors import CassetteMiss, HumanError, LLMAuthError
+
+_transport_loggers = tuple(
+    getLogger(name)
+    for name in (
+        "httpcore.connection",
+        "httpcore.http11",
+        "httpcore.http2",
+        "httpcore.proxy",
+        "httpcore.socks",
+        "httpx",
+        "openai._base_client",
+    )
+)
+_inside_opendesign_request = ContextVar("inside_opendesign_request", default=False)
+_transport_filter_lock = Lock()
+_active_transport_requests = 0
+
+
+class _TransportLogFilter(Filter):
+    def filter(self, record: LogRecord) -> bool:
+        return not _inside_opendesign_request.get()
+
+
+_transport_log_filter = _TransportLogFilter()
+
+
+@contextmanager
+def _private_transport_logs() -> Iterator[None]:
+    """Suppress raw transport logs before HTTPX or SDK response hooks can run."""
+    global _active_transport_requests
+    with _transport_filter_lock:
+        if not _active_transport_requests:
+            for logger in _transport_loggers:
+                logger.addFilter(_transport_log_filter)
+        _active_transport_requests += 1
+    token = _inside_opendesign_request.set(True)
+    try:
+        yield
+    finally:
+        _inside_opendesign_request.reset(token)
+        with _transport_filter_lock:
+            _active_transport_requests -= 1
+            if not _active_transport_requests:
+                for logger in _transport_loggers:
+                    logger.removeFilter(_transport_log_filter)
 
 
 class TextPart(TypedDict):
@@ -45,15 +93,18 @@ class Message(TypedDict):
 
 
 def _image_metadata(url: str) -> dict[str, str | int]:
-    data = url.encode("utf-8")
     mime, separator, encoded = url.partition(",")
-    if separator and mime.startswith("data:") and mime.endswith(";base64"):
+    mime = mime.casefold()
+    if separator and mime.startswith("data:image/") and mime.endswith(";base64"):
         try:
             data = b64decode(encoded, validate=True)
-        except (ValueError, BinaryError):
+        except ValueError:
             pass
-    # For a URL reference, hash the reference itself without fetching remote bytes.
-    return {"sha256": sha256(data).hexdigest(), "bytes": len(data)}
+        else:
+            if data:
+                return {"sha256": sha256(data).hexdigest(), "bytes": len(data)}
+    # An external or unsupported inline reference has no available image bytes.
+    return {"reference_sha256": sha256(url.encode("utf-8")).hexdigest()}
 
 
 def _without_images(value: Any) -> Any:
@@ -268,7 +319,6 @@ class OpenDesignProvider:
     ) -> None:
         self._api_key = api_key
         client = http_client if http_client is not None else httpx.AsyncClient()
-        client.event_hooks["response"].append(self._redact_request_id)
         self._client = AsyncOpenAI(
             api_key=api_key.get_secret_value(),
             base_url=base_url,
@@ -277,14 +327,6 @@ class OpenDesignProvider:
             # OpenAI also accepts the classic httpx client at runtime.
             http_client=cast(Any, client),
         )
-
-    async def _redact_request_id(self, response: httpx.Response) -> None:
-        # The SDK's debug logger reads this server-supplied header.
-        request_id = response.headers.get("x-request-id")
-        if request_id is not None:
-            response.headers["x-request-id"] = _without_secret(
-                request_id, self._api_key.get_secret_value()
-            )
 
     def stored_request(self, request: Request) -> dict[str, Any]:
         return cast(
@@ -296,14 +338,15 @@ class OpenDesignProvider:
         body = _without_secret(request.body(), secret)
         failure: HumanError
         try:
-            raw = await self._client.chat.completions.with_raw_response.create(
-                model=body["model"],
-                messages=cast(list[ChatCompletionMessageParam], body["messages"]),
-                response_format={"type": "json_object"},
-                max_tokens=body["max_tokens"],
-                temperature=body.get("temperature", omit),
-                extra_body={"reasoning_effort": body["reasoning_effort"]},
-            )
+            with _private_transport_logs():
+                raw = await self._client.chat.completions.with_raw_response.create(
+                    model=body["model"],
+                    messages=cast(list[ChatCompletionMessageParam], body["messages"]),
+                    response_format={"type": "json_object"},
+                    max_tokens=body["max_tokens"],
+                    temperature=body.get("temperature", omit),
+                    extra_body={"reasoning_effort": body["reasoning_effort"]},
+                )
             reply = _decode_body(raw.text, secret)
             if _is_completion(reply):
                 return Response.from_body(reply)

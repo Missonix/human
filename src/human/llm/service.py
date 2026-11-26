@@ -278,7 +278,6 @@ class LLM:
                     request = active_request
                 if single_attempt or gateway_retries >= self._config.retry.max_gateway_retries:
                     return None
-                self._circuit.check(self._clock.now())
                 await self._wait_to_retry(error, gateway_retries, deadline)
                 gateway_retries += 1
                 continue
@@ -325,14 +324,27 @@ class LLM:
     async def _send(
         self, call: _Call, request: Request, soft: Request | None
     ) -> tuple[Request, Response]:
-        # A known-open gateway rejects even when its slots are all occupied.
-        self._circuit.check(self._clock.now())
-        await self._slots.acquire()
-        active = call.active = _Attempt(new_id(), new_span_id())
+        try:
+            # Select one trial before it can queue or await the budget transaction.
+            prepared = self._circuit.prepare(self._clock.now())
+        except CircuitOpen:
+            prepared = None
+
+        active = _Attempt(new_id(), new_span_id(), ticket=prepared)
+        if prepared is not None:
+            try:
+                await self._slots.acquire()
+            except BaseException:
+                self._circuit.release(prepared)
+                raise
+            call.active = active
         now = self._clock.now()
 
         def admit() -> None:
-            active.ticket = self._circuit.admit(self._clock.now())
+            if prepared is None:
+                # Keep budget refusal ahead of circuit refusal without queuing for a slot.
+                raise CircuitOpen()
+            active.ticket = self._circuit.admit(prepared, self._clock.now())
 
         def row(candidate: Request) -> CallRequest:
             return CallRequest(
@@ -357,7 +369,8 @@ class LLM:
                 row(request), soft=row(soft) if soft else None, admit=admit
             )
         except (BudgetExceeded, CircuitOpen):
-            self._release(call)
+            if call.active is not None:
+                self._release(call)
             raise
         if soft is not None and reservation.request.model == soft.model:
             request = soft

@@ -29,12 +29,17 @@ class Circuit:
         self._open_until: datetime | None = None
         self._probing = False
 
-    def admit(self, now: datetime) -> CircuitTicket:
+    def prepare(self, now: datetime) -> CircuitTicket:
         if self._open_until is None:
             return CircuitTicket(self._generation, probe=False)
         self.check(now)
         self._probing = True
         return CircuitTicket(self._generation, probe=True)
+
+    def admit(self, prepared: CircuitTicket, now: datetime) -> CircuitTicket:
+        if prepared.generation == self._generation:
+            return prepared
+        return self.prepare(now)
 
     def check(self, now: datetime) -> None:
         if self._open_until is not None and (now < self._open_until or self._probing):

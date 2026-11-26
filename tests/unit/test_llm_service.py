@@ -10,7 +10,13 @@ from pydantic import BaseModel, ConfigDict
 
 from human.config import LLMConfig, load_config
 from human.core.clock import SimClock
-from human.core.errors import CircuitOpen, DeadlineExceeded, LLMAuthError, LLMUnavailable
+from human.core.errors import (
+    BudgetExceeded,
+    CircuitOpen,
+    DeadlineExceeded,
+    LLMAuthError,
+    LLMUnavailable,
+)
 from human.core.events import EventType
 from human.core.rng import Rng
 from human.llm.provider import (
@@ -38,6 +44,7 @@ class MemoryLedger:
     def __init__(self, *, soft_limit: bool = False, soft_from_attempt: int = 2**31) -> None:
         self.soft_limit = soft_limit
         self.soft_from_attempt = soft_from_attempt
+        self.hard_limit = False
         self.requests: list[CallRequest] = []
         self.outcomes: dict[UUID, CallOutcome] = {}
         self.events: list[LedgerEvent] = []
@@ -45,6 +52,8 @@ class MemoryLedger:
     async def reserve(
         self, primary: CallRequest, *, soft: CallRequest | None, admit: Callable[[], None]
     ) -> Reservation:
+        if self.hard_limit:
+            raise BudgetExceeded()
         admit()
         limited = self.soft_limit or primary.attempt >= self.soft_from_attempt
         chosen = soft if limited and soft is not None else primary
@@ -316,6 +325,31 @@ async def test_auth_opens_circuit_without_fallback(settings) -> None:
         assert len(provider.requests) == 1
         assert [event.event_type for event in ledger.events] == [EventType.LLM_CIRCUIT_OPENED]
         assert ledger.events[0].payload["reason"] == "auth"
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+async def test_hard_budget_refusal_precedes_open_circuit(settings) -> None:
+    clock, provider, ledger, service = rig(settings, LLMAuthError())
+    await clock.advance(timedelta(0))
+
+    def probe():
+        return clock.spawn(
+            service.probe(route="chat", messages=MESSAGES, output=Output), name="chat"
+        )
+
+    try:
+        initial = probe()
+        await clock.advance(timedelta(0))
+        with pytest.raises(LLMAuthError):
+            initial.result()
+        ledger.hard_limit = True
+        refused = probe()
+        await clock.advance(timedelta(0))
+        with pytest.raises(BudgetExceeded):
+            refused.result()
+        assert len(ledger.requests) == len(provider.requests) == 1
     finally:
         await clock.close()
 
