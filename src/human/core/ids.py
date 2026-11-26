@@ -1,6 +1,6 @@
 from secrets import randbits, token_hex
 from threading import Lock
-from time import time_ns
+from time import time_ns  # noqa: TID251 - UUIDv7 的时间戳需要系统 Unix 毫秒。
 from uuid import UUID
 
 _lock = Lock()
