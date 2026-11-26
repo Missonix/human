@@ -1,5 +1,16 @@
-from asyncio import Future, Lock, get_running_loop, sleep
-from collections.abc import Callable
+from asyncio import (
+    Event,
+    Future,
+    Lock,
+    Task,
+    create_task,
+    current_task,
+    get_running_loop,
+    sleep,
+    timeout,
+)
+from collections.abc import AsyncIterator, Callable, Coroutine
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from heapq import heappop, heappush
 from itertools import count
@@ -19,6 +30,12 @@ class Clock(Protocol):
     def now(self) -> datetime: ...
 
     async def sleep_until(self, when: datetime) -> None: ...
+
+    def create_task[Result](
+        self, coro: Coroutine[object, object, Result], *, name: str | None = None
+    ) -> Task[Result]: ...
+
+    def blocked(self) -> AbstractAsyncContextManager[None]: ...
 
 
 class RealClock:
@@ -43,18 +60,63 @@ class RealClock:
         while (remaining := (deadline - _to_utc(self.now())).total_seconds()) > 0:
             await sleep(min(remaining, self._max_sleep))
 
+    create_task = staticmethod(create_task)
+
+    @asynccontextmanager
+    async def blocked(self) -> AsyncIterator[None]:
+        yield
+
 
 class SimClock:
-    """在同一个 asyncio 事件循环里等待或推进模拟时间。"""
+    """在同一个 asyncio 事件循环里等待或推进模拟时间。
 
-    def __init__(self, start: datetime) -> None:
+    模拟世界里的任务必须用 `clock.create_task` 创建。推进时间的调用方需在这些任务之外。
+    用 `clock.blocked()` 标记等待外部输入的区段，常规 I/O 会阻止时钟继续推进。
+    """
+
+    def __init__(self, start: datetime, *, idle_timeout: float = 5) -> None:
+        if not 0 < idle_timeout < float("inf"):
+            raise ValueError("模拟时钟等待空闲的时限必须为有限正数")
         self._now = _to_utc(start)
+        self._idle_timeout = idle_timeout
         self._waiters: list[tuple[datetime, int, Future[None]]] = []
         self._order = count()
         self._advance_lock = Lock()
+        self._changed = Event()
+        self._tasks: set[Task[object]] = set()
+        self._sleeping: dict[Task[object], Future[None]] = {}
+        self._blocked: set[Task[object]] = set()
 
     def now(self) -> datetime:
         return self._now.astimezone(TZ)
+
+    def create_task[Result](
+        self, coro: Coroutine[object, object, Result], *, name: str | None = None
+    ) -> Task[Result]:
+        task = create_task(coro, name=name)
+        self._tasks.add(task)
+        task.add_done_callback(self._task_done)
+        self._changed.set()
+        return task
+
+    def _task_done(self, task: Task[object]) -> None:
+        self._tasks.discard(task)
+        self._changed.set()
+
+    @asynccontextmanager
+    async def blocked(self) -> AsyncIterator[None]:
+        """在等待外部输入期间，允许时钟继续推进。"""
+        task = current_task()
+        if task is None or task in self._blocked:
+            yield
+            return
+        self._blocked.add(task)
+        self._changed.set()
+        try:
+            yield
+        finally:
+            self._blocked.remove(task)
+            self._changed.set()
 
     async def sleep_until(self, when: datetime) -> None:
         deadline = _to_utc(when)
@@ -62,7 +124,36 @@ class SimClock:
             return
         waiter = get_running_loop().create_future()
         heappush(self._waiters, (deadline, next(self._order), waiter))
-        await waiter
+        task = current_task()
+        if task is not None:
+            self._sleeping[task] = waiter
+            self._changed.set()
+        try:
+            await waiter
+        finally:
+            if task is not None:
+                del self._sleeping[task]
+                self._changed.set()
+
+    def _busy_tasks(self) -> list[Task[object]]:
+        return [
+            task
+            for task in self._tasks
+            if not task.done()
+            and task not in self._blocked
+            and ((waiter := self._sleeping.get(task)) is None or waiter.done())
+        ]
+
+    async def _wait_until_idle(self) -> None:
+        try:
+            async with timeout(self._idle_timeout):
+                while self._busy_tasks():
+                    self._changed.clear()
+                    await self._changed.wait()
+        except TimeoutError:
+            names = ", ".join(sorted(task.get_name() for task in self._busy_tasks()))
+            if names:
+                raise TimeoutError(f"等待模拟世界安静超时，仍在忙的任务：{names}") from None
 
     async def advance(self, delta: timedelta) -> None:
         """等待时钟向前经过 delta，以及所有在此期间到期的等待。"""
@@ -77,14 +168,13 @@ class SimClock:
     async def _advance_to(self, target: datetime) -> None:
         if target < self._now:
             raise ValueError("模拟时钟不能往回拨")
-        # 让调用 advance 前已创建的任务有一次登记等待的机会。
-        await sleep(0)
+        await self._wait_until_idle()
         while self._waiters and self._waiters[0][0] <= target:
             deadline, _, waiter = heappop(self._waiters)
             if waiter.done():
                 continue
             self._now = deadline
             waiter.set_result(None)
-            # 任务恢复后可读取当前时间，并在下一个暂停点前登记新的等待。
-            await sleep(0)
+            await self._wait_until_idle()
         self._now = target
+        await self._wait_until_idle()

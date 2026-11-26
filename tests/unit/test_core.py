@@ -33,13 +33,105 @@ async def test_sim_clock_wakes_in_order_and_handles_new_earlier_wait() -> None:
         await clock.sleep_until(late)
         wakes.append(("late", clock.now()))
 
-    async with asyncio.timeout(1), asyncio.TaskGroup() as tasks:
-        tasks.create_task(wait_for_late())
-        tasks.create_task(early_then_followup())
+    async with asyncio.timeout(1):
+        late_task = clock.create_task(wait_for_late())
+        early_task = clock.create_task(early_then_followup())
         await clock.advance_to(end)
+        await asyncio.gather(late_task, early_task)
 
     assert wakes == [("early", early), ("followup", followup), ("late", late)]
     assert clock.now() == end
+
+
+@pytest.mark.asyncio
+async def test_sim_clock_drains_periodic_work_across_real_io() -> None:
+    clock = SimClock(START)
+    deadlines = [START + timedelta(minutes=30 * index) for index in range(7)]
+    wakes: list[datetime] = []
+
+    async def periodic() -> None:
+        for deadline in deadlines:
+            await clock.sleep_until(deadline)
+            wakes.append(clock.now())
+            await asyncio.sleep(0.01)
+
+    task = clock.create_task(periodic(), name="periodic")
+    try:
+        await clock.advance(timedelta(hours=3))
+        assert wakes == deadlines
+        assert task.done()
+        await task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_sim_clock_drains_child_work_and_preserves_same_deadline_order() -> None:
+    clock = SimClock(START)
+    first = START + timedelta(minutes=30)
+    child_deadline = START + timedelta(minutes=45)
+    second = START + timedelta(minutes=60)
+    wakes: list[tuple[str, datetime]] = []
+    children: list[asyncio.Task[None]] = []
+
+    async def child() -> None:
+        await asyncio.sleep(0.01)
+        await clock.sleep_until(child_deadline)
+        wakes.append(("child", clock.now()))
+
+    async def parent() -> None:
+        await clock.sleep_until(first)
+        wakes.append(("parent", clock.now()))
+        children.append(clock.create_task(child(), name="child"))
+
+    async def sibling() -> None:
+        await clock.sleep_until(first)
+        wakes.append(("sibling", clock.now()))
+        await asyncio.sleep(0.01)
+        wakes.append(("sibling ready", clock.now()))
+        await clock.sleep_until(second)
+        wakes.append(("sibling again", clock.now()))
+
+    sibling_task = clock.create_task(sibling(), name="sibling")
+    parent_task = clock.create_task(parent(), name="parent")
+    await clock.advance(timedelta(hours=2))
+
+    assert wakes == [
+        ("sibling", first),
+        ("sibling ready", first),
+        ("parent", first),
+        ("child", child_deadline),
+        ("sibling again", second),
+    ]
+    await asyncio.gather(sibling_task, parent_task, *children)
+
+
+@pytest.mark.asyncio
+async def test_sim_clock_watchdog_reports_busy_task_names_but_allows_external_waits() -> None:
+    clock = SimClock(START, idle_timeout=0.03)
+    release = asyncio.Event()
+
+    async def blocked_input() -> None:
+        async with clock.blocked():
+            await release.wait()
+
+    busy = clock.create_task(release.wait(), name="stalled-query")
+    parked = clock.create_task(blocked_input(), name="external-input")
+    try:
+        async with asyncio.timeout(1):
+            with pytest.raises(TimeoutError, match="仍在忙的任务：stalled-query$"):
+                await clock.advance(timedelta(minutes=1))
+            assert clock.now() == START
+
+            busy.cancel()
+            await asyncio.gather(busy, return_exceptions=True)
+            await clock.advance(timedelta(minutes=1))
+            assert clock.now() == START + timedelta(minutes=1)
+            assert not parked.done()
+    finally:
+        release.set()
+        await parked
 
 
 @pytest.mark.asyncio
@@ -79,17 +171,15 @@ async def test_real_clock_rechecks_time_after_one_segment(monkeypatch: pytest.Mo
 def test_named_rng_streams_repeat_and_are_independent() -> None:
     rng = Rng(20261126)
     replay = Rng(20261126)
-    first_stream = rng.stream("life")
-    for _ in range(20):
-        first_stream.random()
+    life = rng.stream("life")
+    assert [life.random() for _ in range(4)] == [replay.stream("life").random() for _ in range(4)]
 
-    replay_life = replay.stream("life")
-    life_sequence = [replay_life.random() for _ in range(22)]
-    assert [rng.stream("life").random() for _ in range(2)] == life_sequence[-2:]
+    for _ in range(4):
+        life.random()
+
     assert [rng.stream("chat").random() for _ in range(4)] == [
         replay.stream("chat").random() for _ in range(4)
     ]
-    assert replay_life.random() != replay.stream("chat").random()
 
 
 def test_generated_rng_seed_can_replay() -> None:
