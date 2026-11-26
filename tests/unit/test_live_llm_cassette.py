@@ -27,6 +27,7 @@ async def test_replays_live_json_and_truncation() -> None:
         )
         if request["max_tokens"] == 5:
             assert response.finish_reason == "length"
+            assert response.usage.output_tokens >= request["max_tokens"]
             truncated = True
             continue
         reply = json.loads(response.content or "")
@@ -39,4 +40,5 @@ async def test_replays_live_json_and_truncation() -> None:
         ("deepseek-v4.1-flash", "none"),
         ("deepseek-v4.1-flash", "low"),
         ("glm-5.3-flash", "low"),
+        ("glm-5.3-flash", "none"),
     } <= parsed_pairs

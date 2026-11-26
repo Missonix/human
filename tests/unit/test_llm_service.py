@@ -28,6 +28,7 @@ from human.llm.provider import (
     RecordingProvider,
     RequestRejected,
     Response,
+    Usage,
 )
 from human.llm.service import LLM
 from human.store.llm_ledger import CallOutcome, CallRequest, LedgerEvent, LLMLedger, Reservation
@@ -52,15 +53,20 @@ class MemoryLedger:
         self.events: list[LedgerEvent] = []
 
     async def reserve(
-        self, primary: CallRequest, *, soft: CallRequest | None, admit: Callable[[], None]
+        self,
+        primary: CallRequest,
+        *,
+        soft: CallRequest | None,
+        admit: Callable[[Reservation], None],
     ) -> Reservation:
         if self.hard_limit:
             raise BudgetExceeded()
-        admit()
         limited = self.soft_limit or primary.attempt >= self.soft_from_attempt
         chosen = soft if limited and soft is not None else primary
+        reservation = Reservation(chosen, limited)
+        admit(reservation)
         self.requests.append(chosen)
-        return Reservation(chosen, limited)
+        return reservation
 
     async def finish(
         self, call_id: UUID, outcome: CallOutcome, *, event: LedgerEvent | None = None
@@ -230,6 +236,44 @@ async def test_truncation_doubles_and_caps_tokens(settings) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "finish_reason", "tokens", "expected_limit", "first_error"),
+    [
+        ('{"reply": "还没', None, 16, 10, "truncated"),
+        ('{"reply": 1e', None, 5, 10, "truncated"),
+        (OK.content, None, 16, None, None),
+        (OK.content, "length", 1, 10, "truncated"),
+        ('{"reply":', None, 4, 5, "invalid_output"),
+        ('{"reply": }', None, 16, 5, "invalid_output"),
+        ('{"reply": 12}', None, 16, 5, "invalid_output"),
+    ],
+)
+async def test_truncation_inference_only_for_incomplete_json_at_token_limit(
+    settings, content, finish_reason, tokens, expected_limit, first_error
+) -> None:
+    first = Response(content, finish_reason, Usage(input_tokens=9, output_tokens=tokens))
+    changed = tuned(settings, max_tokens=5)
+    clock, provider, ledger, service = rig(changed, first, OK)
+    await clock.advance(timedelta(0))
+    task = clock.spawn(service.call(route="chat", messages=MESSAGES, output=Output), name="chat")
+    try:
+        await clock.advance(timedelta(0))
+        result = task.result()
+        assert result.output.reply == "你好呀"
+        assert ledger.outcomes[result.call_ids[0]].error_kind == first_error
+        if expected_limit is None:
+            assert [request.max_tokens for request in provider.requests] == [5]
+        else:
+            assert [request.max_tokens for request in provider.requests] == [5, expected_limit]
+            first_request, second_request = provider.requests
+            assert (first_request.messages == second_request.messages) == (
+                first_error == "truncated"
+            )
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
 async def test_all_invalid_raises_and_missing_example_never_requests(settings) -> None:
     invalid = Response(None, "stop")
     clock, provider, _, service = rig(settings, invalid, invalid, invalid, invalid)
@@ -266,6 +310,28 @@ async def test_soft_limit_only_switches_non_chat(settings) -> None:
         assert digest.result().model == cheap
         assert chat.result().soft_limited and digest.result().soft_limited
         assert {req.model for req in provider.requests} == {cheap, settings.routes["chat"].model}
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+async def test_soft_limit_does_not_try_expensive_fallback_after_cheap_model_rejection(
+    settings,
+) -> None:
+    cheap = "deepseek-v4.1-flash-eco"
+    fallback = settings.routes["digest"].fallback.model_copy(update={"model": "glm-5.2"})
+    changed = tuned(settings, route="digest", soft_limit_model=cheap, fallback=fallback)
+    clock, provider, ledger, service = rig(changed, RequestRejected(), OK, soft_limit=True)
+    await clock.advance(timedelta(0))
+    task = clock.spawn(
+        service.call(route="digest", messages=MESSAGES, output=Output), name="digest"
+    )
+    try:
+        await clock.advance(timedelta(0))
+        with pytest.raises(LLMUnavailable):
+            task.result()
+        assert [request.model for request in provider.requests] == [cheap]
+        assert [row.model for row in ledger.requests] == [cheap]
     finally:
         await clock.close()
 

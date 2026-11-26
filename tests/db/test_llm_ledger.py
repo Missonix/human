@@ -97,8 +97,8 @@ async def test_open_recovers_previous_runner_immediately(sandbox_database: Confi
     previous, legacy = _request(clock), _request(clock)
     ledger = await _open_ledger(sandbox_database, clock)
     try:
-        await ledger.reserve(previous, admit=lambda: None)
-        await ledger.reserve(legacy, admit=lambda: None)
+        await ledger.reserve(previous, admit=lambda _: None)
+        await ledger.reserve(legacy, admit=lambda _: None)
     finally:
         await ledger.close()
 
@@ -144,8 +144,8 @@ async def test_recovery_preserves_current_runner_until_its_age_exceeds_deadline(
     fresh, stale = _request(clock), _request(clock)
     ledger = await _open_ledger(sandbox_database, clock)
     try:
-        await ledger.reserve(fresh, admit=lambda: None)
-        await ledger.reserve(stale, admit=lambda: None)
+        await ledger.reserve(fresh, admit=lambda _: None)
+        await ledger.reserve(stale, admit=lambda _: None)
         async with connect(sandbox_database) as conn:
             await conn.execute(
                 "UPDATE public.llm_calls SET started_at = now() - interval '1 day' WHERE call_id = %s",
@@ -182,7 +182,7 @@ async def test_reservations_are_atomic_and_roll_over_in_beijing(sandbox_database
     async def send() -> bool:
         request = _request(clock)
         try:
-            await ledger.reserve(request, admit=lambda: None)
+            await ledger.reserve(request, admit=lambda _: None)
         except BudgetExceeded:
             return False
         sent.append(request.call_id)
@@ -256,7 +256,7 @@ async def test_new_budget_period_clears_then_reenters_at_the_first_reservation(
 
     async def reserve() -> None:
         request = _request(clock)
-        await ledger.reserve(request, admit=lambda: None)
+        await ledger.reserve(request, admit=lambda _: None)
         await ledger.finish(request.call_id, CallOutcome("abandoned", 0))
 
     try:
@@ -315,7 +315,7 @@ async def test_budget_events_track_observed_crossings_without_repeating_forecast
             cheaper = replace(
                 primary, model="deepseek-v4.1-flash-eco", reserved_cost=Decimal(".005")
             )
-            reservation = await ledger.reserve(primary, soft=cheaper, admit=lambda: None)
+            reservation = await ledger.reserve(primary, soft=cheaper, admit=lambda _: None)
             assert reservation.soft_limited and reservation.request == cheaper
             await ledger.finish(primary.call_id, CallOutcome("ok", 0, cost=Decimal(".001")))
             state = await ledger.budget_state(route)
@@ -324,14 +324,14 @@ async def test_budget_events_track_observed_crossings_without_repeating_forecast
             )
 
         primary = _request(clock, ".01", route=route)
-        await ledger.reserve(primary, admit=lambda: None)
+        await ledger.reserve(primary, admit=lambda _: None)
         assert (await ledger.budget_state(route)).soft_limited
         await ledger.finish(primary.call_id, CallOutcome("ok", 0, cost=Decimal(".001")))
         assert not (await ledger.budget_state(route)).soft_limited
         for _ in range(2):
             with pytest.raises(BudgetExceeded):
                 await ledger.reserve(
-                    _request(clock, ".06"), admit=lambda: pytest.fail("gateway admitted")
+                    _request(clock, ".06"), admit=lambda _: pytest.fail("gateway admitted")
                 )
             hard = await ledger.budget_state()
             assert not hard.hard_limited and hard.daily_spend == Decimal(".003")

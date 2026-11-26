@@ -18,7 +18,7 @@ from psycopg_pool import AsyncConnectionPool
 
 from human.config import Config, LLMConfig, ModelConfig
 from human.core.clock import TZ, Clock
-from human.core.errors import BudgetExceeded, CircuitOpen
+from human.core.errors import BudgetExceeded, CircuitOpen, LLMUnavailable
 from human.core.events import EventType
 from human.core.ids import new_id
 from human.store.events import append_event
@@ -377,13 +377,14 @@ class LLMLedger:
         primary: CallRequest,
         *,
         soft: CallRequest | None = None,
-        admit: Callable[[], None],
+        admit: Callable[[Reservation], None],
     ) -> Reservation:
-        refused: BudgetExceeded | CircuitOpen | None = None
+        refused: BudgetExceeded | CircuitOpen | LLMUnavailable | None = None
         async with self._transaction(budget_lock=True) as conn:
             scopes = await self._scopes(conn, primary.world_time, primary.route)
             soft_limited = any(scope.soft_limited(primary.reserved_cost) for scope in scopes)
             chosen = soft if soft_limited and soft is not None else primary
+            reservation = Reservation(chosen, soft_limited)
             await self._record_budget_edges(
                 conn,
                 scopes,
@@ -396,14 +397,14 @@ class LLMLedger:
                 refused = BudgetExceeded()
             else:
                 try:
-                    admit()
-                except CircuitOpen as error:
+                    admit(reservation)
+                except (CircuitOpen, LLMUnavailable) as error:
                     refused = error
                 else:
                     await self._insert_request(conn, chosen)
         if refused is not None:
             raise refused
-        return Reservation(chosen, soft_limited)
+        return reservation
 
     async def _insert_request(self, conn: AsyncConnection[TupleRow], request: CallRequest) -> None:
         await conn.execute(

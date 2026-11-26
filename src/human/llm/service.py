@@ -8,13 +8,14 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
-from json import JSONDecodeError, dumps, loads
+from json import dumps
 from logging import getLogger
 from math import isfinite
 from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ValidationError
+from pydantic_core import from_json
 
 from human import startup
 from human.config import Config, LLMConfig, RouteConfig
@@ -50,6 +51,7 @@ from human.store.llm_ledger import (
     CostSource,
     LedgerEvent,
     LLMLedger,
+    Reservation,
     calculate_cost,
     estimate_reservation,
 )
@@ -202,8 +204,8 @@ class LLM:
                     effort = fallback.reasoning_effort
                 primary = self._request(settings, model_name, effort, guided)
                 soft = None
-                if model is None and route != "chat" and settings.soft_limit_model is not None:
-                    soft_effort = effort
+                if route != "chat" and settings.soft_limit_model is not None:
+                    soft_effort = settings.reasoning_effort
                     if fallback is not None and settings.soft_limit_model == fallback.model:
                         soft_effort = fallback.reasoning_effort
                     soft = self._request(settings, settings.soft_limit_model, soft_effort, guided)
@@ -267,11 +269,7 @@ class LLM:
         expanded = False
         while True:
             alternate = None
-            if (
-                soft is not None
-                and soft.model != request.model
-                and (soft.model, soft.reasoning_effort) not in call.models_used
-            ):
+            if soft is not None and soft.model != request.model:
                 alternate = replace(
                     soft,
                     messages=request.messages,
@@ -292,25 +290,28 @@ class LLM:
                 continue
             except RequestRejected:
                 return None
-            if response.finish_reason == "length":
+            truncated = response.finish_reason == "length"
+            if not truncated:
+                value, detail, incomplete = _parse_output(response.content, output)
+                if value is not None:
+                    await self._finish(call, "ok")
+                    return value, request.model
+                truncated = (
+                    response.finish_reason is None
+                    and incomplete
+                    and response.usage.output_tokens >= request.max_tokens
+                )
+            else:
+                detail = ""
+            if truncated:
                 await self._finish(call, "invalid_output", "truncated")
                 ceiling = self._config.models[request.model].max_output_tokens
                 max_tokens = min(2 * request.max_tokens, ceiling)
                 if single_attempt or expanded or max_tokens == request.max_tokens:
                     return None
                 expanded = True
-                request = Request(
-                    request.model,
-                    request.messages,
-                    request.reasoning_effort,
-                    max_tokens,
-                    request.temperature,
-                )
+                request = replace(request, max_tokens=max_tokens)
                 continue
-            value, detail = _parse_output(response.content, output)
-            if value is not None:
-                await self._finish(call, "ok")
-                return value, request.model
             await self._finish(call, "invalid_output", "invalid_output")
             if single_attempt or repaired:
                 return None
@@ -322,13 +323,7 @@ class LLM:
                     "content": f"上条回复校验失败（{detail}）。请修正并只返回一个 json 对象。",
                 },
             ]
-            request = Request(
-                request.model,
-                [*request.messages, *repair],
-                request.reasoning_effort,
-                request.max_tokens,
-                request.temperature,
-            )
+            request = replace(request, messages=[*request.messages, *repair])
 
     async def _send(
         self, call: _Call, request: Request, soft: Request | None
@@ -349,11 +344,17 @@ class LLM:
             call.active = active
         now = self._clock.now()
 
-        def admit() -> None:
+        def admit(reservation: Reservation) -> None:
             if prepared is None:
                 # Keep budget refusal ahead of circuit refusal without queuing for a slot.
                 raise CircuitOpen()
             active.ticket = self._circuit.admit(prepared, self._clock.now())
+            chosen = reservation.request
+            if (
+                chosen.model != request.model
+                and (chosen.model, chosen.reasoning_effort) in call.models_used
+            ):
+                raise LLMUnavailable()
 
         def row(candidate: Request) -> CallRequest:
             return CallRequest(
@@ -377,7 +378,7 @@ class LLM:
             reservation = await self._ledger.reserve(
                 row(request), soft=row(soft) if soft else None, admit=admit
             )
-        except (BudgetExceeded, CircuitOpen):
+        except (BudgetExceeded, CircuitOpen, LLMUnavailable):
             if call.active is not None:
                 self._release(call)
             raise
@@ -559,30 +560,26 @@ def _guided_messages(messages: Sequence[Message], output: type[BaseModel]) -> li
     return guided
 
 
-def _invalid_constant(_: str) -> None:
-    raise ValueError("JSON 不支持非有限数值")
-
-
 def _parse_output[Output: BaseModel](
     content: str | None, output: type[Output]
-) -> tuple[Output | None, str]:
+) -> tuple[Output | None, str, bool]:
     if not content or not content.strip():
-        return None, "模型返回空内容"
+        return None, "模型返回空内容", False
     try:
-        data = loads(content, parse_constant=_invalid_constant)
-    except JSONDecodeError as error:
-        return None, f"第 {error.lineno} 行第 {error.colno} 列的 JSON 格式有误"
-    except (ValueError, RecursionError):
-        return None, "JSON 格式有误"
+        data = from_json(content, allow_inf_nan=False)
+    except ValueError as error:
+        detail = str(error)
+        return None, f"JSON 格式有误（{detail}）", detail.startswith("EOF while parsing ")
     if not isinstance(data, dict):
-        return None, "应返回 JSON 对象"
+        return None, "应返回 JSON 对象", False
     try:
-        return output.model_validate(data), ""
+        return output.model_validate(data), "", False
     except ValidationError as error:
-        return None, "; ".join(
+        detail = "; ".join(
             f"{'.'.join(map(str, item['loc']))} ({item['type']})"
             for item in error.errors(include_input=False, include_context=False, include_url=False)
         )
+        return None, detail, False
 
 
 def _retry_after(value: str | None, now: datetime) -> float | None:

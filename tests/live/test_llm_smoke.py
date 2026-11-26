@@ -33,7 +33,7 @@ class SmokeReply(BaseModel):
 
 
 def _configured_pairs() -> list[tuple[str, str]]:
-    combinations = set()
+    combinations = {("glm-5.3-flash", "none")}
     for name, route in load_config(_CONFIG, read_dotenv=False).llm.routes.items():
         combinations.add((route.model, route.reasoning_effort))
         if route.fallback is not None:
