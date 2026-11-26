@@ -68,7 +68,14 @@ def _pending_migrations(
             raise MigrationError(f"缺少已执行的迁移 {name}，请恢复对应文件后重试。")
         if migration.name != name or migration.checksum != checksum:
             raise MigrationError(f"已执行的迁移 {name} 校验和或文件名不符，请恢复原文件后重试。")
-    return [migration for version, migration in migrations.items() if version not in applied]
+    pending = [migration for version, migration in migrations.items() if version not in applied]
+    last_applied = max(applied, default=0)
+    if pending and pending[0].version < last_applied:
+        raise MigrationError(
+            f"待执行的迁移 {pending[0].name} 早于已执行的编号 {last_applied:04d}。"
+            "请改用新编号再执行。"
+        )
+    return pending
 
 
 async def migration_status(
@@ -92,39 +99,70 @@ async def migrate(
         raise MigrationError("迁移需要处于空闲状态的自动提交连接，请在事务外运行迁移。")
 
     migrations = _load_migrations(directory)
-    current = "准备迁移记录表"
     try:
         await conn.execute("SELECT pg_catalog.pg_advisory_lock(%s)", (_MIGRATION_LOCK,))
         try:
-            applied = await _applied_migrations(conn)
-            pending = _pending_migrations(migrations, applied)
-            if pending:
-                await conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS public.schema_migrations (
-                        version integer PRIMARY KEY,
-                        name text NOT NULL,
-                        checksum text NOT NULL,
-                        applied_at timestamptz NOT NULL DEFAULT now()
-                    )
-                    """
-                )
-            for migration in pending:
-                current = f"执行迁移 {migration.name}"
-                async with conn.transaction():
-                    await conn.execute(migration.script, prepare=False)
-                    await conn.execute(
-                        "INSERT INTO public.schema_migrations (version, name, checksum) "
-                        "VALUES (%s, %s, %s)",
-                        (migration.version, migration.name, migration.checksum),
-                    )
-                    if on_applied is not None:
-                        await on_applied(conn, migration.version)
+            return await _apply_pending(conn, migrations, on_applied)
         finally:
             await conn.execute("SELECT pg_catalog.pg_advisory_unlock(%s)", (_MIGRATION_LOCK,))
     except Error as exc:
-        sqlstate = exc.sqlstate or "无"
-        raise MigrationError(
-            f"{current}时数据库报错（SQLSTATE {sqlstate}），请检查迁移文件和数据库状态。"
-        ) from None
+        raise _migration_error("持有迁移锁", exc) from None
+
+
+async def initialize_schema(
+    conn: AsyncConnection[TupleRow], *, directory: Path | None = None
+) -> None:
+    """Run migrations inside the caller's database initialization transaction."""
+    if not conn.autocommit or conn.info.transaction_status != TransactionStatus.INTRANS:
+        raise MigrationError("初始化迁移需要调用方先开启事务。")
+
+    migrations = _load_migrations(directory)
+    try:
+        await conn.execute("SELECT pg_catalog.pg_advisory_xact_lock(%s)", (_MIGRATION_LOCK,))
+    except Error as exc:
+        raise _migration_error("取得迁移锁", exc) from None
+    await _apply_pending(conn, migrations)
+
+
+async def _apply_pending(
+    conn: AsyncConnection[TupleRow],
+    migrations: dict[int, _Migration],
+    on_applied: MigrationHook | None = None,
+) -> tuple[int, ...]:
+    current = "准备迁移记录表"
+    try:
+        applied = await _applied_migrations(conn)
+        pending = _pending_migrations(migrations, applied)
+        if pending:
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS public.schema_migrations (
+                    version integer PRIMARY KEY,
+                    name text NOT NULL,
+                    checksum text NOT NULL,
+                    applied_at timestamptz NOT NULL DEFAULT now()
+                )
+                """
+            )
+        for migration in pending:
+            current = f"执行迁移 {migration.name}"
+            # With an outer initialization transaction, these contexts are savepoints.
+            async with conn.transaction():
+                await conn.execute(migration.script, prepare=False)
+                await conn.execute(
+                    "INSERT INTO public.schema_migrations (version, name, checksum) "
+                    "VALUES (%s, %s, %s)",
+                    (migration.version, migration.name, migration.checksum),
+                )
+                if on_applied is not None:
+                    await on_applied(conn, migration.version)
+    except Error as exc:
+        raise _migration_error(current, exc) from None
     return tuple(migration.version for migration in pending)
+
+
+def _migration_error(action: str, error: Error) -> MigrationError:
+    sqlstate = error.sqlstate or "无"
+    return MigrationError(
+        f"{action}时数据库报错（SQLSTATE {sqlstate}），请检查迁移文件和数据库状态。"
+    )

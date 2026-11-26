@@ -14,7 +14,7 @@ from human.core.events import EventType
 from human.core.ids import new_span_id, new_trace_id
 from human.store.db import connect
 from human.store.events import append_event
-from human.store.migrate import migrate, migration_status
+from human.store.migrate import initialize_schema, migrate, migration_status
 
 
 @pytest.mark.asyncio
@@ -77,6 +77,34 @@ async def test_checksum_mismatch_blocks_new_migrations(
 
 
 @pytest.mark.asyncio
+async def test_older_pending_version_blocks_all_migrations(
+    empty_database: Config, tmp_path: Path
+) -> None:
+    (tmp_path / "0001_first.sql").write_text("CREATE TABLE public.first_table (id integer);")
+    (tmp_path / "0003_third.sql").write_text("CREATE TABLE public.third_table (id integer);")
+    async with connect(empty_database) as conn:
+        assert await migrate(conn, directory=tmp_path) == (1, 3)
+        (tmp_path / "0002_backfilled.sql").write_text(
+            "CREATE TABLE public.backfilled_table (id integer);"
+        )
+        (tmp_path / "0004_new.sql").write_text("CREATE TABLE public.new_table (id integer);")
+
+        message = "0002_backfilled.sql.*0003.*新编号"
+        with pytest.raises(MigrationError, match=message):
+            await migrate(conn, directory=tmp_path)
+        with pytest.raises(MigrationError, match=message):
+            await migration_status(conn, directory=tmp_path)
+        assert await (
+            await conn.execute(
+                "SELECT to_regclass('public.backfilled_table'), to_regclass('public.new_table')"
+            )
+        ).fetchone() == (None, None)
+        assert await (
+            await conn.execute("SELECT version FROM public.schema_migrations ORDER BY version")
+        ).fetchall() == [(1,), (3,)]
+
+
+@pytest.mark.asyncio
 async def test_failed_migration_rolls_back_only_its_own_file(
     empty_database: Config, tmp_path: Path
 ) -> None:
@@ -98,6 +126,24 @@ async def test_failed_migration_rolls_back_only_its_own_file(
         broken.write_text(script)
         assert await migrate(conn, directory=tmp_path) == (2,)
         assert await migration_status(conn, directory=tmp_path) == (2, 2)
+
+
+@pytest.mark.asyncio
+async def test_schema_initialization_rolls_back_all_migrations(
+    empty_database: Config, tmp_path: Path
+) -> None:
+    (tmp_path / "0001_first.sql").write_text("CREATE TABLE public.first_table (id integer);")
+    (tmp_path / "0002_second.sql").write_text("SELECT 1 / 0;")
+
+    async with connect(empty_database) as conn:
+        with pytest.raises(MigrationError, match="0002_second.sql"):
+            async with conn.transaction():
+                await initialize_schema(conn, directory=tmp_path)
+        assert await (
+            await conn.execute(
+                "SELECT to_regclass('public.first_table'), to_regclass('public.schema_migrations')"
+            )
+        ).fetchone() == (None, None)
 
 
 @pytest.mark.asyncio
