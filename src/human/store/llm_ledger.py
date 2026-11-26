@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
+from hashlib import blake2b
 from re import compile as compile_pattern
+from struct import unpack
 from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
 
@@ -18,9 +20,10 @@ from psycopg_pool import AsyncConnectionPool
 
 from human.config import Config, LLMConfig, ModelConfig
 from human.core.clock import TZ, Clock
-from human.core.errors import BudgetExceeded, CircuitOpen, LLMUnavailable
+from human.core.errors import BudgetExceeded, CircuitOpen, LLMUnavailable, StartupRefused
 from human.core.events import EventType
 from human.core.ids import new_id
+from human.store.db import connect
 from human.store.events import append_event
 
 if TYPE_CHECKING:
@@ -186,6 +189,7 @@ class LLMLedger:
         self._character_id = character_id
         self._pool = pool
         self._runner_id = new_id()
+        self._runner_session = AsyncExitStack()
         self._attached = False
 
     @classmethod
@@ -211,13 +215,28 @@ class LLMLedger:
         )
         ledger = cls(config.llm, clock, character_id, pool)
         try:
+            if recover:
+                await ledger._lock_runner(config)
             await pool.open(wait=True, timeout=5)
             if recover:
                 await ledger._recover_abandoned()
         except BaseException:
-            await pool.close()
+            await ledger.close()
             raise
         return ledger
+
+    async def _lock_runner(self, config: Config) -> None:
+        # PostgreSQL uses a separate key space for two-integer advisory locks.
+        digest = blake2b(self._character_id.bytes, digest_size=8, person=b"human-llm-runner")
+        key = unpack("!ii", digest.digest())
+        with self._clock.no_park("llm runner lock"):
+            conn = await self._runner_session.enter_async_context(connect(config))
+            await conn.execute("SET statement_timeout = '2s'")
+            acquired = await (
+                await conn.execute("SELECT pg_catalog.pg_try_advisory_lock(%s, %s)", key)
+            ).fetchone()
+            if acquired != (True,):
+                raise StartupRefused("已有一个运行实例在使用这个库，请先停掉它。")
 
     def attach(self) -> None:
         if self._attached:
@@ -225,7 +244,10 @@ class LLMLedger:
         self._attached = True
 
     async def close(self) -> None:
-        await self._pool.close()
+        try:
+            await self._pool.close()
+        finally:
+            await self._runner_session.aclose()
 
     def pool_stats(self) -> dict[str, int]:
         return self._pool.get_stats()

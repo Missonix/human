@@ -419,12 +419,14 @@ async def test_realclock_http_interruption_finishes_and_returns_connection(
                 ("abandoned", "cancelled", True) if cancel else ("timeout", "deadline", True),
                 ("ok", None, True),
             ]
-            assert await (
+            # The pool connection and the session that owns the runner lock are both idle.
+            sessions = await (
                 await conn.execute(
                     "SELECT state, xact_start IS NULL FROM pg_stat_activity "
                     "WHERE datname = current_database() AND pid <> pg_backend_pid()"
                 )
-            ).fetchall() == [("idle", True)]
+            ).fetchall()
+            assert sessions == [("idle", True), ("idle", True)]
     finally:
         await llm.close()
         await clock.close()
