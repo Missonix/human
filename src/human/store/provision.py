@@ -1,11 +1,15 @@
-"""Provision one isolated environment, or remove expired test databases."""
+"""Build an environment under its temporary name, then publish it by renaming."""
 
+from asyncio import CancelledError
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from importlib.metadata import version
 
-from psycopg import AsyncConnection, sql
+from psycopg import AsyncConnection, Error, sql
 from psycopg.rows import TupleRow
 
-from human.config import Config, DatabaseConfig
+from human.config import CREATING_SUFFIX, Config, DatabaseConfig, validate_database_names
+from human.config import TEST_PREFIX as TEST_PREFIX
 from human.core.clock import Clock, RealClock, SimClock
 from human.core.environment import ClockMode, Environment
 from human.core.errors import ConfigError, DatabaseUnavailable, HumanError
@@ -16,153 +20,206 @@ from human.store.db import MAINTENANCE_DATABASE, connect, connect_admin
 from human.store.events import append_event
 from human.store.migrate import initialize_schema
 
-TEST_PREFIX = "human_test_"
 TEST_SUITE_LOCK = 0x48554D414E02
-# Maintenance database session lock across role/database DDL, which cannot share a transaction.
 _PROVISION_LOCK = 0x48554D414E01
+_PROJECT_DATABASES = {environment: f"human_{environment.value}" for environment in Environment}
+
+type _StepHook = Callable[[str], Awaitable[None]]
+type _Admin = AsyncConnection[TupleRow]
 
 
-def _database_marker(environment: Environment, user: str) -> str:
-    return f"human:{environment.value}:{user}"
+async def _notify(hook: _StepHook | None, step: str) -> None:
+    if hook is not None:
+        await hook(step)
 
 
-async def _ensure_role(conn: AsyncConnection[TupleRow], config: Config) -> None:
-    user = config.database.user
-    async with conn.transaction():
-        role = await (
-            await conn.execute(
+async def _database_owners(admin: _Admin, *names: str) -> dict[str, str]:
+    return dict(
+        await (
+            await admin.execute(
                 """
-                SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls
-                FROM pg_catalog.pg_roles WHERE rolname = %s
+                SELECT datname, pg_catalog.pg_get_userbyid(datdba)
+                FROM pg_catalog.pg_database WHERE datname = ANY(%s)
                 """,
-                (user,),
-            )
-        ).fetchone()
-        if role is None:
-            password = config.require_database_password().get_secret_value()
-            verifier = conn.pgconn.encrypt_password(
-                password.encode(), user.encode(), b"scram-sha-256"
-            ).decode()
-            await conn.execute(
-                sql.SQL(
-                    "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD {}"
-                ).format(sql.Identifier(user), sql.Literal(verifier))
-            )
-        elif not role[0] or any(role[1:]):
-            raise ConfigError("现有数据库账号缺少登录权限或权限过高。请使用独立的普通登录账号。")
-        await _check_role_isolation(conn, config.database)
-
-    if role is not None:
-        try:
-            async with connect(config, dbname=MAINTENANCE_DATABASE):
-                pass
-        except DatabaseUnavailable:
-            raise ConfigError(
-                "现有数据库账号无法登录 postgres。请检查配置的密码和该账号的连接权限。"
-            ) from None
-
-
-async def _check_role_isolation(conn: AsyncConnection[TupleRow], database: DatabaseConfig) -> None:
-    conflict = await (
-        await conn.execute(
-            """
-            WITH checked AS (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = %s)
-            SELECT reason FROM (
-                SELECT 1 AS priority, '关联了角色 ' || other.rolname AS reason
-                FROM checked AS r
-                JOIN pg_catalog.pg_auth_members AS m ON r.oid IN (m.roleid, m.member)
-                JOIN pg_catalog.pg_roles AS other
-                  ON other.oid = CASE WHEN m.roleid = r.oid THEN m.member ELSE m.roleid END
-                UNION ALL
-                SELECT 2, '可以连接数据库 ' || d.datname
-                FROM checked AS r CROSS JOIN pg_catalog.pg_database AS d
-                WHERE d.datname NOT IN ('postgres', 'template0', 'template1', %s)
-                  AND pg_catalog.has_database_privilege(r.oid, d.oid, 'CONNECT')
-                UNION ALL
-                SELECT 3, '在数据库 ' || d.datname || ' 中拥有对象'
-                FROM checked AS r
-                JOIN pg_catalog.pg_shdepend AS dep ON dep.refobjid = r.oid
-                JOIN pg_catalog.pg_database AS d ON d.oid = dep.dbid
-                WHERE dep.refclassid = 'pg_catalog.pg_authid'::regclass
-                  AND dep.deptype = 'o' AND d.datname <> %s
-            ) AS conflicts
-            ORDER BY priority, reason
-            LIMIT 1
-            """,
-            (database.user, database.name, database.name),
-        )
-    ).fetchone()
-    if conflict is not None:
-        raise ConfigError(f"该账号{conflict[0]}。每个环境必须用独立账号。")
-
-
-async def _preflight(admin: AsyncConnection[TupleRow], config: Config) -> None:
-    vector_available = await (
-        await admin.execute(
-            "SELECT 1 FROM pg_catalog.pg_available_extensions WHERE name = 'vector'"
-        )
-    ).fetchone()
-    if vector_available is None:
-        raise ConfigError(
-            "当前 PostgreSQL 未提供 vector 扩展。请检查配置是否指向项目的 pgvector 服务。"
-        )
-    await _ensure_role(admin, config)
-
-
-async def _refuse_unsafe_resume(conn: AsyncConnection[TupleRow]) -> None:
-    tables = [
-        name
-        for (name,) in await (
-            await conn.execute(
-                """
-                SELECT c.relname FROM pg_catalog.pg_class AS c
-                JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-                WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'f')
-                  AND c.relname <> 'schema_migrations'
-                ORDER BY c.relname
-                """
+                (list(names),),
             )
         ).fetchall()
-    ]
-    if "instance_identity" in tables:
-        identity = await read_instance_identity(conn)
-        if identity in {
-            (environment.value, environment.clock_mode.value) for environment in Environment
-        }:
-            raise HumanError("数据库已存在且已初始化。请使用已有数据库或指定新的库名。")
-    if tables:
-        raise ConfigError(f"public 中已有表，无法安全续建：{', '.join(tables)}。请手动核对目标库。")
+    )
 
 
-async def _check_target_access(admin: AsyncConnection[TupleRow], database: DatabaseConfig) -> None:
-    other_role = await (
+async def _role(admin: _Admin, user: str) -> TupleRow | None:
+    return await (
         await admin.execute(
             """
-            SELECT rolname FROM pg_catalog.pg_roles
-            WHERE rolcanlogin AND NOT rolsuper AND rolname <> %s
-              AND pg_catalog.has_database_privilege(oid, %s, 'CONNECT')
-            ORDER BY rolname LIMIT 1
+            SELECT oid, rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls
+            FROM pg_catalog.pg_roles WHERE rolname = %s
             """,
-            (database.user, database.name),
+            (user,),
         )
     ).fetchone()
-    if other_role is not None:
-        raise ConfigError(
-            f"其他登录账号 {other_role[0]} 可以连接目标数据库。请先核对 CONNECT 权限。"
-        )
 
 
-async def _open_isolated_database(
-    admin: AsyncConnection[TupleRow], database: DatabaseConfig
+async def _validate_role(
+    admin: _Admin, config: Config, role: TupleRow, temporary_name: str
 ) -> None:
-    target = sql.Identifier(database.name)
-    async with admin.transaction():
-        await admin.execute(sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC").format(target))
-        await _check_target_access(admin, database)
+    oid, can_login, *privileges = role
+    if not can_login or any(privileges):
+        raise ConfigError("现有数据库账号必须是无管理员权限的普通登录账号。")
+    other_owned = await (
         await admin.execute(
-            sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS true CONNECTION LIMIT -1").format(target)
+            """
+            SELECT datname FROM pg_catalog.pg_database
+            WHERE datdba = %s AND datname <> %s
+            ORDER BY datname LIMIT 1
+            """,
+            (oid, temporary_name),
         )
-        await _check_target_access(admin, database)
+    ).fetchone()
+    if other_owned is not None:
+        raise ConfigError(f"现有数据库账号已拥有其他数据库 {other_owned[0]}，请使用独立账号。")
+
+    try:
+        async with connect(config, dbname=MAINTENANCE_DATABASE):
+            pass
+    except DatabaseUnavailable:
+        raise ConfigError(
+            "现有数据库账号无法登录 postgres。请检查配置的密码和该账号的连接权限。"
+        ) from None
+
+    membership = await (
+        await admin.execute(
+            """
+            SELECT r.rolname FROM pg_catalog.pg_auth_members AS m
+            JOIN pg_catalog.pg_roles AS r
+              ON r.oid = CASE WHEN m.roleid = %s THEN m.member ELSE m.roleid END
+            WHERE %s IN (m.roleid, m.member)
+            ORDER BY r.rolname LIMIT 1
+            """,
+            (oid, oid),
+        )
+    ).fetchone()
+    if membership is not None:
+        raise ConfigError(f"现有数据库账号关联了角色 {membership[0]}，请使用独立账号。")
+
+    other_databases = [
+        name
+        for environment, name in _PROJECT_DATABASES.items()
+        if environment != config.environment
+    ]
+    cross_environment = await (
+        await admin.execute(
+            """
+            SELECT d.datname FROM pg_catalog.pg_database AS d
+            WHERE d.datname = ANY(%s) AND pg_catalog.has_database_privilege(%s::oid, d.oid, 'CONNECT')
+            ORDER BY d.datname LIMIT 1
+            """,
+            (other_databases, oid),
+        )
+    ).fetchone()
+    if cross_environment is not None:
+        raise ConfigError(
+            f"现有数据库账号可以连接其他环境数据库 {cross_environment[0]}，请检查 CONNECT 权限。"
+        )
+
+
+async def _create_role(admin: _Admin, config: Config) -> None:
+    user = config.database.user
+    password = config.require_database_password().get_secret_value()
+    verifier = admin.pgconn.encrypt_password(
+        password.encode(), user.encode(), b"scram-sha-256"
+    ).decode()
+    await admin.execute(
+        sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD {}").format(
+            sql.Identifier(user), sql.Literal(verifier)
+        )
+    )
+
+
+async def _published_identity(
+    database: DatabaseConfig, *, read_dotenv: bool
+) -> tuple[str, str] | None:
+    try:
+        async with connect_admin(database, dbname=database.name, read_dotenv=read_dotenv) as conn:
+            return await read_instance_identity(conn)
+    except (DatabaseUnavailable, Error):
+        return None
+
+
+@asynccontextmanager
+async def _recovery_connection(
+    admin: _Admin, database: DatabaseConfig, *, read_dotenv: bool
+) -> AsyncIterator[_Admin]:
+    if not admin.closed:
+        yield admin
+        return
+    # Lost sessions release their locks. Obtain the same lock before inspecting either name.
+    async with connect_admin(database, read_dotenv=read_dotenv) as replacement:
+        await replacement.execute("SELECT pg_catalog.pg_advisory_lock(%s)", (_PROVISION_LOCK,))
+        yield replacement
+
+
+async def _drop_database(admin: _Admin, name: str) -> None:
+    await admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+
+
+async def _compensate_before_rename(
+    admin: _Admin,
+    database: DatabaseConfig,
+    temporary_name: str,
+    created_role_oid: int | None,
+) -> None:
+    owners = await _database_owners(admin, database.name, temporary_name)
+    if database.name in owners:
+        return
+    if owners.get(temporary_name) == database.user:
+        await _drop_database(admin, temporary_name)
+    if created_role_oid is not None:
+        role = await _role(admin, database.user)
+        if role is not None and role[0] == created_role_oid:
+            await admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(database.user)))
+
+
+def _reason(error: BaseException) -> str:
+    if isinstance(error, HumanError):
+        return str(error)
+    if isinstance(error, Error) and error.sqlstate:
+        return f"PostgreSQL 错误（SQLSTATE {error.sqlstate}）"
+    return type(error).__name__
+
+
+async def _result_after_rename(
+    admin: _Admin,
+    config: Config,
+    temporary_name: str,
+    *,
+    rename_confirmed: bool,
+    login_verified: bool,
+    read_dotenv: bool,
+    error: BaseException,
+) -> HumanError:
+    database = config.database
+    reason = _reason(error)
+    try:
+        async with _recovery_connection(admin, database, read_dotenv=read_dotenv) as inspection:
+            owners = await _database_owners(inspection, database.name, temporary_name)
+            if database.name in owners:
+                identity = await _published_identity(database, read_dotenv=read_dotenv)
+                if identity == (config.environment.value, config.clock.mode.value):
+                    if login_verified:
+                        return HumanError(f"数据库已建成并验证。收尾阶段遇到错误（{reason}）。")
+                    if rename_confirmed:
+                        return HumanError(
+                            f"数据库已建成，但配置账号无法登录或核验身份（{reason}）。"
+                        )
+                    return HumanError(
+                        f"数据库已建成，但未收到改名确认（{reason}）。请运行 humanctl status 核对。"
+                    )
+                return HumanError("存在一个无法核验的同名库，请人工检查。")
+            if temporary_name in owners:
+                return HumanError(f"改名未生效，临时库仍在（{reason}）。请重跑建库命令。")
+    except (DatabaseUnavailable, Error):
+        pass
+    return HumanError(f"无法核验改名结果（{reason}）。请重跑建库命令核对。")
 
 
 async def create_database(
@@ -171,73 +228,117 @@ async def create_database(
     for_test: bool = False,
     confirm_production: bool = False,
     read_dotenv: bool = True,
+    on_step: _StepHook | None = None,
 ) -> None:
+    validate_database_names(config, for_test=for_test)
     if config.environment == Environment.PRODUCTION and not confirm_production:
         raise ConfigError("创建正式库需要显式传入 --confirm-production。")
+    if on_step is not None and not for_test:
+        raise ConfigError("建库阶段回调仅供测试使用。")
 
     database = config.database
-    prefixed_names = [name.startswith(TEST_PREFIX) for name in (database.name, database.user)]
-    if for_test and not all(prefixed_names):
-        raise ConfigError("测试库名和账号都必须以 human_test_ 开头。")
-    if not for_test and any(prefixed_names):
-        raise ConfigError("human_test_ 是测试保留前缀，请为环境数据库和账号使用其他名字。")
-
-    config.require_database_password()
-    target = sql.Identifier(database.name)
-    marker = _database_marker(config.environment, database.user)
+    temporary_name = database.name + CREATING_SUFFIX
+    temporary = sql.Identifier(temporary_name)
     async with connect_admin(database, read_dotenv=read_dotenv) as admin:
         await admin.execute("SELECT pg_catalog.pg_advisory_lock(%s)", (_PROVISION_LOCK,))
-        existing = await (
-            await admin.execute(
-                """
-                SELECT pg_catalog.pg_get_userbyid(datdba), datallowconn,
-                       pg_catalog.shobj_description(oid, 'pg_database')
-                FROM pg_catalog.pg_database WHERE datname = %s
-                """,
-                (database.name,),
-            )
-        ).fetchone()
-        if existing is not None:
-            owner, _, stored_marker = existing
-            if stored_marker is None:
-                raise ConfigError("数据库已存在但没有归属标记，归属不明。请手动核对并处理该库。")
-            if stored_marker != marker:
-                raise ConfigError("数据库归属标记与配置不一致。请核对环境和账号。")
-            if owner != database.user:
-                raise ConfigError("数据库已存在，所有者与配置的账号不一致。请检查库名和账号。")
+        owners = await _database_owners(admin, database.name, temporary_name)
+        if database.name in owners:
+            if await _published_identity(database, read_dotenv=read_dotenv) is not None:
+                raise HumanError("数据库已存在。请运行 humanctl status 核对当前状态。")
+            raise ConfigError("存在一个无法核验的同名库，请人工检查。")
+        if temporary_name in owners and owners[temporary_name] != database.user:
+            raise ConfigError("临时库的所有者与配置账号不一致，请人工检查。")
 
-        await _preflight(admin, config)
-        if existing is None:
+        config.require_database_password()
+        role = await _role(admin, database.user)
+        if role is not None:
+            await _validate_role(admin, config, role, temporary_name)
+
+        created_role_oid: int | None = None
+        try:
+            if role is None:
+                async with admin.transaction():
+                    await _create_role(admin, config)
+                    created = await _role(admin, database.user)
+                    assert created is not None
+                    created_role_oid = created[0]
+            await _notify(on_step, "role_ready")
+            if temporary_name in owners:
+                await _drop_database(admin, temporary_name)
             await admin.execute(
                 sql.SQL("CREATE DATABASE {} OWNER {} ALLOW_CONNECTIONS false").format(
-                    target, sql.Identifier(database.user)
+                    temporary, sql.Identifier(database.user)
                 )
             )
+            await _notify(on_step, "temporary_created")
+            async with admin.transaction():
+                await admin.execute(
+                    sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC").format(temporary)
+                )
+                await admin.execute(
+                    sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS true").format(temporary)
+                )
+            await _notify(on_step, "temporary_open")
+            async with connect_admin(
+                database, dbname=temporary_name, read_dotenv=read_dotenv
+            ) as extension_admin:
+                await extension_admin.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                await _notify(on_step, "extension_installed")
+            async with connect(config, dbname=temporary_name) as owner:
+                await _initialize(owner, config)
+                await _notify(on_step, "initialized")
+            await _notify(on_step, "connections_closed")
+        except (Exception, CancelledError) as error:
+            try:
+                async with _recovery_connection(
+                    admin, database, read_dotenv=read_dotenv
+                ) as cleanup:
+                    await _compensate_before_rename(
+                        cleanup, database, temporary_name, created_role_oid
+                    )
+            except (Error, DatabaseUnavailable):
+                if not isinstance(error, CancelledError):
+                    raise HumanError(
+                        f"建库失败且未能清理临时资源（{_reason(error)}）。请重跑命令。"
+                    ) from None
+            raise
+
+        rename_confirmed = login_verified = False
+        try:
             await admin.execute(
-                sql.SQL("COMMENT ON DATABASE {} IS {}").format(target, sql.Literal(marker))
+                sql.SQL("ALTER DATABASE {} RENAME TO {}").format(
+                    temporary, sql.Identifier(database.name)
+                )
             )
+            await _notify(on_step, "renamed")
+            rename_confirmed = True
+            async with connect(config) as conn:
+                identity = await read_instance_identity(conn)
+                if identity != (config.environment.value, config.clock.mode.value):
+                    raise HumanError("正式库的身份记录缺失或与配置不一致。")
+            login_verified = True
+            await _notify(on_step, "verified")
+        except (Exception, CancelledError) as error:
+            result = await _result_after_rename(
+                admin,
+                config,
+                temporary_name,
+                rename_confirmed=rename_confirmed,
+                login_verified=login_verified,
+                read_dotenv=read_dotenv,
+                error=error,
+            )
+            if isinstance(error, CancelledError):
+                raise
+            raise result from None
 
-        already_open = existing is not None and existing[1]
-        if not already_open:
-            await _open_isolated_database(admin, database)
-        async with connect_admin(database, dbname=database.name, read_dotenv=read_dotenv) as conn:
-            if existing is not None:
-                await _refuse_unsafe_resume(conn)
-            if already_open:
-                await _open_isolated_database(admin, database)
-            await _initialize(conn, config)
 
-
-async def _initialize(conn: AsyncConnection[TupleRow], config: Config) -> None:
+async def _initialize(conn: _Admin, config: Config) -> None:
     clock: Clock = RealClock()
     if config.clock.mode == ClockMode.SIM:
         clock = SimClock(config.clock.start or clock.now())
 
     async with conn.transaction():
-        await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
-        await conn.execute(
-            sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(config.database.user))
-        )
         await initialize_schema(conn)
         await conn.execute(
             """
@@ -259,20 +360,16 @@ async def _initialize(conn: AsyncConnection[TupleRow], config: Config) -> None:
         await append_event(
             conn,
             character_id=character_id,
-            event_type=EventType.DB_CREATED,
             world_time=world_time,
+            event_type=EventType.DB_CREATED,
             actor="system",
         )
-        try:
-            async with connect(config):
-                pass
-        except DatabaseUnavailable:
-            raise DatabaseUnavailable(
-                "无法使用配置账号登录目标数据库。初始化已回滚，请检查密码和目标库连接权限后重试。"
-            ) from None
 
 
-async def clean_test_databases(database: DatabaseConfig) -> tuple[int, int, tuple[str, ...]]:
+type _CleanupResult = tuple[int, int, tuple[str, ...], tuple[str, ...]]
+
+
+async def clean_test_databases(database: DatabaseConfig) -> _CleanupResult:
     async with connect_admin(database) as admin:
         acquired = await (
             await admin.execute("SELECT pg_catalog.pg_try_advisory_lock(%s)", (TEST_SUITE_LOCK,))
@@ -283,16 +380,13 @@ async def clean_test_databases(database: DatabaseConfig) -> tuple[int, int, tupl
         return await _clean_test_resources(admin)
 
 
-async def _clean_test_resources(
-    admin: AsyncConnection[TupleRow], *, prefix: str = TEST_PREFIX
-) -> tuple[int, int, tuple[str, ...]]:
+async def _clean_test_resources(admin: _Admin, *, prefix: str = TEST_PREFIX) -> _CleanupResult:
     if not prefix.startswith(TEST_PREFIX):
         raise ValueError("清理范围必须在测试前缀内。")
     databases = await (
         await admin.execute(
             """
-            SELECT d.datname, pg_catalog.pg_get_userbyid(d.datdba),
-                   pg_catalog.shobj_description(d.oid, 'pg_database')
+            SELECT d.datname, pg_catalog.pg_get_userbyid(d.datdba)
             FROM pg_catalog.pg_database AS d
             WHERE left(d.datname, %s) = %s
             ORDER BY d.datname
@@ -300,26 +394,34 @@ async def _clean_test_resources(
             (len(prefix), prefix),
         )
     ).fetchall()
-    skipped = []
-    for name, owner, marker in databases:
-        if not owner.startswith(TEST_PREFIX) or marker not in {
-            _database_marker(environment, owner) for environment in Environment
-        }:
-            skipped.append(name)
+    skipped_databases = []
+    for name, owner in databases:
+        if not owner.startswith(TEST_PREFIX):
+            skipped_databases.append(name)
             continue
-        await admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+        await _drop_database(admin, name)
+
     roles = await (
         await admin.execute(
             """
             SELECT r.rolname FROM pg_catalog.pg_roles AS r
             WHERE left(r.rolname, %s) = %s AND NOT EXISTS (
-                SELECT 1 FROM pg_catalog.pg_shdepend AS dep
-                WHERE dep.refclassid = 'pg_catalog.pg_authid'::regclass AND dep.refobjid = r.oid
+                SELECT 1 FROM pg_catalog.pg_database AS d WHERE d.datdba = r.oid
             )
+            ORDER BY r.rolname
             """,
             (len(prefix), prefix),
         )
     ).fetchall()
+    skipped_roles = []
     for (name,) in roles:
-        await admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(name)))
-    return len(databases) - len(skipped), len(roles), tuple(skipped)
+        try:
+            await admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(name)))
+        except Error:
+            skipped_roles.append(name)
+    return (
+        len(databases) - len(skipped_databases),
+        len(roles) - len(skipped_roles),
+        tuple(skipped_databases),
+        tuple(skipped_roles),
+    )

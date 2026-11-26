@@ -14,8 +14,8 @@ mode = "{clock}"
 [database]
 host = "127.0.0.1"
 port = 55432
-name = "human_test_config"
-user = "human_test_config"
+name = "human_{environment}"
+user = "human_{environment}"
 {database_fields}
 {extra}
 """
@@ -82,3 +82,38 @@ def test_password_is_only_available_explicitly(
         )
     )
     assert "password" not in config.model_dump_json()
+
+
+@pytest.mark.parametrize("field", ["name", "user"])
+def test_business_database_requires_the_environment_name(tmp_path: Path, field: str) -> None:
+    path = tmp_path / "config.toml"
+    config = _TEMPLATE.format(
+        environment="sandbox", clock="sim", clock_fields="", database_fields="", extra=""
+    )
+    path.write_text(config.replace(f'{field} = "human_sandbox"', f'{field} = "human_rehearsal"'))
+    with pytest.raises(ConfigError, match="human_sandbox"):
+        load_config(path, read_dotenv=False)
+
+
+@pytest.mark.parametrize(
+    ("name", "message"),
+    [
+        ("human_test_" + 14 * "界" + "a", "53"),
+        ("human_test_example__creating", "__creating"),
+    ],
+)
+def test_final_database_name_rejects_long_or_reserved_names(
+    tmp_path: Path, name: str, message: str
+) -> None:
+    path = tmp_path / "config.toml"
+    content = _TEMPLATE.format(
+        environment="sandbox", clock="sim", clock_fields="", database_fields="", extra=""
+    )
+    path.write_text(
+        content.replace('name = "human_sandbox"', f'name = "{name}"').replace(
+            'user = "human_sandbox"', 'user = "human_test_config"'
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match=message):
+        load_config(path, read_dotenv=False, for_test=True)

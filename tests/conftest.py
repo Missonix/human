@@ -17,7 +17,6 @@ from human.store.provision import (
     _PROVISION_LOCK,
     TEST_PREFIX,
     TEST_SUITE_LOCK,
-    _database_marker,
     create_database,
 )
 
@@ -108,7 +107,7 @@ async def database_factory(
             f'[database]\nhost = "127.0.0.1"\nport = 55432\nname = "{name}"\nuser = "{name}"\n',
             encoding="utf-8",
         )
-        config = load_config(path, read_dotenv=False)
+        config = load_config(path, read_dotenv=False, for_test=True)
         _check_test_names(config)
         created.append(config)
         if not provision:
@@ -133,11 +132,6 @@ async def database_factory(
                             ident, ident
                         )
                     )
-                    await admin.execute(
-                        sql.SQL("COMMENT ON DATABASE {} IS {}").format(
-                            ident, sql.Literal(_database_marker(environment, name))
-                        )
-                    )
                     async with admin.transaction():
                         await admin.execute(
                             sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC").format(ident)
@@ -155,17 +149,20 @@ async def database_factory(
 
     yield create
 
-    for config in reversed(created):
-        _check_test_names(config)
-        async with connect_admin(config.database) as admin:
-            await admin.execute(
-                sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
-                    sql.Identifier(config.database.name)
+    if created:
+        async with connect_admin(created[0].database) as admin:
+            for config in created:
+                _check_test_names(config)
+                for name in (config.database.name, f"{config.database.name}__creating"):
+                    await admin.execute(
+                        sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
+                            sql.Identifier(name)
+                        )
+                    )
+            for config in created:
+                await admin.execute(
+                    sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(config.database.user))
                 )
-            )
-            await admin.execute(
-                sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(config.database.user))
-            )
 
 
 @pytest_asyncio.fixture

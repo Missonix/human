@@ -1,6 +1,5 @@
 import asyncio
-import subprocess
-import sys
+from functools import partial
 from importlib.resources import as_file, files
 from pathlib import Path
 from shutil import copytree
@@ -10,20 +9,17 @@ from psycopg import AsyncConnection
 from psycopg.rows import TupleRow
 from typer.testing import CliRunner
 
+from human.cli import main as cli
 from human.cli.main import app
+from human.config import load_config
 from human.core.environment import Environment
 from human.store import migrate
 from human.store.db import connect
 
 
-def _humanctl(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [str(Path(sys.executable).with_name("humanctl")), *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
+@pytest.fixture(autouse=True)
+def use_test_database_configs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "load_config", partial(load_config, read_dotenv=False, for_test=True))
 
 
 def _add_pending_migration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[int, int]:
@@ -59,12 +55,15 @@ async def test_status_exit_codes_and_no_passwords(database_factory, tmp_path, mo
     production = await database_factory(Environment.PRODUCTION)
     password = production.config.require_database_password().get_secret_value()
 
-    normal = _humanctl("--config", str(production.path), "status")
-    assert normal.returncode == 0, normal.stderr
-    assert "数据库：正常" in normal.stdout
-    assert "当前北京时间" in normal.stdout
-    assert "她的模式：暂停" in normal.stdout
-    assert "最后心跳：无" in normal.stdout
+    runner = CliRunner()
+    normal = await asyncio.to_thread(
+        runner.invoke, app, ["--config", str(production.path), "status"]
+    )
+    assert normal.exit_code == 0, normal.output
+    assert "数据库：正常" in normal.output
+    assert "当前北京时间" in normal.output
+    assert "她的模式：暂停" in normal.output
+    assert "最后心跳：无" in normal.output
 
     mismatch = production.path.with_name("mismatch.toml")
     mismatch.write_text(
@@ -73,18 +72,17 @@ async def test_status_exit_codes_and_no_passwords(database_factory, tmp_path, mo
         )
     )
     monkeypatch.setenv("HUMAN_DB_PASSWORD_REHEARSAL", password)
-    refused = _humanctl("status", "--config", str(mismatch))
-    assert refused.returncode == 3, refused.stderr
-    assert "数据库环境与配置不一致" in refused.stderr
+    refused = await asyncio.to_thread(runner.invoke, app, ["status", "--config", str(mismatch)])
+    assert refused.exit_code == 3, refused.output
+    assert "数据库环境与配置不一致" in refused.output
 
     uninitialized = await database_factory(initialize=False)
     monkeypatch.setenv("HUMAN_CONFIG", str(uninitialized.path))
-    missing = _humanctl("status")
-    assert missing.returncode == 4, missing.stderr
-    assert "数据库尚未初始化" in missing.stderr
+    missing = await asyncio.to_thread(runner.invoke, app, ["status"])
+    assert missing.exit_code == 4, missing.output
+    assert "数据库尚未初始化" in missing.output
 
     existing, _ = _add_pending_migration(tmp_path, monkeypatch)
-    runner = CliRunner()
     async with connect(production.config) as conn:
         assert await migrate.migration_status(conn) == (existing, existing + 1)
         before = await _migration_state(conn)
@@ -95,9 +93,7 @@ async def test_status_exit_codes_and_no_passwords(database_factory, tmp_path, mo
         assert "数据库环境与配置不一致" in refused_migration.output
         assert await _migration_state(conn) == before
 
-    outputs = [result.stdout + result.stderr for result in (normal, refused, missing)]
-    outputs.append(refused_migration.output)
-    for output in outputs:
+    for output in (normal.output, refused.output, missing.output, refused_migration.output):
         assert password not in output
         assert uninitialized.config.require_database_password().get_secret_value() not in output
 

@@ -22,46 +22,70 @@ from human.core.errors import (
 )
 from human.startup import check
 from human.store import provision
-from human.store.db import connect, connect_admin
+from human.store.db import MAINTENANCE_DATABASE, connect, connect_admin
 from human.store.provision import clean_test_databases, create_database
 
 
-async def _write_marker(
-    admin: AsyncConnection[TupleRow], config: Config, marker: str | None
-) -> None:
+def _temporary(config: Config) -> str:
+    return f"{config.database.name}__creating"
+
+
+async def _catalog_database(admin: AsyncConnection[TupleRow], name: str) -> TupleRow | None:
+    return await (
+        await admin.execute(
+            """
+            SELECT oid, pg_get_userbyid(datdba), datallowconn, datconnlimit, datacl::text
+            FROM pg_catalog.pg_database WHERE datname = %s
+            """,
+            (name,),
+        )
+    ).fetchone()
+
+
+async def _resources(admin: AsyncConnection[TupleRow], config: Config) -> tuple[bool, bool, bool]:
+    role = await (
+        await admin.execute(
+            "SELECT rolname FROM pg_catalog.pg_roles WHERE rolname = %s", (config.database.user,)
+        )
+    ).fetchone()
+    return (
+        await _catalog_database(admin, config.database.name) is not None,
+        await _catalog_database(admin, _temporary(config)) is not None,
+        role is not None,
+    )
+
+
+async def _create_role(admin: AsyncConnection[TupleRow], config: Config) -> None:
+    user = config.database.user
+    verifier = admin.pgconn.encrypt_password(
+        config.require_database_password().get_secret_value().encode(),
+        user.encode(),
+        b"scram-sha-256",
+    ).decode()
     await admin.execute(
-        sql.SQL("COMMENT ON DATABASE {} IS {}").format(
-            sql.Identifier(config.database.name), sql.Literal(marker)
+        sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+            sql.Identifier(user), sql.Literal(verifier)
         )
     )
 
 
-async def _connection_policy(admin: AsyncConnection[TupleRow], config: Config) -> tuple[bool, int]:
-    row = await (
-        await admin.execute(
-            """
-            SELECT datallowconn, datconnlimit
-            FROM pg_catalog.pg_database WHERE datname = %s
-            """,
-            (config.database.name,),
+async def _create_temporary(
+    admin: AsyncConnection[TupleRow], config: Config, *, owner: str | None = None
+) -> None:
+    await admin.execute(
+        sql.SQL("CREATE DATABASE {} OWNER {} ALLOW_CONNECTIONS false").format(
+            sql.Identifier(_temporary(config)), sql.Identifier(owner or config.database.user)
         )
-    ).fetchone()
-    assert row is not None
-    return row[0], row[1]
+    )
 
 
-async def _resources_exist(admin: AsyncConnection[TupleRow], config: Config) -> tuple[bool, bool]:
-    row = await (
-        await admin.execute(
-            """
-            SELECT EXISTS (SELECT FROM pg_catalog.pg_database WHERE datname = %s),
-                EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = %s)
-            """,
-            (config.database.name, config.database.user),
-        )
-    ).fetchone()
-    assert row is not None
-    return row[0], row[1]
+async def _published_state(config: Config) -> tuple[list[TupleRow], list[TupleRow]]:
+    async with connect(config) as conn:
+        identity = await (await conn.execute("SELECT * FROM public.instance_identity")).fetchall()
+        events = await (
+            await conn.execute("SELECT event_type, event_id FROM public.domain_events ORDER BY seq")
+        ).fetchall()
+        return identity, events
 
 
 async def _check_startup(config: Config) -> None:
@@ -74,12 +98,6 @@ async def test_provision_creates_paused_character_and_one_world_event(
     sandbox_database: Config,
 ) -> None:
     async with connect(sandbox_database) as conn:
-        assert await (
-            await conn.execute(
-                "SELECT shobj_description(oid, 'pg_database') "
-                "FROM pg_catalog.pg_database WHERE datname = current_database()"
-            )
-        ).fetchone() == (f"human:sandbox:{sandbox_database.database.user}",)
         assert await (
             await conn.execute("SELECT environment, clock_mode FROM public.instance_identity")
         ).fetchall() == [("sandbox", "sim")]
@@ -194,377 +212,316 @@ async def test_admin_uses_configured_server_and_maintenance_database(
 
 
 @pytest.mark.asyncio
-async def test_create_rejects_role_owned_by_another_environment(database_factory) -> None:
-    sandbox = (await database_factory()).config
-    other = (await database_factory(Environment.REHEARSAL, provision=False)).config
-    reused = sandbox.model_copy(
-        update={
-            "environment": other.environment,
-            "clock": other.clock,
-            "database": sandbox.database.model_copy(update={"name": other.database.name}),
-        }
+@pytest.mark.parametrize("allow_connections", [False, True])
+async def test_repeat_create_leaves_database_connection_settings_untouched(
+    sandbox_database: Config, allow_connections: bool
+) -> None:
+    config = sandbox_database
+    original = await _published_state(config)
+    async with connect_admin(config.database) as admin:
+        await admin.execute(
+            sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS {} CONNECTION LIMIT 7").format(
+                sql.Identifier(config.database.name), sql.Literal(allow_connections)
+            )
+        )
+        before = await _catalog_database(admin, config.database.name)
+        match = "数据库已存在" if allow_connections else "无法核验的同名库"
+        with pytest.raises(HumanError, match=match):
+            await create_database(config, for_test=True)
+        assert await _catalog_database(admin, config.database.name) == before
+        assert await _resources(admin, config) == (True, False, True)
+    if allow_connections:
+        assert await _published_state(config) == original
+
+
+@pytest.mark.asyncio
+async def test_create_rejects_role_that_owns_another_database(database_factory) -> None:
+    existing = (await database_factory()).config
+    unused = (await database_factory(provision=False)).config
+    reused = existing.model_copy(
+        update={"database": existing.database.model_copy(update={"name": unused.database.name})}
     )
-    with pytest.raises(ConfigError, match=f"{sandbox.database.name}.*每个环境必须用独立账号"):
+    with pytest.raises(ConfigError, match=f"已拥有其他数据库.*{existing.database.name}"):
         await create_database(reused, for_test=True)
-    await _check_startup(sandbox)
-    async with connect_admin(other.database) as admin:
-        assert await _resources_exist(admin, other) == (False, False)
+    await _check_startup(existing)
+    async with connect_admin(unused.database) as admin:
+        assert await _resources(admin, unused) == (False, False, False)
 
 
 @pytest.mark.asyncio
 async def test_create_preflights_existing_role_password(database_factory) -> None:
     config = (await database_factory(provision=False)).config
-    role = sql.Identifier(config.database.user)
     async with connect_admin(config.database) as admin:
-        await admin.execute(sql.SQL("CREATE ROLE {} LOGIN").format(role))
-
-    with pytest.raises(ConfigError, match="现有数据库账号.*密码"):
-        await create_database(config, for_test=True)
-    async with connect_admin(config.database) as admin:
-        assert await _resources_exist(admin, config) == (False, True)
+        await admin.execute(
+            sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(config.database.user))
+        )
+        with pytest.raises(ConfigError, match="现有数据库账号无法登录 postgres"):
+            await create_database(config, for_test=True)
+        assert await _resources(admin, config) == (False, False, True)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("environment_role_is_member", [False, True])
-async def test_create_rejects_existing_role_membership(
+async def test_create_refuses_role_membership_in_either_direction(
     database_factory, environment_role_is_member: bool
 ) -> None:
     config = (await database_factory(provision=False)).config
-    group = (await database_factory(provision=False)).config
+    group = (await database_factory(Environment.REHEARSAL, provision=False)).config
     group_role = sql.Identifier(group.database.user)
     login_role = sql.Identifier(config.database.user)
     async with connect_admin(config.database) as admin:
-        await admin.execute(sql.SQL("CREATE ROLE {} LOGIN").format(group_role))
-        await admin.execute(sql.SQL("CREATE ROLE {} LOGIN NOINHERIT").format(login_role))
+        await _create_role(admin, config)
+        await _create_role(admin, group)
         granted, member = (
             (group_role, login_role) if environment_role_is_member else (login_role, group_role)
         )
         await admin.execute(sql.SQL("GRANT {} TO {}").format(granted, member))
-        with pytest.raises(ConfigError, match=f"{group.database.user}.*每个环境必须用独立账号"):
+        with pytest.raises(ConfigError, match=f"关联了角色.*{group.database.user}"):
             await create_database(config, for_test=True)
-        assert await _resources_exist(admin, config) == (False, True)
+        assert await _resources(admin, config) == (False, False, True)
 
 
 @pytest.mark.asyncio
-async def test_create_refuses_existing_database_owned_by_someone_else(
-    database_factory, empty_database: Config
+async def test_existing_role_cannot_connect_to_another_project_database(
+    database_factory, monkeypatch
 ) -> None:
-    other = (await database_factory(provision=False)).config
-    wrong_owner = other.model_copy(
-        update={
-            "database": other.database.model_copy(update={"name": empty_database.database.name})
-        }
-    )
-    async with connect_admin(empty_database.database) as admin:
-        await _write_marker(
-            admin,
-            wrong_owner,
-            f"human:{wrong_owner.environment.value}:{wrong_owner.database.user}",
+    config = (await database_factory(provision=False)).config
+    other = (await database_factory(Environment.REHEARSAL)).config
+    # Exercise the real privilege check on a test stand-in for the rehearsal database.
+    monkeypatch.setitem(provision._PROJECT_DATABASES, Environment.REHEARSAL, other.database.name)
+    async with connect_admin(config.database) as admin:
+        await _create_role(admin, config)
+        await admin.execute(
+            sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                sql.Identifier(other.database.name), sql.Identifier(config.database.user)
+            )
         )
-    with pytest.raises(ConfigError, match="所有者与配置的账号不一致"):
-        await create_database(wrong_owner, for_test=True)
-    async with connect(empty_database) as conn:
-        assert await (
-            await conn.execute("SELECT to_regclass('public.schema_migrations')")
-        ).fetchone() == (None,)
+        with pytest.raises(ConfigError, match=f"可以连接其他环境数据库.*{other.database.name}"):
+            await create_database(config, for_test=True)
+        assert await _resources(admin, config) == (False, False, True)
 
 
 @pytest.mark.asyncio
-async def test_create_rolls_back_interrupted_initialization_and_resumes(
-    database_factory, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("has_temporary", [False, True])
+async def test_retry_rebuilds_its_own_interrupted_temporary_database(
+    database_factory, has_temporary: bool
 ) -> None:
-    target = await database_factory(provision=False)
-    config = target.config
-    append = provision.append_event
+    config = (await database_factory(provision=False)).config
+    async with connect_admin(config.database) as admin:
+        await _create_role(admin, config)
+        if has_temporary:
+            await _create_temporary(admin, config)
+            earlier = await _catalog_database(admin, _temporary(config))
+            assert earlier
+        await create_database(config, for_test=True)
+        assert await _resources(admin, config) == (True, False, True)
+        if has_temporary:
+            published = await _catalog_database(admin, config.database.name)
+            assert published and published[0] != earlier[0]
+    identity, events = await _published_state(config)
+    assert len(identity) == 1
+    assert [event[0] for event in events] == ["system.db_created"]
 
-    async def fail_after_event(*args, **kwargs) -> None:
-        await append(*args, **kwargs)
-        raise RuntimeError("模拟初始化中断")
+
+@pytest.mark.asyncio
+async def test_create_leaves_another_owners_temporary_database_alone(database_factory) -> None:
+    config = (await database_factory(provision=False)).config
+    other = (await database_factory(Environment.REHEARSAL, provision=False)).config
+    async with connect_admin(config.database) as admin:
+        await _create_role(admin, other)
+        await _create_temporary(admin, config, owner=other.database.user)
+        before = await _catalog_database(admin, _temporary(config))
+        with pytest.raises(ConfigError, match="临时库的所有者与配置账号不一致"):
+            await create_database(config, for_test=True)
+        assert await _catalog_database(admin, _temporary(config)) == before
+        assert await _resources(admin, config) == (False, True, False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role_preexisted", [False, True])
+async def test_failure_before_rename_cleans_up_only_new_resources(
+    database_factory, role_preexisted: bool
+) -> None:
+    config = (await database_factory(provision=False)).config
+
+    async def fail_after_initialization(step: str) -> None:
+        if step == "initialized":
+            raise RuntimeError("测试注入初始化中断")
+
+    async with connect_admin(config.database) as admin:
+        if role_preexisted:
+            await _create_role(admin, config)
+        with pytest.raises(RuntimeError, match="测试注入初始化中断"):
+            await create_database(config, for_test=True, on_step=fail_after_initialization)
+        assert await _resources(admin, config) == (False, False, role_preexisted)
+        await create_database(config, for_test=True)
+        assert await _resources(admin, config) == (True, False, True)
+        await _check_startup(config)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["rename_ack", "login"])
+async def test_failure_after_rename_preserves_the_published_database(
+    database_factory, monkeypatch, failure: str
+) -> None:
+    config = (await database_factory(provision=False)).config
+    recorded: list[tuple[TupleRow | None, tuple[list[TupleRow], list[TupleRow]]]] = []
+
+    async def on_step(step: str) -> None:
+        if step == "renamed":
+            async with connect_admin(config.database) as admin:
+                recorded.append(
+                    (
+                        await _catalog_database(admin, config.database.name),
+                        await _published_state(config),
+                    )
+                )
+            if failure == "rename_ack":
+                raise OSError("测试注入改名回执丢失")
+
+    @asynccontextmanager
+    async def fail_final_login(settings: Config, *, dbname: str | None = None):
+        if dbname in {None, config.database.name}:
+            raise DatabaseUnavailable("测试注入正式库连接失败")
+        async with connect(settings, dbname=dbname) as conn:
+            yield conn
 
     with monkeypatch.context() as context:
-        context.setattr(provision, "append_event", fail_after_event)
-        with pytest.raises(RuntimeError, match="模拟初始化中断"):
+        if failure == "login":
+            context.setattr(provision, "connect", fail_final_login)
+        message = (
+            "已建成，但未收到改名确认" if failure == "rename_ack" else "已建成，但配置账号无法登录"
+        )
+        with pytest.raises(HumanError, match=message) as exc:
+            await create_database(config, for_test=True, on_step=on_step)
+        if failure == "login":
+            assert "测试注入正式库连接失败" in str(exc.value)
+
+    assert len(recorded) == 1
+    original_catalog, original_rows = recorded[0]
+    assert len(original_rows[0]) == 1
+    assert [event[0] for event in original_rows[1]] == ["system.db_created"]
+    async with connect_admin(config.database) as admin:
+        assert await _resources(admin, config) == (True, False, True)
+        assert await _catalog_database(admin, config.database.name) == original_catalog
+        with pytest.raises(HumanError, match="数据库已存在"):
             await create_database(config, for_test=True)
-
-    await _assert_initialization_was_rolled_back(config, target.path)
-    await create_database(config, for_test=True)
-    await _check_startup(config)
-    async with connect(config) as conn:
-        before = await _initial_rows(conn)
-        assert len(before[0]) == 1
-        assert len(before[1]) == 1
-        assert before[1][0][0] == "system.db_created"
-        with pytest.raises(HumanError, match="数据库已存在且已初始化"):
-            await create_database(config, for_test=True)
-        assert await _initial_rows(conn) == before
+        assert await _catalog_database(admin, config.database.name) == original_catalog
+    assert await _published_state(config) == original_rows
 
 
-async def _initial_rows(conn: AsyncConnection[TupleRow]) -> tuple[list[TupleRow], list[TupleRow]]:
-    identity = await (await conn.execute("SELECT * FROM public.instance_identity")).fetchall()
-    events = await (
-        await conn.execute("SELECT event_type, event_id FROM public.domain_events ORDER BY seq")
-    ).fetchall()
-    return identity, events
+@pytest.mark.asyncio
+async def test_lost_maintenance_session_before_rename_leaves_temporary_database_for_retry(
+    database_factory, monkeypatch
+) -> None:
+    config = (await database_factory(provision=False)).config
+    sessions: list[AsyncConnection[TupleRow]] = []
+
+    @asynccontextmanager
+    async def track_maintenance(settings, *, dbname=MAINTENANCE_DATABASE, read_dotenv=True):
+        async with connect_admin(settings, dbname=dbname, read_dotenv=read_dotenv) as admin:
+            if dbname == MAINTENANCE_DATABASE:
+                sessions.append(admin)
+            yield admin
+
+    async def lose_connection(step: str) -> None:
+        if step == "connections_closed":
+            await sessions[0].close()
+
+    with monkeypatch.context() as context:
+        context.setattr(provision, "connect_admin", track_maintenance)
+        with pytest.raises(HumanError, match="改名未生效，临时库仍在"):
+            await create_database(config, for_test=True, on_step=lose_connection)
+
+    assert len(sessions) == 2  # The inspection had to reacquire the lock on a new session.
+    async with connect_admin(config.database) as admin:
+        assert await _resources(admin, config) == (False, True, True)
+        await create_database(config, for_test=True)
+        assert await _resources(admin, config) == (True, False, True)
+    identity, events = await _published_state(config)
+    assert len(identity) == len(events) == 1
 
 
-def _humanctl(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [str(Path(sys.executable).with_name("humanctl")), *args],
-        check=False,
+@pytest.mark.asyncio
+async def test_other_account_cannot_connect_before_or_after_temporary_database_opens(
+    database_factory,
+) -> None:
+    config = (await database_factory(provision=False)).config
+    outsider = (await database_factory(Environment.REHEARSAL)).config
+    verified: list[str] = []
+
+    async def verify_isolation(step: str) -> None:
+        if step in {"temporary_created", "temporary_open"}:
+            async with connect_admin(config.database) as admin:
+                info = await _catalog_database(admin, _temporary(config))
+                assert info is not None and info[2] == (step == "temporary_open")
+            with pytest.raises(DatabaseUnavailable):
+                async with connect(outsider, dbname=_temporary(config)):
+                    pytest.fail("其他环境账号可以进入临时库")
+            verified.append(step)
+
+    await create_database(config, for_test=True, on_step=verify_isolation)
+    assert verified == ["temporary_created", "temporary_open"]
+
+
+@pytest.mark.asyncio
+async def test_cleanup_skips_unowned_database_and_role_with_other_objects(database_factory) -> None:
+    protected = (await database_factory(provision=False)).config
+    dependent = (await database_factory(provision=False)).config
+    removable = (await database_factory()).config
+    protected_name = sql.Identifier(protected.database.name)
+    async with connect_admin(protected.database) as admin:
+        await admin.execute(sql.SQL("CREATE DATABASE {} OWNER postgres").format(protected_name))
+        await _create_role(admin, dependent)
+        async with connect_admin(protected.database, dbname=protected.database.name) as conn:
+            await conn.execute("CREATE TABLE public.cleanup_dependency (id integer)")
+            await conn.execute(
+                sql.SQL("ALTER TABLE public.cleanup_dependency OWNER TO {}").format(
+                    sql.Identifier(dependent.database.user)
+                )
+            )
+        prefix = protected.database.name.rsplit("_", 1)[0] + "_"
+        before = await _catalog_database(admin, protected.database.name)
+        result = await provision._clean_test_resources(admin, prefix=prefix)
+        assert result == (1, 1, (protected.database.name,), (dependent.database.user,))
+        assert await _catalog_database(admin, protected.database.name) == before
+        assert await _resources(admin, removable) == (False, False, False)
+        assert await _resources(admin, dependent) == (False, False, True)
+
+
+@pytest.mark.asyncio
+async def test_business_cli_rejects_test_names(database_factory) -> None:
+    target = await database_factory(provision=False)
+    result = subprocess.run(
+        [
+            str(Path(sys.executable).with_name("humanctl")),
+            "db",
+            "create",
+            "--config",
+            str(target.path),
+        ],
         capture_output=True,
         text=True,
+        check=False,
         timeout=15,
     )
-
-
-async def _assert_initialization_was_rolled_back(config: Config, config_path: Path) -> None:
-    result = _humanctl("status", "--config", str(config_path))
-    assert result.returncode == 4, result.stderr
-    assert "运行 humanctl db create 完成初始化" in result.stderr
-    async with connect(config) as conn:
-        assert await (
-            await conn.execute(
-                """
-                SELECT to_regclass('public.schema_migrations'), EXISTS (
-                    SELECT FROM pg_catalog.pg_extension WHERE extname = 'vector'
-                )
-                """
-            )
-        ).fetchone() == (None, False)
-
-
-@pytest.mark.asyncio
-async def test_business_create_rejects_reserved_prefix(database_factory) -> None:
-    target = await database_factory(provision=False)
-    result = _humanctl("db", "create", "--config", str(target.path))
     assert result.returncode == 1
-    assert "human_test_ 是测试保留前缀" in result.stderr
+    assert "human_test_" in result.stderr
+    async with connect_admin(target.config.database) as admin:
+        assert await _resources(admin, target.config) == (False, False, False)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("marked", [False, True])
-async def test_create_only_enables_connections_on_marked_database(
-    empty_database: Config, marked: bool
-) -> None:
-    config = empty_database
-    target = sql.Identifier(config.database.name)
-    async with connect_admin(config.database) as admin:
-        if not marked:
-            await _write_marker(admin, config, None)
-        await admin.execute(
-            sql.SQL("ALTER DATABASE {} CONNECTION LIMIT 7 ALLOW_CONNECTIONS false").format(target)
-        )
-        assert await _connection_policy(admin, config) == (False, 7)
-        if marked:
-            await create_database(config, for_test=True)
-            await _check_startup(config)
-            assert await _connection_policy(admin, config) == (True, -1)
-        else:
-            with pytest.raises(ConfigError, match="归属不明|缺少.*标记"):
-                await create_database(config, for_test=True)
-            assert await _connection_policy(admin, config) == (False, 7)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("prior_state", "reason"),
-    [
-        ("other_table", "public 中已有表"),
-        ("other_environment", "归属标记与配置不一致"),
-        ("no_marker", "归属不明"),
-    ],
-)
-async def test_existing_database_is_only_resumed_with_matching_marker_and_schema(
-    empty_database: Config, prior_state: str, reason: str
-) -> None:
-    config = empty_database
-    if prior_state != "other_table":
-        marker = (
-            f"human:rehearsal:{config.database.user}"
-            if prior_state == "other_environment"
-            else None
-        )
-        async with connect_admin(config.database) as admin:
-            await _write_marker(admin, config, marker)
-    if prior_state == "other_table":
-        async with connect(config) as conn:
-            await conn.execute("CREATE TABLE public.unrelated (id integer)")
-
-    with pytest.raises(ConfigError, match=reason):
-        await create_database(config, for_test=True)
-    async with connect(config) as conn:
-        assert await (
-            await conn.execute("SELECT to_regclass('public.schema_migrations')")
-        ).fetchone() == (None,)
-
-
-@pytest.mark.asyncio
-async def test_two_creates_of_a_marked_half_created_database_are_serialized(
-    empty_database: Config,
-) -> None:
-    config = empty_database
-    async with connect(config) as conn:
-        await conn.execute(
-            """
-            CREATE TABLE public.schema_migrations (
-                version integer PRIMARY KEY,
-                name text NOT NULL,
-                checksum text NOT NULL,
-                applied_at timestamptz NOT NULL DEFAULT now()
-            )
-            """
-        )
+async def test_concurrent_create_publishes_exactly_one_database(database_factory) -> None:
+    config = (await database_factory(provision=False)).config
     results = await asyncio.gather(
         create_database(config, for_test=True),
         create_database(config, for_test=True),
         return_exceptions=True,
     )
     assert results.count(None) == 1
-    refused = next(result for result in results if result is not None)
-    assert isinstance(refused, HumanError)
-    assert "数据库已存在且已初始化" in str(refused)
-    async with connect(config) as conn:
-        identity, events = await _initial_rows(conn)
-        assert len(identity) == 1
-        assert [row[0] for row in events] == ["system.db_created"]
-
-
-@pytest.mark.asyncio
-async def test_cleanup_keeps_prefixed_databases_without_test_ownership(
-    database_factory,
-) -> None:
-    candidate = (await database_factory()).config
-    unmarked = (await database_factory(initialize=False)).config
-    foreign = (await database_factory(provision=False)).config
-    prefix = candidate.database.name.rsplit("_", 1)[0] + "_"
-    async with connect_admin(candidate.database) as admin:
-        await _write_marker(admin, unmarked, None)
-        await admin.execute(
-            sql.SQL("CREATE DATABASE {} OWNER postgres ALLOW_CONNECTIONS false").format(
-                sql.Identifier(foreign.database.name)
-            )
-        )
-        await _write_marker(admin, foreign, "human:sandbox:postgres")
-        removed_databases, removed_roles, skipped = await provision._clean_test_resources(
-            admin, prefix=prefix
-        )
-        assert (removed_databases, removed_roles) == (1, 1)
-        assert set(skipped) == {unmarked.database.name, foreign.database.name}
-        assert await (
-            await admin.execute(
-                "SELECT datname FROM pg_catalog.pg_database WHERE datname = ANY(%s) ORDER BY datname",
-                ([candidate.database.name, unmarked.database.name, foreign.database.name],),
-            )
-        ).fetchall() == sorted([(unmarked.database.name,), (foreign.database.name,)])
-        assert await (
-            await admin.execute(
-                "SELECT rolname FROM pg_catalog.pg_roles WHERE rolname = ANY(%s)",
-                ([candidate.database.user, unmarked.database.user],),
-            )
-        ).fetchall() == [(unmarked.database.user,)]
-
-
-@pytest.mark.asyncio
-async def test_new_role_is_removed_if_another_database_accepts_public_connections(
-    database_factory,
-) -> None:
-    other = (await database_factory(initialize=False)).config
-    config = (await database_factory(provision=False)).config
-    async with connect_admin(config.database) as admin:
-        await admin.execute(
-            sql.SQL("GRANT CONNECT ON DATABASE {} TO PUBLIC").format(
-                sql.Identifier(other.database.name)
-            )
-        )
-        with pytest.raises(ConfigError, match=f"{other.database.name}.*每个环境必须用独立账号"):
-            await create_database(config, for_test=True)
-        assert await _resources_exist(admin, config) == (False, False)
-
-
-@pytest.mark.asyncio
-async def test_existing_role_cannot_own_an_object_in_another_database_without_connect(
-    database_factory,
-) -> None:
-    config = (await database_factory(provision=False)).config
-    other = (await database_factory(initialize=False)).config
-    user = sql.Identifier(config.database.user)
-    async with connect_admin(config.database) as admin:
-        password = config.require_database_password().get_secret_value()
-        verifier = admin.pgconn.encrypt_password(
-            password.encode(), config.database.user.encode(), b"scram-sha-256"
-        ).decode()
-        await admin.execute(
-            sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(user, sql.Literal(verifier))
-        )
-        async with connect_admin(other.database, dbname=other.database.name) as conn:
-            await conn.execute("CREATE TABLE public.foreign_table (id integer)")
-            await conn.execute(sql.SQL("ALTER TABLE public.foreign_table OWNER TO {}").format(user))
-        assert await (
-            await admin.execute(
-                "SELECT has_database_privilege(%s, %s, 'CONNECT')",
-                (config.database.user, other.database.name),
-            )
-        ).fetchone() == (False,)
-        with pytest.raises(ConfigError, match=f"{other.database.name}.*每个环境必须用独立账号"):
-            await create_database(config, for_test=True)
-        assert await _resources_exist(admin, config) == (False, True)
-
-
-@pytest.mark.asyncio
-async def test_create_checks_other_logins_before_enabling_its_database(
-    database_factory,
-) -> None:
-    outsider = (await database_factory(initialize=False)).config
-    config = (await database_factory(initialize=False)).config
-    target = sql.Identifier(config.database.name)
-    async with connect_admin(config.database) as admin:
-        await admin.execute(
-            sql.SQL("ALTER DATABASE {} CONNECTION LIMIT 7 ALLOW_CONNECTIONS false").format(target)
-        )
-        try:
-            await admin.execute(
-                sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
-                    target, sql.Identifier(outsider.database.user)
-                )
-            )
-            with pytest.raises(ConfigError, match=outsider.database.user):
-                await create_database(config, for_test=True)
-            assert await _connection_policy(admin, config) == (False, 7)
-        finally:
-            await admin.execute(
-                sql.SQL("REVOKE CONNECT ON DATABASE {} FROM {}").format(
-                    target, sql.Identifier(outsider.database.user)
-                )
-            )
-
-
-@pytest.mark.asyncio
-async def test_target_login_failure_rolls_back_initialization_and_allows_retry(
-    database_factory, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    target = await database_factory(provision=False)
-    config = target.config
-    original = provision.connect
-    failed_attempts: list[str] = []
-
-    @asynccontextmanager
-    async def fail_target_login(config: Config, *, dbname: str | None = None):
-        if dbname in (None, config.database.name):
-            failed_attempts.append(config.database.name)
-            raise DatabaseUnavailable("模拟环境账号连接目标数据库失败")
-        async with original(config, dbname=dbname) as conn:
-            yield conn
-
-    with monkeypatch.context() as context:
-        context.setattr(provision, "connect", fail_target_login)
-        with pytest.raises(DatabaseUnavailable, match="无法使用配置账号登录目标数据库"):
-            await create_database(config, for_test=True)
-    assert failed_attempts == [config.database.name]
-    await _assert_initialization_was_rolled_back(config, target.path)
-    await create_database(config, for_test=True)
-    status = _humanctl("status", "--config", str(target.path))
-    assert status.returncode == 0, status.stderr
-    async with connect(config) as conn:
-        identity, events = await _initial_rows(conn)
-        assert len(identity) == 1
-        assert [row[0] for row in events] == ["system.db_created"]
+    rejected = next(result for result in results if result is not None)
+    assert isinstance(rejected, HumanError) and "数据库已存在" in str(rejected)
+    identity, events = await _published_state(config)
+    assert len(identity) == 1
+    assert len(events) == 1

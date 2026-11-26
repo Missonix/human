@@ -22,6 +22,9 @@ from human.core.errors import ConfigError
 _SOURCE_ROOT = Path(__file__).resolve().parents[2]
 _ROOT = _SOURCE_ROOT if (_SOURCE_ROOT / "pyproject.toml").is_file() else Path.cwd()
 DEFAULT_CONFIG = _ROOT / "config/sandbox.toml"
+TEST_PREFIX = "human_test_"
+CREATING_SUFFIX = "__creating"
+_MAX_DATABASE_NAME_BYTES = 63 - len(CREATING_SUFFIX)
 
 
 def _password_variable(environment: Environment) -> str:
@@ -115,6 +118,30 @@ class _AdminCredentials(_SecretSettings):
     POSTGRES_PASSWORD: SecretStr | None = Field(default=None, exclude=True, repr=False)
 
 
+def validate_database_names(config: Config, *, for_test: bool = False) -> None:
+    database = config.database
+    if (
+        not database.name
+        or "\x00" in database.name
+        or (len(database.name.encode("utf-8")) > _MAX_DATABASE_NAME_BYTES)
+    ):
+        raise ConfigError("数据库名必须有效且不超过 53 个 UTF-8 字节。")
+    if database.name.endswith(CREATING_SUFFIX):
+        raise ConfigError("数据库名不能以 __creating 结尾，该后缀专供临时库使用。")
+    if not database.user or "\x00" in database.user or len(database.user.encode("utf-8")) > 63:
+        raise ConfigError("数据库账号名必须有效且不超过 63 个 UTF-8 字节。")
+
+    if for_test:
+        if not all(name.startswith(TEST_PREFIX) for name in (database.name, database.user)):
+            raise ConfigError("测试库名和账号都必须以 human_test_ 开头。")
+        return
+    if any(name.startswith(TEST_PREFIX) for name in (database.name, database.user)):
+        raise ConfigError("human_test_ 是测试保留前缀，请使用当前环境的固定库名和账号。")
+    expected = f"human_{config.environment.value}"
+    if (database.name, database.user) != (expected, expected):
+        raise ConfigError(f"此环境的数据库名和账号均须为 {expected}。")
+
+
 def _load_credentials[Settings: _SecretSettings](
     settings: type[Settings],
     read_dotenv: bool,
@@ -133,7 +160,9 @@ def admin_password(*, read_dotenv: bool = True) -> SecretStr:
     return password
 
 
-def load_config(path: Path | None = None, *, read_dotenv: bool = True) -> Config:
+def load_config(
+    path: Path | None = None, *, read_dotenv: bool = True, for_test: bool = False
+) -> Config:
     path = path or Path(os.environ.get("HUMAN_CONFIG") or DEFAULT_CONFIG)
     try:
         with path.open("rb") as file:
@@ -152,6 +181,7 @@ def load_config(path: Path | None = None, *, read_dotenv: bool = True) -> Config
             raise ConfigError("配置含有未知字段，请按 config 下的示例检查字段名。") from None
         raise ConfigError("配置有缺失字段或值的格式不正确，请参考 config 下的示例。") from None
 
+    validate_database_names(config, for_test=for_test)
     directory = config.channels.qq.credential_dir
     if directory is not None and not directory.is_absolute():
         qq = config.channels.qq.model_copy(
