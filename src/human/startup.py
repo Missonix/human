@@ -44,12 +44,17 @@ def validate_qq_credentials(config: Config) -> None:
 async def check(config: Config) -> AsyncIterator[AsyncConnection[TupleRow]]:
     """Open and verify a connection before giving it to a caller."""
     async with connect(config) as conn:
-        current_role = await (
+        superuser = await (
             await conn.execute(
-                "SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user"
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_roles
+                    WHERE rolsuper AND rolname IN (session_user, current_user)
+                )
+                """
             )
         ).fetchone()
-        if current_role and current_role[0]:
+        if superuser and superuser[0]:
             raise SuperuserNotAllowed()
         try:
             identity = await (
