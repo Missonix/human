@@ -20,9 +20,10 @@ def _connection_error(error: Error) -> DatabaseUnavailable:
     detail = str(error).casefold()
     if isinstance(error, errors.InsufficientPrivilege) or "connect privilege" in detail:
         return DatabaseUnavailable("这个账号不能连这个库，可能连错了环境。请检查库名和账号。")
+    if "no pg_hba.conf entry" in detail or "pg_hba.conf rejects connection" in detail:
+        return DatabaseUnavailable("数据库访问规则拒绝连接。请检查 pg_hba.conf 的访问规则。")
     if isinstance(error, (errors.InvalidPassword, errors.InvalidAuthorizationSpecification)) or any(
-        hint in detail
-        for hint in ("authentication failed", "no password supplied", "no pg_hba.conf entry")
+        hint in detail for hint in ("authentication failed", "no password supplied")
     ):
         return DatabaseUnavailable("数据库认证失败。请检查连接配置中的账号和密码。")
     if isinstance(error, errors.TooManyConnections) or any(

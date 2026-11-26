@@ -272,14 +272,37 @@ async def test_create_rejects_role_that_owns_another_database(database_factory) 
 
 
 @pytest.mark.asyncio
-async def test_create_preflights_existing_role_password(database_factory) -> None:
+async def test_create_preflights_existing_role_password(database_factory, monkeypatch) -> None:
+    fixture = await database_factory(provision=False)
+    wrong_password = "m0-preflight-wrong-test-password"
+    monkeypatch.setenv("HUMAN_DB_PASSWORD_SANDBOX", wrong_password)
+    config = load_config(fixture.path, read_dotenv=False, for_test=True)
+    async with connect_admin(config.database) as admin:
+        await _create_role(admin, fixture.config)
+        with pytest.raises(
+            ConfigError, match="现有数据库账号无法登录 postgres.*数据库认证失败"
+        ) as exc:
+            await create_database(config, for_test=True)
+        assert wrong_password not in str(exc.value)
+        assert fixture.config.require_database_password().get_secret_value() not in str(exc.value)
+        assert await _resources(admin, config) == (False, False, True)
+
+
+@pytest.mark.asyncio
+async def test_create_preflight_keeps_the_existing_roles_connection_limit_error(
+    database_factory,
+) -> None:
     config = (await database_factory(provision=False)).config
     async with connect_admin(config.database) as admin:
+        await _create_role(admin, config)
         await admin.execute(
-            sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(config.database.user))
+            sql.SQL("ALTER ROLE {} CONNECTION LIMIT 0").format(sql.Identifier(config.database.user))
         )
-        with pytest.raises(ConfigError, match="现有数据库账号无法登录 postgres"):
+        with pytest.raises(
+            ConfigError, match="现有数据库账号无法登录 postgres.*数据库连接数已满"
+        ) as exc:
             await create_database(config, for_test=True)
+        assert config.require_database_password().get_secret_value() not in str(exc.value)
         assert await _resources(admin, config) == (False, False, True)
 
 
@@ -463,6 +486,61 @@ async def test_disconnected_maintenance_session_is_replaced_to_clean_up_before_r
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["before-create", "replaced-oid", "owned-oid"])
+async def test_create_recovery_removes_only_the_temporary_oid_it_created(
+    database_factory, monkeypatch, scenario: str
+) -> None:
+    config = (await database_factory(provision=False)).config
+    temporary_name = _temporary(config)
+    assert temporary_name.startswith("human_test_")
+    async with connect_admin(config.database) as admin:
+        await _create_role(admin, config)
+    competitor: TupleRow | None = None
+
+    with monkeypatch.context() as context:
+        sessions = _track_maintenance(context)
+
+        async def interrupt(step: str) -> None:
+            nonlocal competitor
+            target_step = "role_ready" if scenario == "before-create" else "temporary_created"
+            if step != target_step:
+                return
+            if scenario != "owned-oid":
+                await sessions[0].close()
+            async with connect_admin(config.database) as admin:
+                if scenario != "owned-oid":
+                    await admin.execute(
+                        "SELECT pg_catalog.pg_advisory_lock(%s)", (provision._PROVISION_LOCK,)
+                    )
+                original = await _catalog_database(admin, temporary_name)
+                if scenario == "before-create":
+                    assert original is None
+                else:
+                    assert original is not None
+                if scenario == "replaced-oid":
+                    await admin.execute(
+                        sql.SQL("DROP DATABASE {}").format(sql.Identifier(temporary_name))
+                    )
+                if scenario != "owned-oid":
+                    await _create_temporary(admin, config)
+                    competitor = await _catalog_database(admin, temporary_name)
+                    assert competitor is not None and competitor[1] == config.database.user
+                    if original is not None:
+                        assert competitor[0] != original[0]
+            raise RuntimeError("测试注入临时库创建中断")
+
+        with pytest.raises(RuntimeError, match="测试注入临时库创建中断$"):
+            await create_database(config, for_test=True, on_step=interrupt)
+
+    assert len(sessions) == 2
+    async with connect_admin(config.database) as admin:
+        assert await _catalog_database(admin, temporary_name) == competitor
+        assert await _resources(admin, config) == (False, competitor is not None, True)
+    await create_database(config, for_test=True)
+    await _check_startup(config)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["rename_ack", "rename_ack_disconnected", "login"])
 async def test_failure_after_rename_preserves_the_published_database(
     database_factory, monkeypatch, failure: str
@@ -525,18 +603,35 @@ async def test_create_can_be_retried_after_rename_errors(
     database_factory, monkeypatch, confirmed_rejection: bool
 ) -> None:
     config = (await database_factory(provision=False)).config
+    temporary_name = _temporary(config)
+    assert temporary_name.startswith("human_test_")
+    connections: list[AsyncConnection[TupleRow]] = []
+    rename_attempts = 0
 
-    with monkeypatch.context() as context:
+    async with AsyncExitStack() as stack:
+        context = stack.enter_context(monkeypatch.context())
         sessions = _track_maintenance(context)
 
         async def inject_rename_error(step: str) -> None:
+            if step == "before_rename" and confirmed_rejection:
+                conn = await stack.enter_async_context(connect(config, dbname=temporary_name))
+                connections.append(conn)
             if step == "connections_closed":
                 admin = sessions[0]
                 execute = admin.execute
 
                 async def execute_until_rename(query, *args, **kwargs):
+                    nonlocal rename_attempts
                     if isinstance(query, sql.Composable) and " RENAME TO " in query.as_string():
+                        rename_attempts += 1
                         if confirmed_rejection:
+                            # Keep reconnects real, but avoid PostgreSQL's internal wait on all retries.
+                            pid = connections[-1].info.backend_pid
+                            current = await execute(
+                                "SELECT datname FROM pg_catalog.pg_stat_activity WHERE pid = %s",
+                                (pid,),
+                            )
+                            assert await current.fetchone() == (temporary_name,)
                             raise errors.ObjectInUse("测试注入 PostgreSQL 拒绝改名")
                         await admin.close()
                     return await execute(query, *args, **kwargs)
@@ -551,6 +646,8 @@ async def test_create_can_be_retried_after_rename_errors(
         with pytest.raises(expected_error, match=message):
             await create_database(config, for_test=True, on_step=inject_rename_error)
 
+    assert rename_attempts == (4 if confirmed_rejection else 1)
+    assert len(connections) == (4 if confirmed_rejection else 0)
     assert len(sessions) == 2  # Recovery reacquires the lock on a new session.
     async with connect_admin(config.database) as admin:
         assert await _resources(admin, config) == (
@@ -585,6 +682,75 @@ async def test_create_terminates_an_idle_temporary_owner_connection_before_renam
         assert len(sessions) == 1
         with pytest.raises(Error):
             await sessions[0].execute("SELECT 1")
+    await _check_startup(config)
+
+
+@pytest.mark.asyncio
+async def test_create_can_rename_after_an_enumerated_session_exits_on_its_own(
+    database_factory,
+) -> None:
+    config = (await database_factory(provision=False)).config
+    temporary_name = _temporary(config)
+    assert temporary_name.startswith("human_test_")
+    owner: AsyncConnection[TupleRow] | None = None
+    exited_after_enumeration = False
+
+    async with AsyncExitStack() as stack:
+
+        async def close_after_enumeration(step: str) -> None:
+            nonlocal owner, exited_after_enumeration
+            if step == "connections_closed":
+                owner = await stack.enter_async_context(connect(config, dbname=temporary_name))
+            if step == "sessions_enumerated" and not exited_after_enumeration:
+                assert owner is not None
+                pid = owner.info.backend_pid
+                await owner.close()
+                async with connect_admin(config.database) as admin:
+                    async with asyncio.timeout(1):
+                        while await (
+                            await admin.execute(
+                                "SELECT pid FROM pg_catalog.pg_stat_activity WHERE pid = %s", (pid,)
+                            )
+                        ).fetchone():
+                            await asyncio.sleep(0.01)
+                exited_after_enumeration = True
+
+        await create_database(config, for_test=True, on_step=close_after_enumeration)
+
+    assert exited_after_enumeration
+    await _check_startup(config)
+
+
+@pytest.mark.asyncio
+async def test_create_cleans_up_if_reconnecting_sessions_do_not_drain(
+    database_factory, monkeypatch
+) -> None:
+    config = (await database_factory(provision=False)).config
+    temporary_name = _temporary(config)
+    assert temporary_name.startswith("human_test_")
+    connections = 0
+    monkeypatch.setattr(provision, "_DISCONNECT_TIMEOUT", 0.25)
+
+    async with AsyncExitStack() as stack:
+
+        async def reconnect_after_enumeration(step: str) -> None:
+            nonlocal connections
+            if step == "before_rename":
+                pytest.fail("临时库仍有会话时不应尝试改名")
+            if step in {"connections_closed", "sessions_enumerated"}:
+                await stack.enter_async_context(connect(config, dbname=temporary_name))
+                connections += 1
+
+        with pytest.raises(HumanError, match="等待临时数据库的会话断开超时"):
+            await asyncio.wait_for(
+                create_database(config, for_test=True, on_step=reconnect_after_enumeration),
+                timeout=3,
+            )
+
+    assert connections > 1
+    async with connect_admin(config.database) as admin:
+        assert await _resources(admin, config) == (False, False, False)
+    await create_database(config, for_test=True)
     await _check_startup(config)
 
 
