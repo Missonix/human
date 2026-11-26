@@ -11,6 +11,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
+from human.core.errors import CassetteUnfaithful
 from human.llm import provider as provider_module
 from human.llm.provider import (
     Message,
@@ -237,5 +238,5 @@ async def test_storage_tracks_image_reference_after_provider_credential_redactio
 
     persisted = cassette.read_text()
     assert _SIGNATURE not in persisted and credential not in persisted
-    replay = await ReplayProvider(cassette).complete(request)
-    assert json.loads(replay.content) == {"image": summary}
+    with pytest.raises(CassetteUnfaithful):
+        await ReplayProvider(cassette).complete(request)

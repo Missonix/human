@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from base64 import b64decode
-from collections import Counter, deque
+from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -28,7 +28,7 @@ from openai.types.chat import ChatCompletionMessageParam
 from pydantic import SecretStr
 
 from human.core.clock import Clock
-from human.core.errors import CassetteMiss, HumanError, LLMAuthError
+from human.core.errors import CassetteMiss, CassetteUnfaithful, HumanError, LLMAuthError
 
 _transport_loggers = tuple(
     getLogger(name)
@@ -638,23 +638,14 @@ class RecordingProvider:
         await self._provider.close()
 
 
-def _restore_replayed_images(content: str, request: Request) -> str:
-    references = _image_references(request.messages)
-    occurrences = Counter(references.values())
-    replacements = {
-        summary: json.dumps(reference, ensure_ascii=False)[1:-1]
-        for reference, summary in references.items()
-        if occurrences[summary] == 1
-    }
-    if not replacements:
-        return content
-    # Match only summaries belonging to this request. A summary written by the
-    # model itself is indistinguishable from a replacement made during recording.
-    pattern = compile_pattern("|".join(map(escape, replacements)))
-    return pattern.sub(lambda match: replacements[match.group()], content)
+# Business output models must not ask the model to echo image references.
+# A digest in the recorded reply means it cannot be replayed faithfully.
+_image_summary_marker = compile_pattern(r"\[image (?:sha256|reference_sha256|field sha256)=")
 
 
 class ReplayProvider:
+    """Replay offline. Business output models must not require echoed image references."""
+
     def __init__(self, path: Path) -> None:
         self._cassette = _read_cassette(path)
 
@@ -666,11 +657,8 @@ class ReplayProvider:
         if not isinstance(reply, dict):
             raise CassetteMiss()
         response = Response.from_body(reply)
-        if response.content is not None:
-            # The recorded body stays sanitized, and restoration cannot affect lookup.
-            response = replace(
-                response, content=_restore_replayed_images(response.content, request)
-            )
+        if response.content is not None and _image_summary_marker.search(response.content):
+            raise CassetteUnfaithful()
         return response
 
     def stored_request(self, request: Request) -> dict[str, Any]:

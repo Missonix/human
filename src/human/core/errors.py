@@ -67,3 +67,7 @@ class LLMUnavailable(LLMFailure):
 
 class CassetteMiss(LLMFailure):
     default_message = "回放文件中没有此模型请求的录制记录。"
+
+
+class CassetteUnfaithful(CassetteMiss):
+    default_message = "这条录制的回复里有已脱敏的图片引用，无法保真回放。"

@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, HttpUrl, SecretStr
 
 from human.config import Config
 from human.core.clock import RealClock
-from human.core.errors import LLMUnavailable
+from human.core.errors import CassetteUnfaithful, LLMUnavailable
 from human.llm.provider import Message, OpenDesignProvider, RecordingProvider, ReplayProvider
 from human.llm.service import LLM
 from human.store.db import connect
@@ -193,8 +193,14 @@ async def test_invalid_completion_sanitizes_stored_reply_and_repair_history(
     replay_clock = RealClock()
     replay_llm = await LLM.open(sandbox_database, replay_clock, provider=ReplayProvider(cassette))
     try:
-        replayed = await replay_llm.call(route="vision", messages=messages, output=output_model)
-        assert replayed.output == result.output and len(replayed.call_ids) == 2
+        with pytest.raises(CassetteUnfaithful):
+            await replay_llm.call(route="vision", messages=messages, output=output_model)
     finally:
         await replay_llm.close()
         await replay_clock.close()
+
+    async with connect(sandbox_database) as conn:
+        statuses = await (
+            await conn.execute("SELECT status FROM public.llm_calls ORDER BY call_id")
+        ).fetchall()
+    assert statuses == [("invalid_output",), ("ok",), ("error",)]

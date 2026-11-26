@@ -11,13 +11,14 @@ from uuid import UUID
 import pytest
 from psycopg.errors import QueryCanceled
 from psycopg_pool import AsyncConnectionPool
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl
+from pydantic import BaseModel, ConfigDict, HttpUrl
 
 from human.config import LLMConfig, load_config
 from human.core.clock import RealClock, SimClock
 from human.core.errors import (
     BudgetExceeded,
     CassetteMiss,
+    CassetteUnfaithful,
     CircuitOpen,
     ConfigError,
     DeadlineExceeded,
@@ -57,13 +58,6 @@ class NoExample(BaseModel):
 class ImageReply(BaseModel):
     model_config = ConfigDict(json_schema_extra={"example": {"image": "https://images.invalid/a"}})
     image: HttpUrl
-
-
-class InlineImageReply(BaseModel):
-    model_config = ConfigDict(
-        json_schema_extra={"example": {"image": "data:image/png;base64,YQ=="}}
-    )
-    image: str = Field(pattern=r"^data:image/")
 
 
 class MemoryLedger:
@@ -140,140 +134,68 @@ def image_messages(*urls: str) -> list[Message]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("quoted", [False, True])
-async def test_replay_restores_known_url_for_http_url_validation_without_repair(
-    settings, tmp_path, quoted
+@pytest.mark.parametrize("kind", ["remote", "data_url", "whole_field"])
+async def test_replay_rejects_redacted_image_reply_without_validation_or_repair(
+    settings, tmp_path, kind
 ) -> None:
-    url = (
-        'https://images.invalid/猫"abc\\def?rkey=PRIVATE'
-        if quoted
-        else ("https://images.invalid/download/猫(1)?fileid=A<b>&rkey=PRIVATE")
-    )
-    messages = image_messages(url)
-    raw = Response(json.dumps({"image": url}, ensure_ascii=False), "stop")
-    path = tmp_path / "known-image.json"
+    output_model: type[BaseModel]
+    if kind == "remote":
+        reference = "https://images.invalid/download/猫(1)?fileid=A<b>&rkey=PRIVATE"
+        messages, output_model = image_messages(reference), ImageReply
+        content = {"image": reference}
+    else:
+        data = "YWJjZA==" if kind == "data_url" else encodebytes(b"a" * 40_000).decode()
+        reference = f"data:image/png;base64,{data}"
+        messages, output_model = MESSAGES, Output
+        content = {"reply": "收到", "notes": reference}
+    raw = Response(json.dumps(content, ensure_ascii=False), "stop")
+    path = tmp_path / "image-reply.json"
     clock = RealClock()
     fake = FakeProvider(clock, [raw])
     recording = LLM(
         settings, clock, Rng(5), RecordingProvider(fake, path), cast(LLMLedger, MemoryLedger())
     )
     try:
-        initial = await recording.call(route="vision", messages=messages, output=ImageReply)
+        initial = await recording.call(route="vision", messages=messages, output=output_model)
+        assert initial.output == output_model.model_validate(content)
+        assert len(initial.call_ids) == len(fake.requests) == 1
     finally:
         await recording.close()
-
-    replay_provider = ReplayProvider(path)
-    replay = LLM(settings, clock, Rng(5), replay_provider, cast(LLMLedger, MemoryLedger()))
-    try:
-        repeated = await replay.call(route="vision", messages=messages, output=ImageReply)
-        assert repeated.output == initial.output
-        assert len(repeated.call_ids) == len(initial.call_ids) == len(fake.requests) == 1
-        restored = await replay_provider.complete(fake.requests[0])
-        assert json.loads(restored.content) == {"image": url}
-        assert "rkey=PRIVATE" not in path.read_text()
-    finally:
-        await replay.close()
-        await clock.close()
-
-
-@pytest.mark.asyncio
-async def test_reply_only_data_image_is_not_restored_and_follows_normal_repair(
-    settings, tmp_path
-) -> None:
-    data_url = "data:image/png;base64,YWJjZA=="
-    raw = Response(json.dumps({"image": data_url}), "stop")
-    path = tmp_path / "reply-only.json"
-    clock = RealClock()
-    recorded = FakeProvider(clock, [raw])
-    recording = LLM(
-        settings, clock, Rng(5), RecordingProvider(recorded, path), cast(LLMLedger, MemoryLedger())
-    )
-    try:
-        initial = await recording.call(route="vision", messages=MESSAGES, output=InlineImageReply)
-        assert initial.output.image == data_url
-    finally:
-        await recording.close()
-
-    replay_requests = []
-
-    class ObservedReplay(ReplayProvider):
-        async def complete(self, request: Request) -> Response:
-            replay_requests.append(request)
-            return await super().complete(request)
 
     replay_ledger = MemoryLedger()
-    replay = LLM(settings, clock, Rng(5), ObservedReplay(path), cast(LLMLedger, replay_ledger))
+    replay = LLM(settings, clock, Rng(5), ReplayProvider(path), cast(LLMLedger, replay_ledger))
     try:
-        # The cassette has only the successful online reply. With no sent data URL
-        # to restore, validation fails and the normal repair looks for a new entry.
-        with pytest.raises(CassetteMiss):
-            await replay.call(route="vision", messages=MESSAGES, output=InlineImageReply)
-        assert len(replay_requests) == 2
-        assert "校验失败" in replay_requests[-1].messages[-1]["content"]
-        assert [outcome.status for outcome in replay_ledger.outcomes.values()] == [
-            "invalid_output",
-            "error",
-        ]
-        assert data_url not in path.read_text()
+        with pytest.raises(CassetteUnfaithful, match="已脱敏的图片引用，无法保真回放") as error:
+            await replay.call(route="vision", messages=messages, output=output_model)
+        assert isinstance(error.value, CassetteMiss)
+        assert len(replay_ledger.requests) == 1
+        assert [outcome.status for outcome in replay_ledger.outcomes.values()] == ["error"]
+        persisted = path.read_text()
+        assert "[image " in persisted
+        assert ("rkey=PRIVATE" if kind == "remote" else "data:image/png;") not in persisted
     finally:
         await replay.close()
         await clock.close()
 
 
 @pytest.mark.asyncio
-async def test_replay_finds_recorded_repair_after_large_image_field_is_digested(
-    settings, tmp_path
-) -> None:
-    folded = encodebytes(b"a" * 40_000).decode()
-    first = Response(json.dumps({"notes": f"data:image/png;base64,{folded}"}), "stop")
-    path = tmp_path / "folded-image.json"
-    clock = RealClock()
-    recorder = RecordingProvider(FakeProvider(clock, [first, OK]), path)
-    online = LLM(settings, clock, Rng(5), recorder, cast(LLMLedger, MemoryLedger()))
-    try:
-        original = await online.call(route="vision", messages=MESSAGES, output=Output)
-        assert "[image field sha256=" in path.read_text()
-        assert "data:image/" not in path.read_text()
-    finally:
-        await online.close()
-
-    replay = LLM(settings, clock, Rng(5), ReplayProvider(path), cast(LLMLedger, MemoryLedger()))
-    try:
-        repeated = await replay.call(route="vision", messages=MESSAGES, output=Output)
-        assert repeated.output == original.output
-        assert len(repeated.call_ids) == len(original.call_ids) == 2
-    finally:
-        await replay.close()
-        await clock.close()
-
-
-@pytest.mark.asyncio
-async def test_same_image_bytes_with_different_media_types_have_distinct_replay_keys(
-    tmp_path,
-) -> None:
+async def test_clean_replies_keep_distinct_keys_for_different_image_media_types(tmp_path) -> None:
     png = "data:image/png;base64,YQ=="
     jpeg = "data:image/jpeg;base64,YQ=="
     path = tmp_path / "image-types.json"
     clock = RealClock()
     recorder = RecordingProvider(FakeProvider(clock, []), path)
-    cases = [
-        (image_messages(png), png),
-        (image_messages(jpeg), jpeg),
-        (image_messages(png, jpeg), jpeg),
-    ]
+    requests = [Request("m", image_messages(url), "none", 50) for url in (png, jpeg)]
+    descriptions = [Response('{"reply":"PNG"}', "stop"), Response('{"reply":"JPEG"}', "stop")]
     try:
-        for messages, url in cases:
-            recorder.record(
-                Request("m", messages, "none", 50), Response(json.dumps({"image": url}), "stop")
-            )
+        for request, reply in zip(requests, descriptions, strict=True):
+            recorder.record(request, reply)
         stored = path.read_text()
-        assert len(json.loads(stored)) == len(cases)
+        assert len(json.loads(stored)) == 2
         assert png not in stored and jpeg not in stored
-
         replay = ReplayProvider(path)
-        for messages, url in cases:
-            response = await replay.complete(Request("m", messages, "none", 50))
-            assert InlineImageReply.model_validate_json(response.content).image == url
+        for request, reply in zip(requests, descriptions, strict=True):
+            assert await replay.complete(request) == reply
     finally:
         await recorder.close()
         await clock.close()
