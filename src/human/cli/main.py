@@ -15,8 +15,10 @@ from human import startup
 from human.config import Config, load_config
 from human.core.clock import TZ, Clock, RealClock, SimClock
 from human.core.environment import ClockMode, Environment
-from human.core.errors import DatabaseNotInitialized, HumanError, StartupRefused
+from human.core.errors import ConfigError, DatabaseNotInitialized, HumanError, StartupRefused
 from human.core.events import EventType
+from human.llm import diagnostics
+from human.llm.service import open_ledger
 from human.store.events import append_event
 from human.store.migrate import migrate, migration_status
 from human.store.provision import clean_test_databases, create_database
@@ -24,6 +26,8 @@ from human.store.provision import clean_test_databases, create_database
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_show_locals=False)
 db = typer.Typer(no_args_is_help=True)
 app.add_typer(db, name="db")
+llm_commands = typer.Typer(no_args_is_help=True)
+app.add_typer(llm_commands, name="llm")
 
 ConfigOption = Annotated[Path | None, typer.Option("--config", help="环境 TOML 配置路径")]
 _ENVIRONMENT_NAMES = {
@@ -152,3 +156,108 @@ def db_clean_tests(ctx: typer.Context, config: ConfigOption = None) -> None:
             typer.echo(f"以下库的所有者不是测试账号，已跳过：{', '.join(skipped_databases)}。")
         if skipped_roles:
             typer.echo(f"以下测试账号删除失败，已跳过：{', '.join(skipped_roles)}。")
+
+
+def _real_llm_config(
+    ctx: typer.Context, local: Path | None, route: str, model: str | None
+) -> Config:
+    config = _config(ctx, local)
+    if config.clock.mode != ClockMode.REAL:
+        raise ConfigError("真模型命令需要真实时钟。请使用排练库 --config config/rehearsal.toml。")
+    if route not in config.llm.routes:
+        raise ConfigError("未知的 LLM 路由。请检查 llm.toml。")
+    if model is not None and model not in config.llm.models:
+        raise ConfigError("未知的 LLM 模型。请检查 llm.toml。")
+    return config
+
+
+@llm_commands.command("ping")
+def llm_ping(
+    ctx: typer.Context,
+    route: Annotated[str, typer.Option()],
+    model: Annotated[str | None, typer.Option()] = None,
+    config: ConfigOption = None,
+) -> None:
+    """发出一次真模型请求，并输出用量和解析后的回复。"""
+    with _command_errors():
+        reply, sample = asyncio.run(
+            diagnostics.ping(_real_llm_config(ctx, config, route, model), route, model)
+        )
+        typer.echo(f"模型 {sample.model}，耗时 {sample.latency_ms} ms")
+        typer.echo(
+            f"token 输入 {sample.input_tokens}，缓存命中 {sample.cached_tokens}，"
+            f"输出 {sample.output_tokens}，思考 {sample.reasoning_tokens}"
+        )
+        typer.echo(f"finish_reason {sample.finish_reason}，估算 ¥{sample.estimated_cost:.6f}")
+        typer.echo(f"回复 {reply.reply}")
+
+
+@llm_commands.command("bench")
+def llm_bench(
+    ctx: typer.Context,
+    route: Annotated[str, typer.Option()],
+    calls: Annotated[int, typer.Option(min=1, max=100)],
+    concurrency: Annotated[int, typer.Option(min=1, max=3)],
+    prefix_file: Annotated[Path, typer.Option(dir_okay=False)],
+    prefix_chars: Annotated[int, typer.Option(min=1)],
+    model: Annotated[str | None, typer.Option()] = None,
+    allow_spend: Annotated[bool, typer.Option("--allow-spend")] = False,
+    config: ConfigOption = None,
+) -> None:
+    """发出有限数量的真模型请求，测量延迟、缓存和用量。"""
+    with _command_errors():
+        if not allow_spend:
+            raise ConfigError("此命令会产生模型费用，请显式提供 --allow-spend。")
+        settings = _real_llm_config(ctx, config, route, model)
+        if prefix_file.resolve().name == ".env":
+            raise ConfigError("请为 --prefix-file 提供用于测试缓存的文本。")
+        try:
+            with prefix_file.open(encoding="utf-8") as file:
+                prefix = file.read(prefix_chars)
+        except (OSError, UnicodeError, OverflowError):
+            raise ConfigError("无法读取 --prefix-file 指定的 UTF-8 文本。") from None
+        samples, errors = asyncio.run(
+            diagnostics.bench(
+                settings, route, model, calls=calls, concurrency=concurrency, prefix=prefix
+            )
+        )
+        measured = [sample for sample in samples if sample is not None]
+        if measured:
+            p50, p95, maximum = diagnostics.percentiles(measured)
+            typer.echo(f"耗时 P50 {p50} ms，P95 {p95} ms，最大 {maximum} ms")
+            size = len(measured)
+            typer.echo(
+                f"平均 token 输入 {sum(s.input_tokens for s in measured) / size:.1f}，"
+                f"缓存命中 {sum(s.cached_tokens for s in measured) / size:.1f}，"
+                f"输出 {sum(s.output_tokens for s in measured) / size:.1f}"
+            )
+        else:
+            typer.echo("没有已发出的请求可统计。")
+        typer.echo(
+            "错误 "
+            + ("，".join(f"{name} {count}" for name, count in sorted(errors.items())) or "无")
+        )
+        for index, sample in enumerate(samples[1:], start=2):
+            ratio = (
+                f"{sample.cached_tokens / sample.input_tokens:.1%}"
+                if sample and sample.input_tokens
+                else "无用量"
+            )
+            typer.echo(f"第 {index} 次缓存命中比例 {ratio}")
+        typer.echo(f"估算总花费 ¥{sum(s.estimated_cost for s in measured):.6f}")
+
+
+async def _purge_payloads(config: Config) -> int:
+    ledger = await open_ledger(config, RealClock())
+    try:
+        return await ledger.purge()
+    finally:
+        await ledger.close()
+
+
+@llm_commands.command("purge")
+def llm_purge(ctx: typer.Context, config: ConfigOption = None) -> None:
+    """删除当前数据库中已经过期的模型请求和回复。"""
+    with _command_errors():
+        count = asyncio.run(_purge_payloads(_config(ctx, config)))
+        typer.echo(f"已删除 {count} 条过期请求和回复。")

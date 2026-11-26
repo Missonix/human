@@ -2,7 +2,7 @@
 
 ## 本地运行
 
-准备 uv 管理的 CPython 3.12、Docker 和本机的 `pgvector/pgvector:0.8.2-pg16` 镜像。按 `.env.example` 为本地 `.env` 设置 PostgreSQL 管理员、沙盒和排练账号的密码。
+准备 uv 管理的 CPython 3.12、Docker 和本机的 `pgvector/pgvector:0.8.2-pg16` 镜像。按 `.env.example` 为本地 `.env` 设置 PostgreSQL 管理员、沙盒和排练账号的密码。调用真模型还需要设置 `OPENDESIGN_API_KEY`。
 
 ```sh
 make install
@@ -17,7 +17,19 @@ uv run humanctl status
 
 `make test-fast` 运行单元测试。启动数据库后，`make test` 运行单元、数据库和场景测试。数据库测试使用独立的 `human_test_` 库和账号。`make test-db-clean` 清理测试中断后的残留。
 
-`make lint` 运行静态检查，`make fmt` 格式化代码。`make test-live` 运行真模型测试，M0 暂无此类用例。
+`make lint` 运行静态检查，`make fmt` 格式化代码。`make test-live` 会调用 OpenDesign 并产生费用，录制结果保存在 `tests/cassettes/live_smoke.json`，单元测试离线回放这份记录。
+
+## 模型调用
+
+`config/llm.toml` 配置路由、备用模型、价格、预算和熔断。环境配置的 `llm_config` 可指定同目录下的其他配置文件。业务通过 `human.llm.service.LLM` 提交路由、消息和带有 JSON 样例的 Pydantic 输出模型。
+
+```sh
+uv run humanctl db migrate --config config/rehearsal.toml
+uv run humanctl --config config/rehearsal.toml llm ping --route chat --model deepseek-v4.1-flash
+uv run humanctl --config config/rehearsal.toml llm purge
+```
+
+`ping` 发出一次请求。`bench` 使用 `--prefix-file` 和 `--prefix-chars` 指定共同前缀，最多发出 100 次请求，并发最多 3，需显式提供 `--allow-spend`。两条命令都需要真实时钟。`purge` 删除已到保留期限的请求和回复。用量账本保留。
 
 ## 目录
 

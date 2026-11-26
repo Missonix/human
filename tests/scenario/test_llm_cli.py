@@ -1,0 +1,126 @@
+import asyncio
+import json
+from decimal import Decimal
+from functools import partial
+from pathlib import Path
+
+import httpx
+import pytest
+from pydantic import SecretStr
+from typer.testing import CliRunner
+
+from human.cli import main as cli
+from human.config import load_config
+from human.core.environment import Environment
+from human.llm import service
+from human.llm.provider import OpenDesignProvider
+from human.store.db import connect
+
+
+def test_sandbox_ping_refuses_before_creating_a_caller(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected_ping(*args: object) -> None:
+        pytest.fail("沙盒不得启动真模型调用。")
+
+    monkeypatch.setattr(cli, "load_config", partial(load_config, read_dotenv=False))
+    monkeypatch.setattr(cli.diagnostics, "ping", unexpected_ping)
+    config = Path(__file__).resolve().parents[2] / "config/sandbox.toml"
+    result = CliRunner().invoke(
+        cli.app, ["--config", str(config), "llm", "ping", "--route", "chat"]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "需要真实时钟" in result.output
+    assert "config/rehearsal.toml" in result.output
+
+
+@pytest.mark.asyncio
+async def test_ping_prints_safe_usage_and_purge_preserves_accounting(
+    database_factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rehearsal = await database_factory(Environment.REHEARSAL)
+    dummy_key = "fake-ping-credential-not-for-output"
+    monkeypatch.setenv("OPENDESIGN_API_KEY", dummy_key)
+    monkeypatch.setattr(cli, "load_config", partial(load_config, read_dotenv=False, for_test=True))
+    model = "glm-5.2"
+    calls: list[dict[str, object]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == f"Bearer {dummy_key}"
+        calls.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {"reply": f"你好 {dummy_key}"}, ensure_ascii=False
+                            )
+                        },
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 12,
+                    "prompt_tokens_details": {"cached_tokens": 4},
+                    "completion_tokens": 8,
+                    "completion_tokens_details": {"reasoning_tokens": 2},
+                    "cost_cny": "0.025",
+                },
+            },
+        )
+
+    def open_with_mock(
+        api_key: SecretStr, *, base_url: str, request_timeout_seconds: float
+    ) -> OpenDesignProvider:
+        return OpenDesignProvider(
+            api_key,
+            base_url=base_url,
+            request_timeout_seconds=request_timeout_seconds,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)),
+        )
+
+    monkeypatch.setattr(service, "OpenDesignProvider", open_with_mock)
+    runner = CliRunner()
+    args = ["--config", str(rehearsal.path), "llm"]
+    result = await asyncio.to_thread(
+        runner.invoke, cli.app, [*args, "ping", "--route", "chat", "--model", model]
+    )
+    password = rehearsal.config.require_database_password().get_secret_value()
+    if dummy_key in result.output or password in result.output:
+        pytest.fail("ping 输出了测试凭证。", pytrace=False)
+    assert result.exit_code == 0, result.output
+    assert len(calls) == 1
+    assert calls[0]["model"] == model
+    assert f"模型 {model}，耗时" in result.output
+    assert "token 输入 12，缓存命中 4，输出 8，思考 2" in result.output
+    assert "finish_reason stop，估算 ¥0.000296" in result.output
+    assert "回复 你好 [redacted]" in result.output
+
+    async with connect(rehearsal.config) as conn:
+        rows = await (
+            await conn.execute(
+                """
+                SELECT model, status, cost_source, cost, response #>> '{choices,0,message,content}'
+                FROM public.llm_calls JOIN public.llm_call_payloads USING (call_id)
+                """
+            )
+        ).fetchall()
+        assert rows == [(model, "ok", "platform", Decimal("0.025"), '{"reply": "你好 [redacted]"}')]
+        await conn.execute(
+            "UPDATE public.llm_call_payloads SET retain_until = now() - interval '1 second'"
+        )
+
+    purged = await asyncio.to_thread(runner.invoke, cli.app, [*args, "purge"])
+    assert purged.exit_code == 0, purged.output
+    assert "已删除 1 条" in purged.output
+    assert len(calls) == 1
+    async with connect(rehearsal.config) as conn:
+        assert await (
+            await conn.execute(
+                """
+                SELECT status, p.call_id IS NULL
+                FROM public.llm_calls AS c LEFT JOIN public.llm_call_payloads AS p USING (call_id)
+                """
+            )
+        ).fetchall() == [("ok", True)]
