@@ -1,31 +1,42 @@
+"""World time and explicit task handoff for asynchronous application code."""
+
 from __future__ import annotations
 
 from asyncio import (
-    AbstractEventLoop,
+    CancelledError,
+    Event,
     Future,
-    Lock,
     Task,
-    TaskGroup,
     create_task,
     current_task,
+    gather,
     get_running_loop,
     sleep,
     timeout,
 )
+from collections import deque
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from contextvars import Context
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    asynccontextmanager,
+    contextmanager,
+)
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from heapq import heappop, heappush
 from itertools import count
-from types import FrameType
-from typing import TYPE_CHECKING, Protocol, Self, cast
+from logging import getLogger
+from types import TracebackType
+from typing import Protocol, Self, cast
 from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("Asia/Shanghai")
+_logger = getLogger(__name__)
 
-if TYPE_CHECKING:
-    from asyncio import _CoroutineLike
+
+class TaskCancelled(Exception):
+    """The task represented by a handle was cancelled."""
 
 
 class _DefaultTimeout:
@@ -33,7 +44,6 @@ class _DefaultTimeout:
 
 
 _DEFAULT_TIMEOUT = _DefaultTimeout()
-_IDLE_POLL_INTERVAL = 0.001
 
 
 def _to_utc(value: datetime) -> datetime:
@@ -42,25 +52,273 @@ def _to_utc(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
+def _caller() -> Task[object] | None:
+    try:
+        return current_task()
+    except RuntimeError:
+        return None
+
+
+@dataclass(eq=False, slots=True)
+class _Waiter[T]:
+    owner: Task[object]
+    future: Future[T]
+
+    @property
+    def delivered(self) -> bool:
+        return self.future.done() and not self.future.cancelled()
+
+
 class Clock(Protocol):
     def now(self) -> datetime: ...
 
+    def spawn[T](self, coro: Coroutine[object, object, T], *, name: str) -> TaskHandle[T]: ...
+
     async def sleep_until(self, when: datetime) -> None: ...
 
-    def create_task[Result](
-        self, coro: Coroutine[object, object, Result], *, name: str | None = None
-    ) -> Task[Result]: ...
+    def timeout_at(self, when: datetime) -> AbstractAsyncContextManager[None]: ...
 
-    def blocked(self) -> AbstractAsyncContextManager[None]: ...
+    def event(self) -> ClockEvent: ...
+
+    def semaphore(self, n: int) -> ClockSemaphore: ...
+
+    def lock(self) -> ClockSemaphore: ...
+
+    def queue[T](self) -> ClockQueue[T]: ...
+
+    def no_park(self, reason: str) -> AbstractContextManager[None]: ...
+
+    async def close(self) -> None: ...
 
 
-class RealClock:
+class TaskHandle[T]:
+    """A participant's result and cancellation operations."""
+
+    def __init__(self, clock: _ClockBase, task: Task[T], name: str) -> None:
+        self._clock = clock
+        self.__task = task
+        self._joiners: list[_Waiter[None]] = []
+        self._observed = False
+        self.name = name
+
+    def done(self) -> bool:
+        return self.__task.done()
+
+    def cancel(self) -> bool:
+        self._clock._check_signal("cancel")
+        return self._clock._cancel(self.__task)
+
+    async def join(self) -> T:
+        owner = self._clock._waiting_task("join")
+        if owner is self.__task:
+            raise RuntimeError("参与者不能 join 自己")
+        if not self.done():
+            waiter = _Waiter[None](owner, get_running_loop().create_future())
+            self._joiners.append(waiter)
+            try:
+                await self._clock._wait(waiter)
+            finally:
+                if waiter in self._joiners:
+                    self._joiners.remove(waiter)
+        return self.result()
+
+    def _check_result(self) -> None:
+        if not self.done():
+            raise RuntimeError(f"任务 {self.name} 尚未结束")
+        self._observed = True
+        self._clock._observe(self.__task)
+        if self.__task.cancelled():
+            raise TaskCancelled(self.name)
+
+    def result(self) -> T:
+        self._check_result()
+        return self.__task.result()
+
+    def exception(self) -> BaseException | None:
+        self._check_result()
+        return self.__task.exception()
+
+    def _wake_joiners(self) -> bool:
+        woken = False
+        for waiter in self._joiners:
+            if self._clock._wake(waiter, None):
+                woken = True
+        self._joiners.clear()
+        return woken
+
+
+class _ClockBase:
+    def __init__(self) -> None:
+        self._tasks: set[Task[object]] = set()
+        self._no_park: dict[Task[object], list[str]] = {}
+        self._closed = False
+
+    def now(self) -> datetime:
+        raise NotImplementedError
+
+    def spawn[T](self, coro: Coroutine[object, object, T], *, name: str) -> TaskHandle[T]:
+        try:
+            self._check_signal("spawn")
+            if self._closed:
+                raise RuntimeError("时钟已经关闭，不能创建任务")
+            loop = get_running_loop()
+        except RuntimeError:
+            coro.close()
+            raise
+
+        started = False
+
+        async def run() -> T:
+            nonlocal started
+            started = True
+            return await coro
+
+        # Defer execution so even an eager task factory cannot run before registration.
+        task = Task(run(), loop=loop, name=name, eager_start=False)
+        handle = TaskHandle(self, task, name)
+        self._tasks.add(task)
+        self._activate(task)
+
+        def finished(done: Task[T]) -> None:
+            if not started:
+                coro.close()
+            joined = handle._wake_joiners()
+            if (
+                not done.cancelled()
+                and (error := done.exception()) is not None
+                and not handle._observed
+            ):
+                self._report_failure(done, error, joined)
+            self._tasks.remove(done)
+            self._park(done)
+
+        task.add_done_callback(finished)
+        return handle
+
+    def _check_signal(self, operation: str) -> None:
+        pass
+
+    def _activate(self, task: Task[object]) -> None:
+        pass
+
+    def _park(self, task: Task[object]) -> None:
+        pass
+
+    def _observe(self, task: Task[object]) -> None:
+        pass
+
+    def _report_failure(self, task: Task[object], error: BaseException, joined: bool) -> None:
+        if not joined:
+            _logger.error("参与者 %s 异常结束", task.get_name(), exc_info=error)
+
+    def _cancel(self, task: Task[object]) -> bool:
+        if task.done():
+            return False
+        self._activate(task)
+        return task.cancel()
+
+    def _participant(self, operation: str) -> Task[object]:
+        task = _caller()
+        if task is None:
+            raise RuntimeError(f"{operation} 只能在 asyncio 任务里调用")
+        return task
+
+    def _waiting_task(self, operation: str) -> Task[object]:
+        task = self._participant(operation)
+        reasons = self._no_park.get(task)
+        if reasons:
+            raise RuntimeError(f"no_park({reasons[-1]}) 中不能进入等待点 {operation}")
+        return task
+
+    @contextmanager
+    def no_park(self, reason: str) -> Iterator[None]:
+        owner = self._participant("no_park")
+        reasons = self._no_park.setdefault(owner, [])
+        reasons.append(reason)
+        try:
+            yield
+        finally:
+            reasons.pop()
+            if not reasons:
+                del self._no_park[owner]
+
+    async def _wait[T](self, waiter: _Waiter[T]) -> T:
+        self._park(waiter.owner)
+        try:
+            return await waiter.future
+        finally:
+            self._activate(waiter.owner)
+
+    def _wake[T](self, waiter: _Waiter[T], value: T) -> bool:
+        if waiter.future.done():
+            return False
+        self._activate(waiter.owner)
+        waiter.future.set_result(value)
+        return True
+
+    def _set_deadline(self, when: datetime, action: Callable[[], None]) -> Callable[[], object]:
+        raise NotImplementedError
+
+    @asynccontextmanager
+    async def timeout_at(self, when: datetime) -> AsyncIterator[None]:
+        owner = self._waiting_task("timeout_at")
+        deadline = _to_utc(when)
+        if deadline <= self.now():
+            raise TimeoutError
+
+        fired = False
+        previous_cancels = owner.cancelling()
+
+        def expire() -> None:
+            nonlocal fired
+            fired = self._cancel(owner)
+
+        disarm = self._set_deadline(deadline, expire)
+        try:
+            yield
+        except CancelledError:
+            if fired and owner.cancelling() <= previous_cancels + 1:
+                raise TimeoutError from None
+            raise
+        else:
+            own_cancellation = fired and owner.cancelling() <= previous_cancels + 1
+            if own_cancellation or (not fired and deadline <= self.now()):
+                raise TimeoutError
+        finally:
+            disarm()
+            if fired:
+                owner.uncancel()
+
+    def event(self) -> ClockEvent:
+        return ClockEvent(self)
+
+    def semaphore(self, n: int) -> ClockSemaphore:
+        return ClockSemaphore(self, n)
+
+    def lock(self) -> ClockSemaphore:
+        return self.semaphore(1)
+
+    def queue[T](self) -> ClockQueue[T]:
+        return ClockQueue(self)
+
+    async def close(self) -> None:
+        if _caller() in self._tasks:
+            raise RuntimeError("参与者不能关闭自己的时钟")
+        self._closed = True
+        for task in self._tasks:
+            self._cancel(task)
+        if self._tasks:
+            await gather(*self._tasks, return_exceptions=True)
+
+
+class RealClock(_ClockBase):
     def __init__(
         self,
         *,
         time_source: Callable[[], datetime] | None = None,
         max_sleep: float = 30,
     ) -> None:
+        super().__init__()
         if not 0 < max_sleep <= 30:
             raise ValueError("每段睡眠必须大于 0 秒且最多 30 秒")
         self._time_source = time_source
@@ -72,267 +330,317 @@ class RealClock:
         return _to_utc(self._time_source()).astimezone(TZ)
 
     async def sleep_until(self, when: datetime) -> None:
-        deadline = _to_utc(when)
-        while (remaining := (deadline - _to_utc(self.now())).total_seconds()) > 0:
+        self._waiting_task("sleep_until")
+        await self._sleep(_to_utc(when))
+
+    async def _sleep(self, deadline: datetime) -> None:
+        while (remaining := (deadline - self.now()).total_seconds()) > 0:
             await sleep(min(remaining, self._max_sleep))
 
-    create_task = staticmethod(create_task)
+    def _set_deadline(self, when: datetime, action: Callable[[], None]) -> Callable[[], object]:
+        async def alarm() -> None:
+            await self._sleep(when)
+            action()
 
-    @asynccontextmanager
-    async def blocked(self) -> AsyncIterator[None]:
-        yield
+        return create_task(alarm()).cancel
 
 
-class SimClock:
-    """在同一个 asyncio 事件循环里等待或推进模拟时间。
+@dataclass(order=True, slots=True)
+class _Timer:
+    when: datetime
+    priority: int
+    order: int
+    action: Callable[[], None] | None = field(compare=False)
 
-    用 `async with SimClock(...)` 在模拟任务创建前安装跟踪，并在离开时恢复原任务工厂。
-    同一事件循环只应有一个活动的模拟时钟作用域。
-    在 CPython 3.12，任务的 `_fut_waiter` 能区分可运行的任务和挂起的任务。挂起在
-    时钟或 `blocked()` 上的任务算闲；等待其他任务时，根据整个等待链判断。
-    `gather` 的 `_children` 和 TaskGroup 退出协程的 `_on_completed_fut`、`_tasks`
-    提供聚合等待所依赖的任务。已就绪的等待、普通 I/O 与循环等待都算忙。
+    def cancel(self) -> None:
+        self.action = None
+
+
+class SimClock(_ClockBase):
+    """Advance only when registered participants have parked or finished.
+
+    The first call to advance, advance_to or close claims the current task as
+    driver. Use advance(timedelta(0)) before initial driver-side spawn or input.
+    Only clock waits park a participant; throughout real I/O it remains busy.
     """
 
-    def __init__(self, start: datetime, *, idle_timeout: float | None = 5) -> None:
+    def __init__(self, start: datetime, *, idle_timeout: float | None = 10) -> None:
+        super().__init__()
         self._now = _to_utc(start)
         self._idle_timeout = self._validate_timeout(idle_timeout)
-        self._waiters: list[tuple[datetime, int, Future[None]]] = []
+        self._busy: set[Task[object]] = set()
+        self._idle = Event()
+        self._idle.set()
+        self._timers: list[_Timer] = []
         self._order = count()
-        self._advance_lock = Lock()
-        self._tasks: set[Future[object]] = set()
-        self._sleeping: set[Future[object]] = set()
-        self._blocked: set[Task[object]] = set()
-        self._controllers: set[Task[object]] = set()
-        self._loop: AbstractEventLoop | None = None
-        self._restore_factory: Callable[[], None] | None = None
-
-    async def __aenter__(self) -> Self:
-        if self._loop is not None:
-            raise RuntimeError("模拟时钟已经在事件循环中运行")
-        loop = get_running_loop()
-        previous = loop.get_task_factory()
-
-        def track_task[Result](
-            event_loop: AbstractEventLoop,
-            coro: _CoroutineLike[Result],
-            /,
-            *,
-            context: Context | None = None,
-        ) -> Future[Result]:
-            task: Future[Result]
-            if previous is None:
-                task = Task(coro, loop=event_loop, context=context)
-            elif context is None:
-                task = previous(event_loop, coro)
-            else:
-                # In 3.12 the event loop forwards an explicitly supplied context.
-                contextual_factory = cast(Callable[..., Future[Result]], previous)
-                task = contextual_factory(event_loop, coro, context=context)
-            tracked = cast(Future[object], task)
-            self._tasks.add(tracked)
-            tracked.add_done_callback(self._tasks.discard)
-            return task
-
-        def restore_factory() -> None:
-            loop.set_task_factory(previous)
-
-        loop.set_task_factory(track_task)
-        self._loop = loop
-        self._restore_factory = restore_factory
-        return self
-
-    async def __aexit__(self, _type: object, _error: object, _traceback: object) -> None:
-        assert self._restore_factory is not None
-        self._restore_factory()
-        self._restore_factory = None
-        self._loop = None
+        self._driver: Task[object] | None = None
+        self._violation: str | None = None
+        self._unobserved: dict[Task[object], BaseException] = {}
 
     def now(self) -> datetime:
         return self._now.astimezone(TZ)
 
-    create_task = staticmethod(create_task)
+    def _participant(self, operation: str) -> Task[object]:
+        task = _caller()
+        if task is None or task not in self._tasks:
+            name = task.get_name() if task is not None else "事件循环回调"
+            raise RuntimeError(
+                f"任务 {name} 不是参与者，不能调用 {operation}。"
+                "测试代码请用 advance，业务任务请用 spawn。"
+            )
+        return task
 
-    @asynccontextmanager
-    async def blocked(self) -> AsyncIterator[None]:
-        """在等待外部输入期间，允许时钟继续推进。"""
-        task = current_task()
-        if task is None or task in self._blocked:
-            yield
+    def _check_signal(self, operation: str) -> None:
+        task = _caller()
+        if task is not None and (task is self._driver or task in self._tasks):
             return
-        self._blocked.add(task)
-        try:
-            yield
-        finally:
-            self._blocked.remove(task)
+        name = task.get_name() if task is not None else "事件循环回调"
+        message = f"任务 {name} 既不是参与者也不是驱动方，不能调用 {operation}"
+        if self._violation is None:
+            self._violation = message
+        self._idle.set()
+        raise RuntimeError(message)
+
+    def _claim_driver(self, operation: str) -> None:
+        task = super()._participant(operation)
+        if task in self._tasks:
+            raise RuntimeError(f"参与者不能调用 {operation} 推进或关闭时钟")
+        if self._driver is None:
+            self._driver = task
+        elif task is not self._driver:
+            raise RuntimeError(f"只有时钟驱动方才能调用 {operation}")
+
+    def _activate(self, task: Task[object]) -> None:
+        self._busy.add(task)
+        self._idle.clear()
+
+    def _park(self, task: Task[object]) -> None:
+        self._busy.discard(task)
+        if not self._busy:
+            self._idle.set()
+
+    def _observe(self, task: Task[object]) -> None:
+        self._unobserved.pop(task, None)
+
+    def _report_failure(self, task: Task[object], error: BaseException, joined: bool) -> None:
+        self._unobserved[task] = error
+
+    def _schedule(self, when: datetime, priority: int, action: Callable[[], None]) -> _Timer:
+        timer = _Timer(when, priority, next(self._order), action)
+        heappush(self._timers, timer)
+        return timer
 
     async def sleep_until(self, when: datetime) -> None:
+        owner = self._waiting_task("sleep_until")
         deadline = _to_utc(when)
         if deadline <= self._now:
             return
-        waiter = get_running_loop().create_future()
-        heappush(self._waiters, (deadline, next(self._order), waiter))
-        self._sleeping.add(waiter)
+        waiter = _Waiter[None](owner, get_running_loop().create_future())
+
+        def wake() -> None:
+            self._wake(waiter, None)
+
+        alarm = self._schedule(deadline, 1, wake)
         try:
-            await waiter
+            await self._wait(waiter)
         finally:
-            self._sleeping.remove(waiter)
+            alarm.cancel()
 
-    def _is_idle(
-        self,
-        future: Future[object],
-        seen: frozenset[Future[object]],
-        observed: dict[Future[object], bool],
-        owner: Task[object] | None = None,
-    ) -> bool:
-        observed[future] = ready = future.done()
-        if ready or future in seen:
-            return False
-        if future in self._sleeping or future in self._controllers:
-            return True
-
-        seen = seen | {future}
-        if isinstance(future, Task):
-            waiter = _task_waiter(future)
-            return (
-                future in self._tasks
-                and waiter is not None
-                and self._is_idle(waiter, seen, observed, owner=future)
-            )
-
-        children: list[Future[object]] | None = getattr(future, "_children", None)
-        if children is None and owner is not None:
-            children = _taskgroup_children(owner, future)
-        if children is None:
-            return owner in self._blocked
-        for child in children:
-            observed[child] = child.done()
-        pending = [child for child in children if not observed[child]]
-        # The aggregate has work to do once all children finish, even if its callback is pending.
-        return bool(pending) and all(self._is_idle(child, seen, observed) for child in pending)
-
-    def _busy_tasks(self, observed: dict[Future[object], bool]) -> list[Future[object]]:
-        return [
-            task
-            for task in self._tasks
-            if not task.done() and not self._is_idle(task, frozenset(), observed)
-        ]
+    def _set_deadline(self, when: datetime, action: Callable[[], None]) -> Callable[[], None]:
+        return self._schedule(when, 0, action).cancel
 
     @staticmethod
     def _validate_timeout(value: float | None) -> float | None:
         if value is not None and not 0 < value < float("inf"):
-            raise ValueError("模拟时钟等待空闲的时限必须为有限正数或 None")
+            raise ValueError("看门狗时限必须是有限正数或 None")
         return value
 
-    async def _wait_until_idle(self, idle_timeout: float | None) -> None:
-        previous: dict[Future[object], bool] | None = None
+    async def _settle(self, limit: float | None) -> None:
         try:
-            async with timeout(idle_timeout):
+            async with timeout(limit):
                 while True:
-                    await sleep(0)
-                    observed: dict[Future[object], bool] = {}
-                    if self._busy_tasks(observed):
-                        previous = None
-                        # asyncio does not notify observers when a task switches waiters.
-                        await sleep(_IDLE_POLL_INTERVAL)
-                    elif observed == previous:
+                    if self._violation is not None:
+                        raise RuntimeError(self._violation)
+                    if not self._busy:
                         return
-                    else:
-                        # Completions can cascade through several aggregate callbacks.
-                        previous = observed
+                    await self._idle.wait()
         except TimeoutError:
-            pending = sorted(_describe_wait(task) for task in self._busy_tasks({}))
-            if pending:
-                raise TimeoutError(
-                    f"等待模拟世界安静超时，仍在忙的任务：{', '.join(pending)}"
-                ) from None
+            details = "；".join(sorted(_describe(task) for task in self._busy))
+            raise TimeoutError(f"模拟世界没有安静下来，仍在忙：{details}") from None
 
     async def advance(
         self, delta: timedelta, *, idle_timeout: float | None | _DefaultTimeout = _DEFAULT_TIMEOUT
     ) -> None:
-        """等待时钟向前经过 delta，以及所有在此期间到期的等待。"""
-        await self._advance_locked(delta, idle_timeout)
+        await self.advance_to(self._now + delta, idle_timeout=idle_timeout)
 
     async def advance_to(
         self, when: datetime, *, idle_timeout: float | None | _DefaultTimeout = _DEFAULT_TIMEOUT
     ) -> None:
-        """等待时钟到达 when，按顺序恢复到期的任务。"""
-        await self._advance_locked(when, idle_timeout)
-
-    async def _advance_locked(
-        self, when: datetime | timedelta, idle_timeout: float | None | _DefaultTimeout
-    ) -> None:
-        if get_running_loop() is not self._loop:
-            raise RuntimeError("请在 async with SimClock(...) 内推进模拟时钟")
-        limit = (
-            self._idle_timeout
-            if isinstance(idle_timeout, _DefaultTimeout)
-            else self._validate_timeout(idle_timeout)
-        )
-        controller = current_task()
-        assert controller is not None
-        self._controllers.add(controller)
-        try:
-            async with self._advance_lock:
-                target = self._now + when if isinstance(when, timedelta) else _to_utc(when)
-                await self._advance_to(target, limit)
-        finally:
-            self._controllers.remove(controller)
-
-    async def _advance_to(self, target: datetime, idle_timeout: float | None) -> None:
+        self._claim_driver("advance")
+        if self._closed:
+            raise RuntimeError("时钟已经关闭")
+        target = _to_utc(when)
         if target < self._now:
             raise ValueError("模拟时钟不能往回拨")
-        await self._wait_until_idle(idle_timeout)
-        while self._waiters and self._waiters[0][0] <= target:
-            deadline, _, waiter = heappop(self._waiters)
-            if waiter.done():
+        limit = (
+            self._idle_timeout
+            if idle_timeout is _DEFAULT_TIMEOUT
+            else self._validate_timeout(cast(float | None, idle_timeout))
+        )
+        await self._settle(limit)
+        while self._timers and self._timers[0].when <= target:
+            first = heappop(self._timers)
+            if first.action is None:
                 continue
-            self._now = deadline
-            waiter.set_result(None)
-            while self._waiters and self._waiters[0][0] == deadline:
-                _, _, waiter = heappop(self._waiters)
-                if not waiter.done():
-                    waiter.set_result(None)
-            await self._wait_until_idle(idle_timeout)
+            self._now = first.when
+            first.action()
+            while self._timers and self._timers[0].when == self._now:
+                timer = heappop(self._timers)
+                if timer.action is not None:
+                    timer.action()
+            await self._settle(limit)
         self._now = target
-        await self._wait_until_idle(idle_timeout)
+        await self._settle(limit)
+
+    async def close(self) -> None:
+        self._claim_driver("close")
+        await super().close()
+        self._timers.clear()
+        failures = list(self._unobserved.values())
+        self._unobserved.clear()
+        if self._violation is not None:
+            failures.insert(0, RuntimeError(self._violation))
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise BaseExceptionGroup("模拟时钟收尾失败", failures)
 
 
-def _task_waiter(task: Task[object]) -> Future[object] | None:
-    waiter: Future[object] | None = getattr(task, "_fut_waiter")
-    return waiter
-
-
-def _await_frames(owner: Task[object]) -> Iterator[FrameType]:
-    coroutine = owner.get_coro()
-    while isinstance(coroutine, Coroutine):
+def _describe(task: Task[object]) -> str:
+    coroutine = task.get_coro()
+    location = "尚未运行或即将恢复"
+    while coroutine is not None:
         frame = getattr(coroutine, "cr_frame", None)
-        if frame is not None:
-            yield frame
+        if frame is None:
+            break
+        location = f"{frame.f_code.co_filename}:{frame.f_lineno}（{frame.f_code.co_qualname}）"
         coroutine = getattr(coroutine, "cr_await", None)
+    return f"{task.get_name()} 停在 {location}"
 
 
-def _taskgroup_children(owner: Task[object], waiter: Future[object]) -> list[Future[object]] | None:
-    for frame in _await_frames(owner):
-        if frame.f_code is TaskGroup.__aexit__.__code__:
-            group = frame.f_locals.get("self")
-            if isinstance(group, TaskGroup) and getattr(group, "_on_completed_fut", None) is waiter:
-                return list(getattr(group, "_tasks"))
-    return None
+class ClockEvent:
+    def __init__(self, clock: _ClockBase) -> None:
+        self._clock = clock
+        self._set = False
+        self._waiters: list[_Waiter[None]] = []
+
+    def is_set(self) -> bool:
+        return self._set
+
+    def set(self) -> None:
+        self._clock._check_signal("event.set")
+        self._set = True
+        for waiter in self._waiters:
+            self._clock._wake(waiter, None)
+        self._waiters.clear()
+
+    async def wait(self) -> None:
+        owner = self._clock._waiting_task("event.wait")
+        if self._set:
+            return
+        waiter = _Waiter[None](owner, get_running_loop().create_future())
+        self._waiters.append(waiter)
+        try:
+            await self._clock._wait(waiter)
+        finally:
+            if waiter in self._waiters:
+                self._waiters.remove(waiter)
 
 
-def _describe_wait(task: Future[object]) -> str:
-    if not isinstance(task, Task):
-        return f"{type(task).__name__}（由事件循环工厂返回）"
-    waiter = _task_waiter(task)
-    if waiter is None:
-        waiting = "可运行"
-    elif isinstance(waiter, Task):
-        waiting = f"等待任务 {waiter.get_name()}"
-    else:
-        status = "已就绪" if waiter.done() else "等待"
-        waiting = f"{status} {type(waiter).__name__}"
-        frames = list(_await_frames(task))
-        if frames:
-            waiting += f"，{frames[-1].f_code.co_qualname}"
-    return f"{task.get_name()}（{waiting}）"
+class ClockSemaphore:
+    def __init__(self, clock: _ClockBase, n: int) -> None:
+        if n < 0:
+            raise ValueError("名额数不能小于 0")
+        self._clock = clock
+        self._available = n
+        self._waiters: deque[_Waiter[None]] = deque()
+
+    async def acquire(self) -> None:
+        owner = self._clock._waiting_task("semaphore.acquire")
+        if self._available and not self._waiters:
+            self._available -= 1
+            return
+        waiter = _Waiter[None](owner, get_running_loop().create_future())
+        self._waiters.append(waiter)
+        try:
+            await self._clock._wait(waiter)
+        except CancelledError:
+            if waiter.delivered:
+                self._release()
+            elif waiter in self._waiters:
+                self._waiters.remove(waiter)
+            raise
+
+    def release(self) -> None:
+        self._clock._check_signal("semaphore.release")
+        self._release()
+
+    def _release(self) -> None:
+        while self._waiters:
+            if self._clock._wake(self._waiters.popleft(), None):
+                return
+        self._available += 1
+
+    async def __aenter__(self) -> Self:
+        await self.acquire()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.release()
+
+
+class ClockQueue[T]:
+    def __init__(self, clock: _ClockBase) -> None:
+        self._clock = clock
+        self._items: deque[T] = deque()
+        self._waiters: deque[_Waiter[T]] = deque()
+        self._handoff = False
+
+    def put(self, item: T) -> None:
+        self._clock._check_signal("queue.put")
+        self._items.append(item)
+        self._deliver()
+
+    async def get(self) -> T:
+        owner = self._clock._waiting_task("queue.get")
+        if self._items and not self._handoff and not self._waiters:
+            return self._items.popleft()
+        waiter = _Waiter[T](owner, get_running_loop().create_future())
+        self._waiters.append(waiter)
+        try:
+            return await self._clock._wait(waiter)
+        except CancelledError:
+            if waiter.delivered:
+                self._items.appendleft(waiter.future.result())
+            elif waiter in self._waiters:
+                self._waiters.remove(waiter)
+            raise
+        finally:
+            if waiter.delivered:
+                self._handoff = False
+                self._deliver()
+
+    def _deliver(self) -> None:
+        # Commit one handoff at a time, so a cancelled first item cannot be overtaken.
+        if not self._items or self._handoff:
+            return
+        while self._waiters:
+            if self._clock._wake(self._waiters.popleft(), self._items[0]):
+                self._items.popleft()
+                self._handoff = True
+                return
