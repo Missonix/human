@@ -95,7 +95,7 @@ async def test_invalid_completion_sanitizes_stored_reply_and_repair_history(
     signed = f"{supplied}&X-Amz-Signature=private"
     ordinary_link = "https://docs.invalid/usage"
     escaped_signed = signed.replace("/", r"\/")
-    original = f"Invalid reply {inline}, {escaped_signed}, {supplied}. See {ordinary_link}."
+    original = f"{inline}, {escaped_signed}, {supplied}. See {ordinary_link}."
     messages: list[Message] = [
         {"role": "user", "content": [{"type": "image_url", "image_url": {"url": supplied}}]}
     ]

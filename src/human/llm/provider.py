@@ -505,9 +505,29 @@ def _key(body: dict[str, Any]) -> str:
 def _cassette_key(request: Request) -> str:
     # A replayed repair uses the sanitized reply as history. Match that text while
     # keeping the full structured image reference and options in the digest.
-    return _key(
-        _without_images(request.body(), _image_references(request.messages), replace_parts=False)
+    body = cast(
+        dict[str, Any],
+        _without_images(request.body(), _image_references(request.messages), replace_parts=False),
     )
+    messages = cast(list[Message], body["messages"])
+    if len(messages) >= 2:
+        previous, repair = messages[-2:]
+        previous_content, repair_content = previous["content"], repair["content"]
+        if (
+            previous["role"] == "assistant"
+            and isinstance(previous_content, str)
+            and (
+                "[image sha256=" in previous_content
+                or "[image reference_sha256=" in previous_content
+            )
+            and repair["role"] == "user"
+            and isinstance(repair_content, str)
+            and repair_content.startswith("上条回复校验失败（JSON 格式有误（")
+            and repair_content.endswith("））。请修正并只返回一个 json 对象。")
+        ):
+            # Replacing image text can move the parser's error position on replay.
+            repair["content"] = "上条回复校验失败（JSON 格式有误）。请修正并只返回一个 json 对象。"
+    return _key(body)
 
 
 def _read_cassette(path: Path) -> dict[str, Any]:
