@@ -747,6 +747,47 @@ async def test_permanent_settlement_failure_stops_admission_and_preserves_origin
 
 
 @pytest.mark.asyncio
+async def test_permanent_settlement_failure_wakes_queued_calls_without_releasing_slot(
+    settings, monkeypatch
+) -> None:
+    changed = settings.model_copy(
+        update={"provider": settings.provider.model_copy(update={"max_concurrency": 1})}
+    )
+    clock, provider, ledger, service = rig(changed, OK)
+
+    async def fail_finish(call_id, outcome, *, event=None):
+        raise QueryCanceled()
+
+    def unexpected_release():
+        pytest.fail("结账失败的名额不应归还")
+
+    monkeypatch.setattr(ledger, "finish", fail_finish)
+    monkeypatch.setattr(service._slots, "release", unexpected_release)
+    await clock.advance(timedelta(0))
+    first = clock.spawn(service.call(route="chat", messages=MESSAGES, output=Output), name="first")
+    await clock.advance(timedelta(0))
+    queued = [
+        clock.spawn(
+            service.call(route="digest", messages=MESSAGES, output=Output), name=f"queued-{i}"
+        )
+        for i in range(3)
+    ]
+    try:
+        await clock.advance(timedelta(seconds=1))
+        assert not first.done() and all(not call.done() for call in queued)
+
+        await clock.advance(timedelta(seconds=1))
+        assert first.result().output.reply == "你好呀"
+        assert all(call.done() for call in queued)
+        for call in queued:
+            with pytest.raises(LLMUnavailable, match="检查数据库"):
+                call.result()
+        assert len(provider.requests) == len(ledger.requests) == 1
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
 async def test_retry_after_releases_slot_and_counts_toward_deadline(settings) -> None:
     changed = tuned(settings, deadline_seconds=3)
     changed = changed.model_copy(

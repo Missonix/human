@@ -20,7 +20,7 @@ from pydantic_core import from_json
 
 from human import startup
 from human.config import Config, LLMConfig, RouteConfig
-from human.core.clock import Clock, SimClock
+from human.core.clock import Clock, SimClock, TaskCancelled, TaskHandle
 from human.core.environment import ClockMode
 from human.core.errors import (
     BudgetExceeded,
@@ -119,6 +119,7 @@ class LLM:
         self._provider = provider
         self._ledger = ledger
         self._slots = clock.semaphore(config.provider.max_concurrency)
+        self._slot_waiters: set[TaskHandle[None]] = set()
         self._circuit = Circuit(config.circuit)
         self._backoff = rng.stream("llm.backoff")
         self._admission_stopped = False
@@ -407,7 +408,7 @@ class LLM:
         active = _Attempt(new_id(), new_span_id(), ticket=prepared)
         if prepared is not None:
             try:
-                await self._slots.acquire()
+                await self._acquire_slot(active.call_id)
             except BaseException:
                 self._circuit.release(prepared)
                 raise
@@ -567,6 +568,8 @@ class LLM:
             except DatabaseError as error:
                 if attempt == 2:
                     self._admission_stopped = True
+                    for waiter in self._slot_waiters:
+                        waiter.cancel()
                     _logger.error(
                         "模型调用结账失败，已停止准入。call_id=%s status=%s error_kind=%s cost=%s database_error=%s",
                         active.call_id,
@@ -584,6 +587,29 @@ class LLM:
             except Exception:
                 _logger.warning("模型回复录制失败，账本已结算。")
         return True
+
+    async def _acquire_slot(self, call_id: UUID) -> None:
+        waiter = self._clock.spawn(self._slots.acquire(), name=f"llm-slot-{call_id}")
+        self._slot_waiters.add(waiter)
+        try:
+            await waiter.join()
+        except TaskCancelled:
+            self._ensure_admission()
+            raise
+        except CancelledError:
+            if not waiter.cancel():
+                try:
+                    waiter.result()
+                except TaskCancelled:
+                    pass
+                else:
+                    self._slots.release()
+            raise
+        finally:
+            self._slot_waiters.remove(waiter)
+        if self._admission_stopped:
+            self._slots.release()
+            self._ensure_admission()
 
     def _release(self, call: _Call, *, return_slot: bool = True) -> None:
         active = call.active

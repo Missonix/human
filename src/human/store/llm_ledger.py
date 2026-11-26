@@ -179,6 +179,11 @@ class _BudgetScope:
 
 
 class LLMLedger:
+    """Accounting with runner locks held by a dedicated PostgreSQL session.
+
+    Restart the application whenever its database restarts to reacquire the runner locks.
+    """
+
     def __init__(
         self,
         settings: LLMConfig,
