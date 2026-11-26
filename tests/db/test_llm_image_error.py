@@ -83,7 +83,8 @@ async def test_gateway_error_stores_only_image_digests(sandbox_database: Config)
         "body": {
             "error": {
                 "message": (
-                    f"Invalid image [image sha256={sha256(image).hexdigest()[:12]} bytes={len(image)}] at "
+                    f"Invalid image [image sha256={sha256(image).hexdigest()[:12]} bytes={len(image)} "
+                    f"reference_sha256={sha256(url.encode()).hexdigest()}] at "
                     f"[image reference_sha256={sha256(external.encode()).hexdigest()[:12]} "
                     f"reference_bytes={len(external.encode())}]"
                 ),
@@ -105,10 +106,11 @@ async def test_invalid_completion_sanitizes_stored_reply_and_repair_history(
     supplied_with_parentheses = "https://images.invalid/fetch?sig=HEAD(TAIL)"
     signed_path = "https://images.invalid/cat(1).png?X-Amz-Signature=PRIVATE"
     ordinary_link = "https://docs.invalid/usage"
+    unsent_lookalike = "https://docs.invalid/reference.png?signature=not-the-sent-image"
     escaped_signed = signed.replace("/", r"\/")
     references = (
         f"{inline}, {escaped_signed}, {supplied}, {supplied_with_parentheses}. "
-        f"[图片]({signed_path})。 See {ordinary_link}."
+        f"[图片]({signed_path})。 See {ordinary_link} and {unsent_lookalike}."
     )
     output_model: type[BaseModel]
     if malformed_json:
@@ -122,7 +124,7 @@ async def test_invalid_completion_sanitizes_stored_reply_and_repair_history(
             "role": "user",
             "content": [
                 {"type": "image_url", "image_url": {"url": url}}
-                for url in (supplied, supplied_with_parentheses)
+                for url in (supplied, signed, supplied_with_parentheses, signed_path)
             ],
         }
     ]
@@ -177,7 +179,7 @@ async def test_invalid_completion_sanitizes_stored_reply_and_repair_history(
         sha256(url.encode()).hexdigest()[:12] in stored_reply
         for url in (signed, supplied, signed_path, supplied_with_parentheses)
     )
-    assert ordinary_link in stored_reply
+    assert ordinary_link in stored_reply and unsent_lookalike in stored_reply
     persisted = json.dumps(rows) + cassette.read_text()
     assert all(
         raw not in persisted

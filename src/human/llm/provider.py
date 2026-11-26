@@ -11,15 +11,16 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from hashlib import sha256
 from logging import Filter, LogRecord, getLogger
 from pathlib import Path
-from re import IGNORECASE, Match
+from re import IGNORECASE, escape
 from re import compile as compile_pattern
 from tempfile import NamedTemporaryFile
 from threading import Lock
 from typing import Any, Literal, NotRequired, Protocol, TypedDict, cast
-from urllib.parse import parse_qsl, unquote_to_bytes
+from urllib.parse import unquote_to_bytes
 
 import httpx
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, omit
@@ -48,12 +49,10 @@ _inline_image = compile_pattern(
     r"""data:image\\*/[a-z0-9.+_-]+(?:;[^;,\s"'<>]+)*;base64,(?:[a-z0-9+/=_-]|\\+/|%[0-9a-f]{2})+""",
     IGNORECASE,
 )
-_remote_link = compile_pattern(
-    r"""https?:(?:\\*/){2}(?:\\+/|[^\s"'<>\\{}、，。！？；])+""", IGNORECASE
-)
 _escaped_slash = compile_pattern(r"\\+/")
-_image_extensions = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".svg")
-_signature_parameters = {"signature", "sig", "x-amz-signature", "x-goog-signature"}
+_inline_image_start = compile_pattern(r"data:image\\*/", IGNORECASE)
+_image_field_limit = 32 * 1024
+_image_entities = {"&": "amp;", "<": "lt;", ">": "gt;", '"': "quot;", "'": "#39;"}
 
 
 class _TransportLogFilter(Filter):
@@ -128,6 +127,14 @@ def _image_summary(url: str) -> str:
     return f"[image reference_sha256={str(metadata['reference_sha256'])[:12]} reference_bytes={reference_bytes}]"
 
 
+def _reference_summary(url: str) -> str:
+    summary = _image_summary(url)
+    if summary.startswith("[image sha256="):
+        # The exact URI distinguishes equal image bytes encoded with different MIME types.
+        return f"{summary[:-1]} reference_sha256={sha256(url.encode()).hexdigest()}]"
+    return summary
+
+
 def _image_references(messages: Sequence[Message], secret: str = "") -> dict[str, str]:
     urls = {
         part["image_url"]["url"]
@@ -137,37 +144,59 @@ def _image_references(messages: Sequence[Message], secret: str = "") -> dict[str
         if part["type"] == "image_url"
     }
     references: dict[str, str] = {}
-    for url in sorted(urls, key=len, reverse=True):
+    for url in urls:
+        if not url:
+            continue
+        summary = _reference_summary(url)
         sent = url.replace(secret, "[redacted]") if secret else url
-        for reference in (url, sent, url.replace("/", r"\/"), sent.replace("/", r"\/")):
-            if reference and _inline_image.fullmatch(reference) is None:
-                references[reference] = _image_summary(url)
-    return references
+        references[url] = summary
+        references[sent] = summary
+    return dict(sorted(references.items(), key=lambda item: (-len(item[0]), item[0])))
 
 
-def _redact_remote_link(match: Match[str], references: Mapping[str, str]) -> str:
-    text = match.group()
-    if text in references:
-        return references[text]
-    reference = text.rstrip(".,;:]")
-    extra_closings = reference.count(")") - reference.count("(")
-    while extra_closings > 0 and reference.endswith(")"):
-        reference = reference[:-1]
-        extra_closings -= 1
-    if reference in references:
-        return references[reference] + text[len(reference) :]
-    url = _escaped_slash.sub("/", reference)
-    if url in references:
-        return references[url] + text[len(reference) :]
-    path, _, query = url.partition("#")[0].partition("?")
-    if _signature_parameters.intersection(
-        name.casefold() for name, _ in parse_qsl(query, keep_blank_values=True)
-    ) or path.casefold().endswith(_image_extensions):
-        return _image_summary(url) + text[len(reference) :]
-    return text
+@lru_cache(maxsize=256)
+def _reference_char_pattern(character: str) -> str:
+    units = character.encode("utf-16-be")
+    unicode_escapes = "".join(
+        rf"\\+u(?i:{units[index : index + 2].hex()})" for index in range(0, len(units), 2)
+    )
+    percent_escapes = "".join(f"%{byte:02x}" for byte in character.encode("utf-8"))
+    alternatives = [unicode_escapes, f"(?i:{percent_escapes})"]
+    if entity := _image_entities.get(character):
+        alternatives.append(f"&(?:amp;)?{escape(entity)}")
+    alternatives.append(r"\\*" + escape(character))
+    return "(?:" + "|".join(alternatives) + ")"
 
 
-def _without_images(value: Any, references: dict[str, str], *, replace_parts: bool = True) -> Any:
+def _without_image_text(value: str, references: Mapping[str, str]) -> str:
+    # Structured image parts are digested separately. In free text, only complete
+    # references sent in this request are replaced, including mixed encodings.
+    # Unsent lookalikes and percent-reencoded links signed again elsewhere stay
+    # unchanged. A truncated echo can retain a partial signature.
+    original = value
+    for reference, summary in references.items():
+        if len(reference) > _image_field_limit:
+            # Typical large attachments are echoed literally. Avoid building an
+            # expanded pattern when that replacement removes the only candidate.
+            value = value.replace(reference, summary)
+        if len(reference) <= len(value):
+            pattern = "".join(map(_reference_char_pattern, reference))
+            value = compile_pattern(pattern).sub(summary, value)
+
+    # Bound fields containing inline data URLs even if a folded base64 run cannot
+    # be consumed by the inline syntax matcher. Hash the entire original field.
+    value = _inline_image.sub(
+        lambda match: _image_summary(_escaped_slash.sub("/", match.group())), value
+    )
+    if _inline_image_start.search(original) and len(value.encode()) > _image_field_limit:
+        raw = original.encode()
+        return f"[image field sha256={sha256(raw).hexdigest()} bytes={len(raw)}]"
+    return value
+
+
+def _without_images(
+    value: Any, references: Mapping[str, str], *, replace_parts: bool = True
+) -> Any:
     if isinstance(value, list):
         return [_without_images(item, references, replace_parts=replace_parts) for item in value]
     if isinstance(value, dict):
@@ -187,12 +216,7 @@ def _without_images(value: Any, references: dict[str, str], *, replace_parts: bo
             for name, item in value.items()
         }
     if isinstance(value, str):
-        value = _remote_link.sub(lambda match: _redact_remote_link(match, references), value)
-        for reference, summary in references.items():
-            value = value.replace(reference, summary)
-        return _inline_image.sub(
-            lambda match: _image_summary(_escaped_slash.sub("/", match.group())), value
-        )
+        return _without_image_text(value, references)
     return value
 
 
