@@ -8,12 +8,14 @@ from typing import Annotated, Literal, Self
 from uuid import UUID
 
 from pydantic import (
+    AliasChoices,
     AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
     StrictBool,
     StringConstraints,
+    field_validator,
     model_validator,
 )
 from pydantic.config import JsonDict
@@ -33,9 +35,11 @@ _CHAT_OUTPUT_INSTRUCTIONS = (
     "在 later_minutes 里用正整数写晚几分钟回。话已经聊完了、对方那句不用接，"
     "或者你今天实在没心思，就可以选 seen_no_reply。\n"
     "选 now 要写 messages，这是你要发的话。发几条看你想说多少，照「你平时怎么回消息」来。"
-    "有时一条就够，聊上头了或者对方真有事，就多说几句。每条是口语短句，一个意思说完整，别写成一大段。\n"
+    "有时一条就够，聊上头了或者对方真有事，就多说几句。每条是口语短句，一个意思说完整，别写成一大段。"
+    'messages 里的每一条都写成 {"key": "m1", "text": "…"} 这样的对象，'
+    "key 依次用 m1、m2、m3，不要直接写成一串文字。\n"
     "这一轮你确实说出口了关于自己的、具体的新事情，比如「我宿舍在三楼」，才写进 new_details。"
-    "格式是 {message_key, text}，指向你说出这件事的那一条，"
+    '格式是 {"message_key": "m1", "text": "…"}，指向你说出这件事的那一条，'
     f"那一条不超过 {MAX_MESSAGE_LENGTH} 字。大多数时候是空的。\n"
     "普通话题，你问过一次对方没接，就放下。你已经答应过、现在到点了的事（due_promises），"
     "照下面的规则决定问不问。\n"
@@ -43,7 +47,9 @@ _CHAT_OUTPUT_INSTRUCTIONS = (
     "时间要能落到具体哪天，比如今晚、明天、周四、12 号。说不准的就别答应。"
     "每个已到点的编号都在 due_promises 写一次，用 handle 填编号，用 asked 写这次问不问。"
     "问的话选 now，并在 message_key 指出是哪条消息问出口的。不问就留空。"
-    f"说出答应或问出口的那条消息最多 {MAX_MESSAGE_LENGTH} 个字。"
+    f"说出答应或问出口的那条消息最多 {MAX_MESSAGE_LENGTH} 个字。\n"
+    "json 里只写这七个字段：reply、later_minutes、inner_thought、messages、"
+    "new_details、promises、due_promises，不要加别的字段。"
 )
 _SYSTEM_PROMPT = f"{CORE_PERSONA}\n\n{_CHAT_OUTPUT_INSTRUCTIONS}"
 
@@ -62,7 +68,7 @@ class MessageDraft(BaseModel):
 class NewDetail(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    message_key: NonEmptyText
+    message_key: NonEmptyText = Field(validation_alias=AliasChoices("message_key", "key"))
     text: NonEmptyText
 
 
@@ -124,6 +130,16 @@ class ChatOutput(BaseModel):
     new_details: list[NewDetail] = Field(default_factory=list)
     promises: list[PromiseDraft] = Field(default_factory=list)
     due_promises: list[DuePromiseDecision] = Field(default_factory=list)
+
+    @field_validator("messages", mode="before")
+    @classmethod
+    def _assign_keys_to_text_messages(cls, value: object) -> object:
+        if not isinstance(value, list):
+            return value
+        return [
+            {"key": f"m{position}", "text": message} if isinstance(message, str) else message
+            for position, message in enumerate(value, start=1)
+        ]
 
     @model_validator(mode="after")
     def _validate_choice_and_details(self) -> Self:
