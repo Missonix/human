@@ -239,17 +239,23 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
                 prefix = f"{script_id}/{letter}/g{number}/"
                 version = group["versions"][letter]
                 if case in failures:
-                    status, parts = "failed", []
+                    assert version == {"status": "failed", "messages": []}
+                    continue
                 elif case in silent:
-                    status, parts = "silent", ["silent"]
-                    assert version["messages"][0]["text"] == "（本组暂未回复）"
+                    assert version == {
+                        "status": "silent",
+                        "messages": [{"id": prefix + "silent", "text": "（本组暂未回复）"}],
+                    }
+                    parts = ["silent"]
                 else:
-                    status, parts = "reply", ["1", "2"] if case == two_replies else ["1"]
+                    assert set(version) == {"status", "messages"}
+                    assert version["status"] == "reply"
+                    assert all(set(message) == {"id", "text"} for message in version["messages"])
+                    parts = ["1", "2"] if case == two_replies else ["1"]
                     if number == 7:
                         assert version["messages"][0]["text"].endswith("<!--<script></script>")
                 message_ids = [prefix + part for part in parts]
                 expected_ids.update(message_ids)
-                assert version["status"] == status
                 assert [message["id"] for message in version["messages"]] == message_ids
                 page_messages.update(
                     (message["id"], message["text"]) for message in version["messages"]
