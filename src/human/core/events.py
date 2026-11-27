@@ -9,3 +9,7 @@ class EventType(StrEnum):
     LLM_BUDGET_SOFT = "llm.budget_soft"
     LLM_BUDGET_HARD = "llm.budget_hard"
     LLM_BUDGET_CLEARED = "llm.budget_cleared"
+    MODE_CHANGED = "life.mode_changed"
+    THOUGHT_GAVE_UP = "life.thought_gave_up"
+    CHAT_DECIDED = "life.chat_decided"
+    SEND_FAILED = "life.send_failed"

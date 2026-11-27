@@ -71,3 +71,7 @@ class CassetteMiss(LLMFailure):
 
 class CassetteUnfaithful(CassetteMiss):
     default_message = "这条录制的回复里有已脱敏的图片引用，无法保真回放。"
+
+
+class LifeProgressChanged(StartupRefused):
+    default_message = "另一个实例刚运行过，请重新启动。"
