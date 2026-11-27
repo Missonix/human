@@ -195,8 +195,9 @@ class ChatTransaction:
                 await cancel_open_batches(self)
                 await self.conn.execute(
                     """
-                    UPDATE public.thoughts SET result = jsonb_set(result, '{was_paused}', 'true')
-                    WHERE character_id = %s AND status = 'done' AND decision_id IS NULL
+                    UPDATE public.thoughts
+                    SET result = COALESCE(result, '{}'::jsonb) || '{"was_paused": true}'::jsonb
+                    WHERE character_id = %s AND status IN ('running', 'done') AND decision_id IS NULL
                     """,
                     (self.character_id,),
                 )
@@ -549,10 +550,14 @@ async def complete_thought(
 ) -> None:
     await tx.conn.execute(
         """
-        UPDATE public.thoughts SET status = 'done', result = %s, input_snapshot = %s,
-            finished_world_time = %s WHERE thought_id = %s AND status = 'running'
+        UPDATE public.thoughts SET status = 'done',
+            result = %s || jsonb_build_object(
+                'was_paused', %s OR COALESCE(result @> '{"was_paused": true}', false)
+            ),
+            input_snapshot = %s, finished_world_time = %s
+        WHERE thought_id = %s AND status = 'running'
         """,
-        (Jsonb({**result, "was_paused": tx.mode != "normal"}), Jsonb(snapshot), tx.now, intent.id),
+        (Jsonb(result), tx.mode != "normal", Jsonb(snapshot), tx.now, intent.id),
     )
     await tx.schedule(intent.conversation_id, "thought_done", str(intent.id))
     await tx.advance_progress()
@@ -581,14 +586,20 @@ async def fail_thought(
 
 async def reset_thoughts(tx: ChatTransaction) -> None:
     await tx.conn.execute(
-        "UPDATE public.thoughts SET status = 'queued' WHERE character_id = %s AND status = 'running'",
+        """
+        UPDATE public.thoughts SET status = 'queued', result = NULL
+        WHERE character_id = %s AND status = 'running'
+        """,
         (tx.character_id,),
     )
 
 
 async def defer_thought(tx: ChatTransaction, thought_id: UUID) -> None:
     await tx.conn.execute(
-        "UPDATE public.thoughts SET status = 'queued' WHERE thought_id = %s AND status = 'running'",
+        """
+        UPDATE public.thoughts SET status = 'queued', result = NULL
+        WHERE thought_id = %s AND status = 'running'
+        """,
         (thought_id,),
     )
     await tx.advance_progress()

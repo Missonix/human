@@ -339,12 +339,12 @@ async def test_first_turn_for_b_finishes_while_a_is_gated(sandbox_database: Conf
 
 
 class _GatedFirstTurn(FakeProvider):
-    def __init__(self, clock: Clock) -> None:
+    def __init__(self, clock: Clock, *, follow_up: str = "看到你补的消息了") -> None:
         super().__init__(
             clock,
             [
                 _reply("旧的未发送细节", detail="不能登记成她说过的话"),
-                _reply("看到你补的消息了"),
+                _reply(follow_up),
             ],
         )
         self.gate = clock.event()
@@ -381,6 +381,40 @@ async def test_new_unread_message_discards_an_inflight_thought(sandbox_database:
             ("read", 2),
             ("message", "看到你补的消息了"),
         ]
+        assert await chat.select("SELECT text FROM public.self_facts") == []
+
+
+async def test_pause_then_resume_discards_model_reply_still_in_flight(
+    sandbox_database: Config,
+) -> None:
+    async with _scenario(
+        sandbox_database,
+        provider_factory=lambda clock: _GatedFirstTurn(clock, follow_up="刚回来，现在有空啦"),
+    ) as chat:
+        provider = chat.provider
+        assert isinstance(provider, _GatedFirstTurn)
+        chat.inbound("有空吗", 1)
+        await chat.advance(60)
+        assert len(provider.requests) == 1
+
+        chat.runtime.submit(ModeChange("paused"))
+        await chat.advance()
+        assert await chat.select("SELECT mode FROM public.character_state") == [("paused",)]
+        chat.runtime.submit(ModeChange("normal"))
+        await chat.advance()
+        assert await chat.select("SELECT mode FROM public.character_state") == [("normal",)]
+        assert len(provider.requests) == 1
+
+        provider.gate.set()
+        await chat.advance(40)
+        assert _effects(await chat.history()) == [("read", 1), ("message", "刚回来，现在有空啦")]
+        assert len(provider.requests) == 2
+        assert await chat.select(
+            """
+            SELECT trigger_kind, status, decision_id IS NOT NULL
+            FROM public.thoughts ORDER BY thought_seq
+            """
+        ) == [("read", "discarded", False), ("rethink", "done", True)]
         assert await chat.select("SELECT text FROM public.self_facts") == []
 
 

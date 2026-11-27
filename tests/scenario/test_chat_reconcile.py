@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
+from uuid import UUID
 
 import pytest
 
@@ -8,6 +9,7 @@ from human.channels.base import Conversation, Receipt
 from human.channels.cli_sim import Activity, CliSim, SendStep
 from human.config import Config, DurationRange, RuntimeConfig
 from human.core.clock import SimClock
+from human.core.ids import new_id
 from human.llm.provider import FakeProvider, Response
 from human.mind.chat import ChatOutput, MessageDraft, NewDetail
 from human.runtime.life import Life, start_runtime, switch_mode
@@ -63,14 +65,16 @@ async def _received(life: Life, clock: SimClock, phone: CliSim) -> list[Activity
     return [activity for activity in task.result() if activity.kind == "message"]
 
 
+@pytest.mark.parametrize("echo", [True, False])
 async def test_uncertain_send_is_only_recorded_after_reconciliation(
     sandbox_database: Config,
+    echo: bool,
 ) -> None:
     reply = _reply(
         "我一般坐二楼靠窗", "我会带耳机", details=((1, "常坐二楼"), (1, "习惯靠窗"), (2, "带耳机"))
     )
     async with _scenario(
-        sandbox_database, reply, steps=[SendStep(outcome="uncertain")]
+        sandbox_database, reply, steps=[SendStep(outcome="uncertain")], echo=echo
     ) as scenario:
         life, clock, phone = scenario
         life.submit(Inbound("小顾", "你常去图书馆吗"))
@@ -94,7 +98,15 @@ async def test_uncertain_send_is_only_recorded_after_reconciliation(
         await clock.advance(timedelta(seconds=60))
         assert await _received(life, clock, phone) == received
         delivered = received[0]
+        assert (delivered.client_ref is not None) is echo
         receipt = Receipt(str(delivered.sim_seq), delivered.delivered_world_time)
+        async with connect(sandbox_database) as conn:
+            assert await (
+                await conn.execute(
+                    "SELECT status, channel_receipt FROM public.outbox WHERE outbox_id = %s",
+                    (outbox[0][0],),
+                )
+            ).fetchone() == ("sent", receipt.channel_receipt)
 
         async def reconfirm() -> None:
             async with life.store.transaction(clock, "重复确认测试") as tx:
@@ -181,3 +193,87 @@ async def test_reconciliation_requires_exact_or_bidirectionally_unique_match(
             ).fetchall()
         assert rows[0] == ("unverified", None)
         assert rows[1] == (("sent", str(received[0].sim_seq)) if echo else ("unverified", None))
+
+
+async def test_non_echo_reconciliation_refuses_two_deliveries_for_one_outbox(
+    sandbox_database: Config,
+) -> None:
+    async def duplicate_delivery(_: Receipt) -> None:
+        conversation = Conversation(life.store.character_id, "cli_sim", "jiang-haiyi", "小顾")
+        await phone.send(conversation, "好", new_id())
+
+    async with _scenario(
+        sandbox_database,
+        _reply("好"),
+        steps=[SendStep(outcome="uncertain", after_delivery=duplicate_delivery)],
+        echo=False,
+    ) as scenario:
+        life, clock, phone = scenario
+        life.submit(Inbound("小顾", "今天能来吗"))
+        await clock.advance(timedelta(minutes=2))
+
+        deliveries = await _received(life, clock, phone)
+        assert [(delivery.content, delivery.client_ref) for delivery in deliveries] == [
+            ("好", None),
+            ("好", None),
+        ]
+        async with connect(sandbox_database) as conn:
+            assert await (
+                await conn.execute("SELECT status FROM public.mailbox WHERE kind = 'reconcile'")
+            ).fetchall() == [("done",)]
+            assert await (
+                await conn.execute("SELECT status, channel_receipt FROM public.outbox")
+            ).fetchall() == [("unverified", None)]
+            assert not await (
+                await conn.execute(
+                    "SELECT content FROM public.messages WHERE direction = 'outbound'"
+                )
+            ).fetchall()
+
+
+async def test_second_uncertain_send_reconciles_from_its_own_start_time(
+    sandbox_database: Config,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _scenario(
+        sandbox_database,
+        _reply("我看到了", "我晚上有空"),
+        steps=[SendStep(), SendStep(outcome="uncertain")],
+        echo=False,
+    ) as scenario:
+        life, clock, phone = scenario
+        lookups: list[tuple[str, datetime, UUID]] = []
+        find_sent = phone.find_sent
+
+        async def record_lookup(
+            conversation: Conversation, text: str, after: datetime, client_ref: UUID
+        ) -> tuple[Receipt, ...]:
+            lookups.append((text, after, client_ref))
+            return await find_sent(conversation, text, after, client_ref)
+
+        monkeypatch.setattr(phone, "find_sent", record_lookup)
+        life.submit(Inbound("小顾", "今晚一起走吗"))
+        await clock.advance(timedelta(seconds=10))
+        async with connect(sandbox_database) as conn:
+            first, second = await (
+                await conn.execute(
+                    "SELECT outbox_id, send_started_world_time, status FROM public.outbox"
+                    " ORDER BY seq_in_batch"
+                )
+            ).fetchall()
+        assert (first[2], second[2]) == ("sent", "unverified")
+        assert first[1] < second[1]
+        assert not lookups
+
+        await clock.advance(timedelta(minutes=1))
+
+        deliveries = await _received(life, clock, phone)
+        assert [delivery.content for delivery in deliveries] == ["我看到了", "我晚上有空"]
+        assert lookups == [("我晚上有空", second[1], second[0])]
+        async with connect(sandbox_database) as conn:
+            assert await (
+                await conn.execute(
+                    "SELECT status, channel_receipt FROM public.outbox WHERE outbox_id = %s",
+                    (second[0],),
+                )
+            ).fetchone() == ("sent", str(deliveries[1].sim_seq))

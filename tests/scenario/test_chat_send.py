@@ -134,6 +134,46 @@ async def test_new_message_keeps_batch_that_has_already_started(sandbox_database
 
 
 @pytest.mark.asyncio
+async def test_pending_input_for_b_beats_due_reply_after_a_unblocks(sandbox_database):
+    config = sandbox_database
+    gates = []
+
+    def send_steps(clock):
+        gates.append(clock.event())
+        return (SendStep(gate=gates[0]),)
+
+    async with _running_chat(
+        config,
+        [_reply("甲回答"), _reply("乙旧回答"), _reply("乙新回答")],
+        thinking_seconds=0,
+        steps=send_steps,
+    ) as life:
+        life.submit(Inbound("甲", "你在吗", channel_seq=1))
+        await life.clock.advance(timedelta(seconds=1))
+        life.submit(Inbound("乙", "在忙什么", channel_seq=1))
+        await life.clock.advance(timedelta(seconds=4))
+        first, second = await _rows(
+            config,
+            "SELECT content, status, planned_world_time FROM public.outbox"
+            " ORDER BY planned_world_time",
+        )
+        assert first[:2] == ("甲回答", "sending")
+        assert second[:2] == ("乙旧回答", "planned")
+        assert second[2] < life.clock.now()
+
+        life.submit(Inbound("乙", "刚才问错了，你晚点有空吗", channel_seq=2))
+        gates[0].set()
+        await life.clock.advance(timedelta(seconds=20))
+
+        assert [row.content for row in await _sent(config, life, "甲")] == ["甲回答"]
+        assert [row.content for row in await _sent(config, life, "乙")] == ["乙新回答"]
+        assert await _rows(
+            config,
+            "SELECT status, send_started_world_time FROM public.outbox WHERE content = '乙旧回答'",
+        ) == [("cancelled", None)]
+
+
+@pytest.mark.asyncio
 async def test_later_batch_waits_behind_older_batch_still_typing(sandbox_database):
     config = sandbox_database
     long_message = "我晚一点还有个作业要交，等室友回来就一起出门吃饭。"

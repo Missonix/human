@@ -77,15 +77,15 @@ class Reconciliation:
 
 type Input = Inbound | Stop | TimeJump | ModeChange
 type Hook = Callable[[str], None]
-type Step = (
-    ThoughtInput
-    | Delivery
-    | ReadReceipt
-    | Reconciliation
-    | datetime
-    | Literal["done", "after_read"]
-    | None
-)
+type MailboxAction = ThoughtInput | Delivery | ReadReceipt | Reconciliation
+
+
+@dataclass(frozen=True, slots=True)
+class MailboxStep:
+    action: MailboxAction | None = None
+    after_commit_hook: Literal["after_read"] | None = None
+    idle: bool = False
+    next_due: datetime | None = None
 
 
 @dataclass
@@ -172,21 +172,24 @@ class Life:
                 return
             self._observe_finished_thoughts()
             step = await self._step()
-            if isinstance(step, ThoughtInput):
-                worker = self.clock.spawn(self._think(llm, step), name=f"think-{step.thought.id}")
+            action = step.action
+            if isinstance(action, ThoughtInput):
+                worker = self.clock.spawn(
+                    self._think(llm, action), name=f"think-{action.thought.id}"
+                )
                 self._thoughts.add(worker)
-            elif isinstance(step, Delivery):
-                await self._send(step)
-            elif isinstance(step, ReadReceipt):
-                await self._mark_read(step)
-            elif isinstance(step, Reconciliation):
-                await self._reconcile(step.entry_id)
-            elif step == "after_read":
-                self._check("after_read")
-            elif step != "done":
+            elif isinstance(action, Delivery):
+                await self._send(action)
+            elif isinstance(action, ReadReceipt):
+                await self._mark_read(action)
+            elif isinstance(action, Reconciliation):
+                await self._reconcile(action.entry_id)
+            if step.after_commit_hook is not None:
+                self._check(step.after_commit_hook)
+            if step.idle:
                 deadline = self.clock.now() + timedelta(seconds=idle)
-                if isinstance(step, datetime):
-                    deadline = min(deadline, step)
+                if step.next_due is not None:
+                    deadline = min(deadline, step.next_due)
                 try:
                     async with self.clock.timeout_at(deadline):
                         await self._wake.get()
@@ -216,35 +219,36 @@ class Life:
                 self._check("after_inbound")
         return False
 
-    async def _step(self) -> Step:
+    async def _step(self) -> MailboxStep:
         async with self.store.transaction(self.clock, "处理一件信箱事项") as tx:
             work = await next_work(tx)
             if work is None:
-                return None
+                return MailboxStep(idle=True)
             if work.due > tx.now:
-                return work.due
+                return MailboxStep(idle=True, next_due=work.due)
             if work.kind == "thought":
-                return await start_thought(tx, work.id)
+                return MailboxStep(action=await start_thought(tx, work.id))
             if work.kind == "outbox":
-                return await begin_send(tx, work.id) or "done"
+                return MailboxStep(action=await begin_send(tx, work.id))
 
             item = await tx.mail(work.id)
             if item.kind == "read":
-                return "after_read" if await read_inbound(tx, item) else "done"
+                read = await read_inbound(tx, item)
+                return MailboxStep(after_commit_hook="after_read" if read else None)
             if item.kind == "read_receipt":
                 room = await tx.room(item.conversation_id)
                 if int(item.ref) <= room.read_receipt:
                     await tx.finish_mail(item)
-                    return "done"
-                return ReadReceipt(item, room.channel)
+                    return MailboxStep()
+                return MailboxStep(action=ReadReceipt(item, room.channel))
             if item.kind == "reconcile":
-                return Reconciliation(UUID(item.ref))
+                return MailboxStep(action=Reconciliation(UUID(item.ref)))
             if item.kind == "thought_done":
                 await process_thought_done(tx, item, self.rng)
                 self._check("before_thought_done_commit")
             else:
                 await queue_retry(tx, item)
-            return "done"
+            return MailboxStep()
 
     async def _think(self, llm: LLM, inputs: ThoughtInput) -> None:
         intent = inputs.thought
