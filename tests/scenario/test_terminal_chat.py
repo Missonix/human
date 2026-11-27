@@ -29,7 +29,7 @@ cli.load_config = partial(load_config, read_dotenv=False, for_test=True)
 _SCRIPTED_CLI = (
     _CLI_BOOTSTRAP
     + """
-def scripted_provider(clock, rng):
+def scripted_provider(clock, rng, *, date_rules):
     return FakeProvider(clock, [
         Response('{"reply":"now","inner_thought":"打个招呼",'
                  '"messages":[{"key":"m1","text":"你好呀"}],"new_details":[]}', "stop"),
@@ -68,7 +68,7 @@ from human.channels.cli_sim import CliSim, SendStep
 async def stop_before_receipt(receipt):
     stop_at_marker(receipt.channel_receipt)
 
-def scripted_provider(clock, rng):
+def scripted_provider(clock, rng, *, date_rules):
     return FakeProvider(clock, [Response(
         '{"reply":"now","inner_thought":"就照实说",'
         '"messages":[{"key":"m1","text":"我今天去了图书馆"}],'
@@ -97,7 +97,7 @@ class StopAfterJump(TerminalInput):
         return line
 
 cli.TerminalInput = StopAfterJump
-cli.TerminalFakeProvider = lambda clock, rng: FakeProvider(clock, [])
+cli.TerminalFakeProvider = lambda clock, rng, *, date_rules: FakeProvider(clock, [])
 cli.app()
 """
 )
@@ -117,7 +117,7 @@ def observe_clock(config, clock, **kwargs):
     return CliSim(config, clock, **kwargs)
 
 cli.CliSim = observe_clock
-cli.TerminalFakeProvider = lambda clock, rng: FakeProvider(clock, [])
+cli.TerminalFakeProvider = lambda clock, rng, *, date_rules: FakeProvider(clock, [])
 cli.app()
 """
 )
@@ -125,7 +125,7 @@ cli.app()
 _RECOVERY_CLI = (
     _CLI_BOOTSTRAP
     + """
-cli.TerminalFakeProvider = lambda clock, rng: FakeProvider(clock, [])
+cli.TerminalFakeProvider = lambda clock, rng, *, date_rules: FakeProvider(clock, [])
 cli.app()
 """
 )

@@ -381,7 +381,7 @@ async def _chat(config: Config, name: str, *, fake: bool, speed: float) -> None:
         return sim
 
     def fake_factory(clock: Clock) -> Provider:
-        return TerminalFakeProvider(clock, rng)
+        return TerminalFakeProvider(clock, rng, date_rules=config.runtime.promise_dates)
 
     def show_activity() -> None:
         assert sim is not None

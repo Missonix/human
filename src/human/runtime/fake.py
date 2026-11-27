@@ -1,6 +1,7 @@
 """Deterministic chat responses for the sandbox terminal."""
 
 from collections.abc import Iterable
+from datetime import datetime
 from json import loads
 from re import MULTILINE, compile
 
@@ -8,6 +9,7 @@ from human.core.clock import Clock
 from human.core.rng import Rng
 from human.llm.provider import FakeProvider, FakeStep, Request, Response
 from human.mind.chat import ChatOutput, DuePromiseDecision, MessageDraft, PromiseDraft
+from human.promises.dates import PromiseDateRules, resolve
 
 _DUE_HANDLE = compile(r"^\[(P[1-9][0-9]*)\] 你之前答应过：", MULTILINE)
 _INBOUND_LINE = compile(r"^[0-9]+月[0-9]+日 [0-9:]+ 对方：(.*)$", MULTILINE)
@@ -20,9 +22,11 @@ class TerminalFakeProvider(FakeProvider):
         clock: Clock,
         rng: Rng,
         *,
+        date_rules: PromiseDateRules = PromiseDateRules(),
         script: Iterable[Response | BaseException | FakeStep] | None = None,
     ) -> None:
         super().__init__(clock, script if script is not None else ())
+        self._date_rules = date_rules
         self._scripted = script is not None
         self._random = rng.stream("terminal-fake-chat")
 
@@ -38,7 +42,7 @@ class TerminalFakeProvider(FakeProvider):
             ),
             "",
         )
-        output = _promise_turn(context)
+        output = _promise_turn(context, self._clock.now(), self._date_rules)
         if output is None:
             output = self._casual_turn()
         return Response(output.model_dump_json(), "stop")
@@ -57,7 +61,7 @@ class TerminalFakeProvider(FakeProvider):
         return ChatOutput(reply="now", inner_thought="想回两句", messages=messages)
 
 
-def _promise_turn(context: str) -> ChatOutput | None:
+def _promise_turn(context: str, now: datetime, rules: PromiseDateRules) -> ChatOutput | None:
     handles = _DUE_HANDLE.findall(context)
     if handles:
         first, *remaining = handles
@@ -82,9 +86,12 @@ def _promise_turn(context: str) -> ChatOutput | None:
         return None
     prefix = weekday[1] if weekday[1] in ("下周", "这周") else "周"
     when = prefix + weekday[2]
+    when_text = f"{when}晚上"
+    if resolve(when_text, now, rules) is None:
+        return None
     return ChatOutput(
         reply="now",
         inner_thought="记着周几问问面试",
         messages=[MessageDraft(key="m1", text=f"{when}我问你")],
-        promises=[PromiseDraft(topic="问面试结果", when_text=f"{when}晚上", message_key="m1")],
+        promises=[PromiseDraft(topic="问面试结果", when_text=when_text, message_key="m1")],
     )

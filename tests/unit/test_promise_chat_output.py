@@ -141,6 +141,24 @@ def test_validates_with_captured_time_rules_and_keeps_bound_messages_whole() -> 
         chat_output_for(_snapshot("P7", basis=late)).model_validate(turn)
 
 
+@pytest.mark.parametrize(
+    "markers",
+    [
+        {"promises": [{"topic": "面试", "when_text": "明天", "message_key": "m1"}]},
+        {"due_promises": [_ASK]},
+    ],
+)
+def test_blind_output_splits_long_messages_equally_with_promise_markers(
+    markers: dict[str, object],
+) -> None:
+    turn = {**_TURN, "messages": [{"key": "m1", "text": "哈" * 41}]}
+    plain = split_messages(ChatOutput.model_validate(turn))
+    marked = split_messages(ChatOutput.model_validate({**turn, **markers}))
+
+    assert marked == plain
+    assert [part.text for part in marked] == ["哈" * 40, "哈"]
+
+
 def test_due_prompt_goes_after_relationship_and_before_history() -> None:
     prompt = build_chat_prompt(
         _BASIS,
