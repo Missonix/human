@@ -183,15 +183,17 @@ def test_uses_longest_exact_reference_and_does_not_fold_url_case() -> None:
         r"\u002530",
         r"\u0025\u0033\u0030",
         r"\\u0061",
-        "&type=full",
+        "&y=2",
+        "&notit;",
         "&amp;type=full",
         r"\u0026type=full",
+        "/x",
         r"\/suffix",
-        ". ",
-        ", ",
-        ")。 ",
-        "%E4%B8%AD",
-        "%22",
+        ".5",
+        ",next",
+        r"\u002e%35",
+        "%2C&#110;ext",
+        "&#x30;",
     ],
 )
 def test_image_reference_prefix_does_not_redact_another_url(suffix: str) -> None:
@@ -207,6 +209,21 @@ def test_image_reference_prefix_does_not_redact_another_url(suffix: str) -> None
 @pytest.mark.parametrize(
     "suffix",
     [
+        "",
+        r"\n",
+        r"\t",
+        r"\r",
+        r"\\",
+        ")",
+        ")。 ",
+        ", please",
+        ", ",
+        ".",
+        ". ",
+        ";",
+        ">",
+        "]",
+        "!",
         "中文",
         '"',
         "'",
@@ -218,12 +235,18 @@ def test_image_reference_prefix_does_not_redact_another_url(suffix: str) -> None
         "&#x27;",
         "&apos;",
         "&#34;",
+        "&#000000034;",
+        "&amp;#x000000027;",
         r"\u0026quot;",
         r"\u4E2D",
+        "%E4%B8%AD",
+        "%22",
+        "%2C%20please",
+        "%2E",
     ],
 )
-def test_image_reference_is_redacted_before_chinese_or_quotes(suffix: str) -> None:
-    reference = "https://images.invalid/fetch?id=1"
+def test_image_reference_is_redacted_before_delimiters(suffix: str) -> None:
+    reference = f"https://images.invalid/fetch?rkey={_SIGNATURE}"
     request = _request(reference)
     assert (
         Response(f"{reference}{suffix}", "stop").stored_body(request)["choices"][0]["message"][

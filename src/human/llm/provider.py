@@ -13,11 +13,13 @@ from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from hashlib import sha256
+from html import unescape
+from html.entities import html5
 from logging import Filter, LogRecord, getLogger
 from pathlib import Path
-from re import IGNORECASE, escape
+from re import IGNORECASE, Match, escape
 from re import compile as compile_pattern
-from string import ascii_letters, digits
+from string import ascii_letters, digits, hexdigits
 from tempfile import NamedTemporaryFile
 from threading import Lock
 from typing import Any, Literal, NotRequired, Protocol, TypedDict, cast
@@ -55,20 +57,14 @@ _inline_image_start = compile_pattern(r"data:image\\*/", IGNORECASE)
 _image_field_limit = 32 * 1024
 _remote_reference_limit = 4096
 _image_entities = {"&": "amp;", "<": "lt;", ">": "gt;", '"': "quot;", "'": "#39;"}
-_url_characters = ascii_letters + digits + "-._~:/?#[]@!$&()*+,;="
-_url_unicode_escapes = "|".join(f"{ord(character):04x}" for character in _url_characters)
-# Quotes and angle brackets remain delimiters when HTML or JSON escapes them.
-_html_url_delimiter = (
-    r"(?:\\*&|\\+u0026)(?:amp;)?"
-    r"(?:quot;|apos;|#(?:0*(?:34|39)|[xX]0*(?:22|27));|lt;|gt;)"
+_url_alphanumeric = frozenset(ascii_letters + digits)
+_url_continuation = _url_alphanumeric.union("-_~/?#=&%+@:")
+_json_url_escape = compile_pattern(r"""\\+(?:u([0-9a-fA-F]{4})|([ntrbf"\\/%]))""")
+_json_url_whitespace = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f"}
+_html_entity_tail = compile_pattern(
+    r"(?:amp;)?(?:([a-zA-Z][a-zA-Z0-9]{0,31};)|#(?:0*([0-9]{1,7})|[xX]0*([0-9a-fA-F]{1,6}));)"
 )
-_url_hex_digit = r"(?:\\*[0-9a-fA-F]|\\+u00(?:3[0-9]|[46][1-6]))"
-_url_percent_escape = rf"(?:\\*%|\\+u0025){_url_hex_digit}{{2}}"
-_raw_url_character = f"[{escape(_url_characters)}]"
-_url_end = (
-    rf"(?!(?!{_html_url_delimiter})(?:{_raw_url_character}|{_url_percent_escape}|"
-    rf"\\+(?:u(?i:{_url_unicode_escapes})|(?!u[0-9a-fA-F]{{4}}){_raw_url_character})))"
-)
+_hex_digits = frozenset(hexdigits)
 
 
 class _TransportLogFilter(Filter):
@@ -176,6 +172,53 @@ def _reference_char_pattern(character: str) -> str:
     return "(?:" + "|".join(alternatives) + ")"
 
 
+def _json_character_at(value: str, start: int) -> tuple[str, int]:
+    if start == len(value):
+        return "", start
+    if value[start] == "\\" and (match := _json_url_escape.match(value, start)):
+        codepoint, character = match.groups()
+        if codepoint is not None:
+            return chr(int(codepoint, 16)), match.end()
+        return _json_url_whitespace.get(character, character), match.end()
+    return value[start], start + 1
+
+
+def _url_character_at(value: str, start: int) -> tuple[str, int]:
+    character, end = _json_character_at(value, start)
+    if character == "&" and (entity := _html_entity_tail.match(value, end)):
+        name, decimal, hexadecimal = entity.groups()
+        decoded = html5.get(name) if name else unescape(f"&#{decimal or 'x' + hexadecimal};")
+        if decoded:
+            return decoded[0], entity.end()
+    if character == "%":
+        # A single UTF-8 character can span up to four percent-encoded bytes.
+        encoded_bytes = bytearray()
+        position = end
+        for _ in range(4):
+            high, position = _json_character_at(value, position)
+            low, position = _json_character_at(value, position)
+            if high not in _hex_digits or low not in _hex_digits:
+                break
+            encoded_bytes.append(int(high + low, 16))
+            try:
+                return encoded_bytes.decode("utf-8"), position
+            except UnicodeDecodeError as error:
+                if error.reason != "unexpected end of data":
+                    break
+            separator, position = _json_character_at(value, position)
+            if separator != "%":
+                break
+    return character, end
+
+
+def _url_continues(value: str, end: int) -> bool:
+    character, position = _url_character_at(value, end)
+    if character in {".", ","}:
+        following, _ = _url_character_at(value, position)
+        return following in _url_alphanumeric
+    return character in _url_continuation
+
+
 def _without_image_text(value: str, references: Mapping[str, str]) -> str:
     # Structured image parts are digested separately. In free text, use tolerant
     # matching for sent HTTP(S) references up to 4096 characters. Longer remote
@@ -193,7 +236,11 @@ def _without_image_text(value: str, references: Mapping[str, str]) -> str:
         else:
             slash_escaped = reference.replace("/", r"\/")
             pattern = f"(?:{escape(reference)}|{escape(slash_escaped)})"
-        value = compile_pattern(pattern + _url_end).sub(summary, value)
+
+        def redact(match: Match[str], summary: str = summary) -> str:
+            return match.group() if _url_continues(match.string, match.end()) else summary
+
+        value = compile_pattern(pattern).sub(redact, value)
 
     # Bound fields containing inline data URLs even if a folded base64 run cannot
     # be consumed by the inline syntax matcher. Hash the entire original field.

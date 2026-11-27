@@ -186,7 +186,7 @@ async def test_gateway_diagnostics_replace_inline_and_sent_image_references(
         {"type": "image_url", "image_url": {"url": external}},
     ]
     request = replace(REQUEST, messages=[{"role": "user", "content": parts}])
-    message = f'Cannot process {url} or "{external}", please resubmit.'
+    message = f"Cannot process {url} or {external}, please resubmit."
     client = provider(
         httpx.MockTransport(lambda _: httpx.Response(status, json={"error": {"message": message}}))
     )
@@ -202,9 +202,9 @@ async def test_gateway_diagnostics_replace_inline_and_sent_image_references(
             "error": {
                 "message": (
                     f"Cannot process [image sha256={sha256(picture).hexdigest()[:12]} "
-                    f'bytes={len(picture)}] or "'
+                    f"bytes={len(picture)}] or "
                     f"[image reference_sha256={sha256(external.encode()).hexdigest()[:12]} "
-                    f'reference_bytes={len(external.encode())}]", please resubmit.'
+                    f"reference_bytes={len(external.encode())}], please resubmit."
                 ),
             },
         },
