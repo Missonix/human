@@ -13,3 +13,6 @@ class EventType(StrEnum):
     THOUGHT_GAVE_UP = "life.thought_gave_up"
     CHAT_DECIDED = "life.chat_decided"
     SEND_FAILED = "life.send_failed"
+    PROMISE_DATE_UNRESOLVED = "life.promise_date_unresolved"
+    PROMISE_DEDUPLICATED = "life.promise_deduplicated"
+    PROMISE_EXHAUSTED = "life.promise_exhausted"

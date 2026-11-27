@@ -130,6 +130,8 @@ cli.app()
 """
 )
 
+_FAKE_CLI = _CLI_BOOTSTRAP + "\ncli.app()\n"
+
 
 async def _start_cli(config, *args, launcher, launcher_args=()):
     return await asyncio.create_subprocess_exec(
@@ -186,6 +188,22 @@ async def test_chat_reads_from_a_pipe_and_shuts_down_at_eof(database_factory):
     assert output.count("姜海怡：已读") == 2, output
     assert "姜海怡：你好呀" in output
     assert "姜海怡：我刚吃完早饭" in output
+    print(output, end="")
+
+
+@pytest.mark.asyncio
+async def test_chat_pipe_delivers_a_thursday_follow_up(database_factory):
+    sandbox = await _monday_sandbox(database_factory)
+    output = await _invoke_cli(
+        sandbox.path,
+        *_CHAT_ARGS,
+        launcher=_FAKE_CLI,
+        inputs="周四我有个面试\n/time 2026-12-03 21:00\n".encode(),
+    )
+
+    assert "姜海怡：周四我问你" in output
+    assert output.count("姜海怡：面试咋样") == 1
+    assert (await _simulated_deliveries(sandbox.config))[-1].content == "面试咋样"
     print(output, end="")
 
 

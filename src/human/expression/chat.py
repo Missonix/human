@@ -15,10 +15,16 @@ class MessagePart:
 
 
 def split_messages(output: ChatOutput) -> list[MessagePart]:
-    detail_keys = {detail.message_key for detail in output.new_details}
+    bound_keys = {detail.message_key for detail in output.new_details}
+    bound_keys.update(promise.message_key for promise in output.promises)
+    bound_keys.update(
+        question.message_key
+        for question in output.due_promises
+        if question.asked and question.message_key is not None
+    )
     parts = []
     for message in output.messages:
-        if message.key in detail_keys:
+        if message.key in bound_keys:
             parts.append(MessagePart(message.key, message.text))
             continue
         remaining = message.text
