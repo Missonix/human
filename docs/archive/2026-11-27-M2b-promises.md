@@ -1,10 +1,12 @@
 # 任务说明：M2b 答应（"周四我问你"）
 
+> 已归档（2026-11-27）：M2b 已合并。仍然有效的结论已写进架构 4.6 末尾的"落地后的约定"和 `.codex/AGENTS.md`。本文件只保留来龙去脉，不再作为现行规格。
+
 - **执行**：Codex gpt-6.2-sol（Ultra）。**评审**：gpt-6.2 Astra。**验收**：Claude。
 - **分支**：`m2b-promises`，从已合入 M2a 的 main 拉出。只在这个分支上提交。
 - **依据**：
-  - [一期开发计划](../2026-11-26-phase1-plan.md)：M2 验收表、第 3 节"履约"那一行；
-  - [技术架构](../../architecture/overview.md) 2.6、4.6；
+  - [一期开发计划](../plans/2026-11-26-phase1-plan.md)：M2 验收表、第 3 节"履约"那一行；
+  - [技术架构](../architecture/overview.md) 2.6、4.6；
   - M2a 的代码：`src/human/store/chat_outbox.py`、`src/human/store/chat.py`、`src/human/runtime/life.py`、`src/human/mind/chat.py`；
   - `.codex/AGENTS.md` 的"开发约定"。
 - **定稿过程**：派发前，gpt-6.2 Astra 审了两轮，提出的必须改全部写进了本文。只有"被打断"一处没照它最初的建议做，原因写在 3.6 末尾。

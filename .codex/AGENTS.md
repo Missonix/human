@@ -71,4 +71,5 @@ Claude 定期组织文档巡检。执行治理任务时，以当前代码为准�
   - `src/human/store/llm_ledger.py`
   - `src/human/runtime/`
   - `src/human/store/chat.py`、`src/human/store/chat_outbox.py`
+  - `src/human/promises/`
 - **迁移**：已执行的迁移文件不得修改；新迁移用更大的编号。
