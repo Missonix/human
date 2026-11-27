@@ -89,7 +89,9 @@ async def database_factory(
     active_database_tests: None,
 ) -> AsyncIterator[DatabaseFactory]:
     created: list[Config] = []
-    copyfile(Path(__file__).resolve().parents[1] / "config/llm.toml", tmp_path / "llm.toml")
+    config_dir = Path(__file__).resolve().parents[1] / "config"
+    for filename in ("llm.toml", "runtime.toml"):
+        copyfile(config_dir / filename, tmp_path / filename)
 
     async def create(
         environment: Environment = Environment.SANDBOX,

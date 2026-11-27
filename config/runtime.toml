@@ -1,0 +1,24 @@
+# 北京时间，weekdays 从周一（0）到周日（6）。
+sleep_at = "23:00"
+wake_at = "08:00"
+class_glance_seconds = { minimum = 1200, maximum = 1800 }
+free_glance_seconds = { minimum = 60, maximum = 300 }
+read_quiet_seconds = 60
+thinking_seconds = { minimum = 10, maximum = 60 }
+typing_jitter_seconds = 0.5
+rethink_seconds = 600
+read_receipt_retry_seconds = 60
+reconcile_seconds = 60
+send_timeout_seconds = 10
+real_idle_seconds = 30
+sim_idle_seconds = 3600
+
+[[classes]]
+weekdays = [0, 1, 2, 3, 4]
+start = "10:20"
+end = "11:55"
+
+[[classes]]
+weekdays = [0, 1, 2, 3, 4]
+start = "14:00"
+end = "15:35"

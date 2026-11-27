@@ -65,6 +65,7 @@ def test_password_is_only_available_explicitly(
     monkeypatch.setenv("HUMAN_DB_PASSWORD_SANDBOX", secret)
     path = tmp_path / "config.toml"
     copyfile("config/llm.toml", tmp_path / "llm.toml")
+    copyfile("config/runtime.toml", tmp_path / "runtime.toml")
     path.write_text(
         _TEMPLATE.format(
             environment="sandbox", clock="sim", clock_fields="", database_fields="", extra=""
