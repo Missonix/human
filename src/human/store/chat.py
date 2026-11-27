@@ -19,7 +19,7 @@ from human.core.clock import Clock
 from human.core.events import EventType
 from human.core.ids import new_id, new_trace_id
 from human.mind.chat import ChatLine
-from human.runtime.schedule import next_read_time
+from human.runtime.schedule import awake_at_or_after, next_read_time
 from human.store.db import connect
 from human.store.events import append_event
 
@@ -175,10 +175,10 @@ class ChatTransaction:
         )
         await self.advance_progress()
 
-    async def defer_mail(self, item: Mail, seconds: float) -> None:
+    async def defer_mail(self, item: Mail, until: datetime) -> None:
         await self.conn.execute(
             "UPDATE public.mailbox SET due_world_time = %s WHERE mailbox_id = %s",
-            (self.now + timedelta(seconds=seconds), item.id),
+            (until, item.id),
         )
         await self.advance_progress()
 
@@ -436,6 +436,10 @@ async def _queue_thought(
 
 
 async def read_inbound(tx: ChatTransaction, item: Mail) -> bool:
+    awake_at = awake_at_or_after(tx.now, tx.config.runtime)
+    if awake_at > tx.now:
+        await tx.defer_mail(item, awake_at)
+        return False
     room = await tx.room(item.conversation_id)
     row = await (
         await tx.conn.execute(
@@ -473,7 +477,9 @@ async def deliver_read_receipt(tx: ChatTransaction, item: Mail, *, ok: bool) -> 
         )
         await tx.finish_mail(item)
     else:
-        await tx.defer_mail(item, tx.config.runtime.read_receipt_retry_seconds)
+        await tx.defer_mail(
+            item, tx.now + timedelta(seconds=tx.config.runtime.read_receipt_retry_seconds)
+        )
 
 
 async def load_thought(tx: ChatTransaction, thought_id: UUID) -> Thought:

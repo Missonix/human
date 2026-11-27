@@ -27,6 +27,16 @@ def activity_at(now: datetime, settings: RuntimeConfig) -> Activity:
     return "空闲"
 
 
+def awake_at_or_after(at: datetime, settings: RuntimeConfig) -> datetime:
+    beijing = at.astimezone(TZ)
+    if activity_at(beijing, settings) != "睡觉":
+        return beijing
+    wake_day = beijing.date()
+    if beijing.time() >= settings.wake_at:
+        wake_day += timedelta(days=1)
+    return datetime.combine(wake_day, settings.wake_at, tzinfo=TZ)
+
+
 def next_read_time(
     now: datetime, last_inbound_at: datetime, settings: RuntimeConfig, rng: Random
 ) -> datetime:
@@ -40,10 +50,4 @@ def next_read_time(
         )
         glance_at = now + timedelta(seconds=rng.uniform(interval.minimum, interval.maximum))
     quiet_until = last_inbound_at + timedelta(seconds=settings.read_quiet_seconds)
-    due = max(glance_at, quiet_until).astimezone(TZ)
-    if activity_at(due, settings) == "睡觉":
-        wake_day = due.date()
-        if due.time() >= settings.wake_at:
-            wake_day += timedelta(days=1)
-        return datetime.combine(wake_day, settings.wake_at, tzinfo=TZ)
-    return due
+    return awake_at_or_after(max(glance_at, quiet_until), settings)
