@@ -88,6 +88,10 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
     out = tmp_path / "blind"
     await blind.run_blind(config, MODELS, out, provider=provider)
 
+    assert {
+        (request.reasoning_effort, request.temperature, request.max_tokens)
+        for request in provider.requests
+    } == {("none", None, 1024)}
     requests_seen = iter(provider.requests)
     for script_id, script in scripts.items():
         for index, model in enumerate(MODELS, 1):
@@ -204,3 +208,54 @@ async def test_blind_refuses_a_concurrently_reserved_output_before_opening_model
         with pytest.raises(ConfigError, match="正在使用此目录"):
             await blind.run_blind(config, MODELS, out)
     assert not list(out.iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "changed_model", "changed_value", "reference_value"),
+    [
+        ("reasoning_effort", "glm-5.3-flash", "low", "none"),
+        ("temperature", "glm-5.3-flash", "0.6", "未设置"),
+        ("max_tokens", "deepseek-v4-flash", "512", "1024"),
+    ],
+)
+async def test_blind_rejects_different_effective_parameters_before_opening_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    changed_model: str,
+    changed_value: str,
+    reference_value: str,
+) -> None:
+    config = load_config(Path("config/rehearsal.toml"), read_dotenv=False)
+    llm = config.llm
+    route = llm.routes["chat"]
+    if field == "reasoning_effort":
+        assert route.fallback is not None
+        fallback = route.fallback.model_copy(update={"reasoning_effort": changed_value})
+        route = route.model_copy(update={"fallback": fallback})
+    elif field == "temperature":
+        route = route.model_copy(update={"temperature": {"glm": float(changed_value)}})
+    else:
+        spec = llm.models[changed_model].model_copy(
+            update={"max_output_tokens": int(changed_value)}
+        )
+        llm = llm.model_copy(update={"models": {**llm.models, changed_model: spec}})
+    config = config.model_copy(
+        update={"llm": llm.model_copy(update={"routes": {**llm.routes, "chat": route}})}
+    )
+
+    async def unexpected_open(*args, **kwargs) -> None:
+        pytest.fail("盲评在候选模型参数不一致时仍打开了 LLM")
+
+    monkeypatch.setattr(blind, "_VAR_ROOT", tmp_path)
+    monkeypatch.setattr(blind.LLM, "open", unexpected_open)
+    out = tmp_path / "blind"
+    with pytest.raises(ConfigError, match="实际参数不一致") as failure:
+        await blind.run_blind(config, MODELS, out)
+    differences = str(failure.value).splitlines()
+    changed = next(line for line in differences if line.startswith(f"{changed_model}  "))
+    reference = next(line for line in differences if line.startswith("deepseek-v4.1-flash  "))
+    assert f"{field}={changed_value}" in changed
+    assert f"{field}={reference_value}" in reference
+    assert not out.exists()

@@ -95,6 +95,37 @@ def _load_scripts() -> dict[str, _Script]:
         raise ConfigError("无法读入盲评脚本，请检查内容和时间格式。") from None
 
 
+def _validate_probe_parameters(config: Config, models: Sequence[str]) -> None:
+    route = config.llm.routes.get("chat")
+    if route is None:
+        raise ConfigError("盲评需要 llm.toml 里的 chat 路由。")
+
+    # Explicit model overrides in LLM.probe use the fallback effort when its name matches.
+    fallback = route.fallback
+    parameters = {}
+    for model in models:
+        spec = config.llm.models[model]
+        effort = (
+            fallback.reasoning_effort
+            if fallback is not None and model == fallback.model
+            else route.reasoning_effort
+        )
+        parameters[model] = (
+            effort,
+            route.temperature.get(spec.vendor),
+            min(route.max_tokens, spec.max_output_tokens),
+        )
+
+    if len(set(parameters.values())) > 1:
+        details = "\n".join(
+            f"{model}  reasoning_effort={effort}  "
+            f"temperature={temperature if temperature is not None else '未设置'}  "
+            f"max_tokens={max_tokens}"
+            for model, (effort, temperature, max_tokens) in parameters.items()
+        )
+        raise ConfigError(f"盲评候选模型实际参数不一致，请检查 llm.toml。\n{details}")
+
+
 async def _probe_script(llm: LLM, config: Config, script: _Script, model: str) -> list[_Round]:
     history: list[ChatLine] = []
     rounds: list[_Round] = []
@@ -255,6 +286,7 @@ async def run_blind(
         raise ConfigError("请为盲评指定四个不同的候选模型。")
     if any(model not in config.llm.models for model in models):
         raise ConfigError("盲评指定了未知的模型，请检查 llm.toml。")
+    _validate_probe_parameters(config, models)
     out = out.resolve()
     if not out.is_relative_to(_VAR_ROOT.resolve()):
         raise ConfigError("盲评材料须写到仓库的 var/ 目录下。")
