@@ -3,22 +3,33 @@
 import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
+from math import isfinite
 from pathlib import Path
-from typing import Annotated, cast
+from re import fullmatch
+from time import monotonic
+from typing import Annotated, Literal, cast
 
 import typer
 from psycopg import AsyncConnection, Error
 from psycopg.rows import TupleRow
 
 from human import startup
+from human.channels.cli_sim import Activity, CliSim
+from human.channels.cli_sim.terminal import TerminalInput
 from human.config import Config, load_config
 from human.core.clock import TZ, Clock, RealClock, SimClock
 from human.core.environment import ClockMode, Environment
 from human.core.errors import ConfigError, DatabaseNotInitialized, HumanError, StartupRefused
 from human.core.events import EventType
+from human.core.rng import Rng
 from human.llm import diagnostics
+from human.llm.provider import Provider
 from human.llm.service import open_ledger
+from human.runtime.blind import run_blind
+from human.runtime.fake import TerminalFakeProvider
+from human.runtime.life import Life, ModeChange, TimeJump, start_runtime, switch_mode
+from human.store.chat import Inbound, Mode
 from human.store.events import append_event
 from human.store.migrate import migrate, migration_status
 from human.store.provision import clean_test_databases, create_database
@@ -279,3 +290,171 @@ def llm_purge(ctx: typer.Context, config: ConfigOption = None) -> None:
     with _command_errors():
         count = asyncio.run(_purge_payloads(_config(ctx, config)))
         typer.echo(f"已删除 {count} 条过期请求和回复。")
+
+
+@app.command()
+def mode(
+    ctx: typer.Context, mode: Literal["normal", "paused"], config: ConfigOption = None
+) -> None:
+    """在对应环境切换私聊模式。"""
+    with _command_errors():
+        asyncio.run(switch_mode(_config(ctx, config), mode))
+        typer.echo(f"她的模式：{_MODE_NAMES[mode]}")
+
+
+async def _run_life(config: Config) -> None:
+    life = await start_runtime(config)
+    try:
+        await life.handle.join()
+    finally:
+        await life.stop()
+
+
+@app.command()
+def run(ctx: typer.Context, config: ConfigOption = None) -> None:
+    """用真实时钟常驻运行私聊生命进程。"""
+    with _command_errors():
+        settings = _config(ctx, config)
+        if settings.clock.mode != ClockMode.REAL:
+            raise ConfigError("常驻运行需要真实时钟。沙盒请用 humanctl chat。")
+        asyncio.run(_run_life(settings))
+
+
+def _time_target(current: datetime, command: str) -> datetime:
+    relative = fullmatch(r"\+(\d+)([mhd])", command)
+    try:
+        if relative:
+            amount, unit = relative.groups()
+            seconds = {"m": 60, "h": 3600, "d": 86400}[unit]
+            target = current + timedelta(seconds=int(amount) * seconds)
+        else:
+            target = datetime.strptime(command, "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+    except (OverflowError, ValueError):
+        raise ConfigError(
+            "请用 /time +30m、/time +3h、/time +2d 或 /time YYYY-MM-DD HH:MM。"
+        ) from None
+    if target < current:
+        raise ConfigError("目标时刻不能早于当前时间。")
+    return target
+
+
+async def _terminal_line(life: Life, name: str, line: str) -> bool:
+    if line == "/quit":
+        return False
+    if line.startswith("/mode"):
+        arg = line.removeprefix("/mode").strip()
+        if arg not in ("normal", "paused"):
+            raise ConfigError("请用 /mode normal 或 /mode paused。")
+        life.submit(ModeChange(cast(Mode, arg)))
+    elif line.startswith("/time"):
+        if not isinstance(life.clock, SimClock):
+            raise ConfigError("/time 只在沙盒里可用。")
+        target = _time_target(life.clock.now(), line.removeprefix("/time").strip())
+        life.submit(TimeJump(target))
+        await life.clock.advance_to(target)
+    elif line.startswith("/"):
+        raise ConfigError("可用命令：/time、/mode、/quit。")
+    elif line:
+        life.submit(Inbound(name, line, self_account=life.store.config.character))
+    return True
+
+
+def _show_chat_activity(activity: Activity) -> None:
+    when = activity.delivered_world_time.astimezone(TZ)
+    content = (
+        f"已读（至第 {activity.up_to_seq} 条）" if activity.kind == "read" else activity.content
+    )
+    typer.echo(f"[{when:%m-%d %H:%M}] 姜海怡：{content}")
+
+
+async def _chat(config: Config, name: str, *, fake: bool, speed: float) -> None:
+    rng = Rng(config.random.seed)
+    terminal = TerminalInput()
+    sim: CliSim | None = None
+
+    def channel_factory(clock: Clock) -> CliSim:
+        nonlocal sim
+        sim = CliSim(config, clock)
+        return sim
+
+    def fake_factory(clock: Clock) -> Provider:
+        return TerminalFakeProvider(clock, rng)
+
+    def show_activity() -> None:
+        assert sim is not None
+        for activity in sim.drain_activity():
+            if activity.channel_conversation_key == name:
+                _show_chat_activity(activity)
+
+    try:
+        life = await start_runtime(
+            config,
+            channel_factory=channel_factory,
+            provider_factory=fake_factory if fake else None,
+        )
+        try:
+            while not life.handle.done():
+                started = monotonic()
+                try:
+                    line = await terminal.next_line(0.25)
+                except TimeoutError:
+                    line = ""
+                if line is None:
+                    break
+                try:
+                    if not await _terminal_line(life, name, line.strip()):
+                        break
+                except ConfigError as error:
+                    typer.echo(str(error), err=True)
+                if isinstance(life.clock, SimClock):
+                    elapsed = timedelta(seconds=(monotonic() - started) * speed)
+                    await life.clock.advance(elapsed)
+                show_activity()
+        finally:
+            try:
+                await life.stop()
+            finally:
+                show_activity()
+    finally:
+        terminal.close()
+
+
+@app.command()
+def chat(
+    ctx: typer.Context,
+    name: Annotated[str, typer.Option("--as", help="你在私聊里用的名字")],
+    fake: Annotated[bool, typer.Option("--fake")] = False,
+    speed: Annotated[float, typer.Option()] = 60,
+    config: ConfigOption = None,
+) -> None:
+    """在终端与她私聊，支持从管道读取。"""
+    with _command_errors():
+        settings = _config(ctx, config)
+        if not name.strip() or not isfinite(speed) or speed <= 0:
+            raise ConfigError("聊天名称须非空，模拟速度须为有限正数。")
+        asyncio.run(
+            _chat(
+                settings,
+                name.strip(),
+                fake=fake or settings.clock.mode == ClockMode.SIM,
+                speed=speed,
+            )
+        )
+
+
+@app.command()
+def blind(
+    ctx: typer.Context,
+    models: Annotated[str, typer.Option(help="四个候选模型，以逗号分隔")],
+    out: Annotated[Path, typer.Option(file_okay=False)],
+    allow_spend: Annotated[bool, typer.Option("--allow-spend")] = False,
+    config: ConfigOption = None,
+) -> None:
+    """生成跨天私聊的盲评稿、答案和统计。"""
+    with _command_errors():
+        if not allow_spend:
+            raise ConfigError("此命令会产生模型费用，请显式提供 --allow-spend。")
+        asyncio.run(
+            run_blind(_config(ctx, config), [name.strip() for name in models.split(",")], out)
+        )
+        typer.echo(f"已生成盲评材料：{out}")

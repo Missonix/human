@@ -31,6 +31,18 @@ uv run humanctl --config config/rehearsal.toml llm purge
 
 `ping` 发出一次请求。`bench` 使用 `--prefix-file` 和 `--prefix-chars` 指定共同前缀，最多发出 100 次请求，并发最多 3，需显式提供 `--allow-spend`。两条命令都需要真实时钟。`purge` 删除已到保留期限的请求和回复。用量账本保留。
 
+## 私聊
+
+沙盒默认使用假模型，模拟时间以 60 倍速运行。新库默认暂停，进入终端后用 `/mode normal` 开始聊天。每行是一条消息，也可以从管道输入。
+
+```sh
+uv run humanctl chat --config config/sandbox.toml --as 小周
+```
+
+`/time +30m`、`/time +3h`、`/time +2d` 和 `/time 2026-11-30 20:00` 可在沙盒快进。用 `/quit` 或 EOF 退出。排练库的 `humanctl run --config config/rehearsal.toml` 使用真实时钟和真模型。独立的 `humanctl mode normal|paused` 可切换对应环境的模式。
+
+排练库的 `humanctl blind` 需要四个候选模型、`var/` 下的输出目录，以及允许付费的 `--allow-spend`。它生成盲评稿、版本答案和用量统计。
+
 ## 目录
 
 - `config/` 存放四个环境的配置。
