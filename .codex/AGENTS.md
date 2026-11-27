@@ -59,7 +59,8 @@ Claude 定期组织文档巡检。执行治理任务时，以当前代码为准�
   - 测试只碰 `human_test_` 开头的库和账号；
   - 不连 QQ；
   - 不调真模型（`live` 层除外）；
-  - 不读 `.env`。
+  - 不读 `.env`；
+  - `make test` 要用数据库管理员密码。当前进程拿不到时，只跑 `make test-fast`，在汇报里写明"`make test` 交 Claude 跑"。不要用 `docker exec ... printenv`、读 `.env` 或任何别的办法去取密码。
 - **真实调用模型要花钱**：只在任务说明明确允许时跑 `make test-live`、`humanctl llm ping` 和 `bench`，并遵守其中的次数上限。
 - **高风险目录**：改动以下路径的代码，要交 Astra 独立审查：
   - `src/human/core/clock.py`
