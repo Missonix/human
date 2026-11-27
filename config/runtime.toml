@@ -12,6 +12,20 @@ reconcile_seconds = 60
 send_timeout_seconds = 10
 real_idle_seconds = 30
 sim_idle_seconds = 3600
+promise_max_chances = 3
+promise_max_interrupts = 3
+promise_retry_minutes = 30
+promise_interrupt_minutes = 10
+
+[promise_dates]
+today_offset_minutes = 60
+# 各时段配置为距北京时间当天零点的分钟数。
+morning_minute_of_day = 540
+late_morning_minute_of_day = 600
+noon_minute_of_day = 720
+afternoon_minute_of_day = 900
+evening_minute_of_day = 1200
+default_minute_of_day = 1200
 
 [[classes]]
 weekdays = [0, 1, 2, 3, 4]
