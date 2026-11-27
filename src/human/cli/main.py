@@ -315,8 +315,10 @@ def run(ctx: typer.Context, config: ConfigOption = None) -> None:
     """用真实时钟常驻运行私聊生命进程。"""
     with _command_errors():
         settings = _config(ctx, config)
-        if settings.clock.mode != ClockMode.REAL:
-            raise ConfigError("常驻运行需要真实时钟。沙盒请用 humanctl chat。")
+        if settings.environment != Environment.REHEARSAL:
+            raise ConfigError(
+                "模拟渠道的 run 只接受排练环境，请用 --config config/rehearsal.toml。"
+            )
         asyncio.run(_run_life(settings))
 
 
@@ -430,6 +432,10 @@ def chat(
     """在终端与她私聊，支持从管道读取。"""
     with _command_errors():
         settings = _config(ctx, config)
+        if settings.environment not in (Environment.SANDBOX, Environment.REHEARSAL):
+            raise ConfigError(
+                "chat 只接受沙盒和排练环境，请用 config/sandbox.toml 或 config/rehearsal.toml。"
+            )
         if not name.strip() or not isfinite(speed) or speed <= 0:
             raise ConfigError("聊天名称须非空，模拟速度须为有限正数。")
         asyncio.run(

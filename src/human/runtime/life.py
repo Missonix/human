@@ -11,7 +11,7 @@ from human.channels.base import Channel, Conversation, SendFailed, SendUncertain
 from human.channels.cli_sim import CliSim
 from human.config import Config
 from human.core.clock import Clock, ClockQueue, RealClock, SimClock, TaskCancelled, TaskHandle
-from human.core.environment import ClockMode
+from human.core.environment import ClockMode, Environment
 from human.core.errors import ConfigError, LifeProgressChanged, LLMFailure
 from human.core.rng import Rng
 from human.llm.provider import Provider
@@ -361,6 +361,10 @@ async def start_runtime(
     channel_factory: Callable[[Clock], Channel] | None = None,
     hook: Hook | None = None,
 ) -> Life:
+    if config.environment not in (Environment.SANDBOX, Environment.REHEARSAL):
+        raise ConfigError(
+            "模拟私聊只接受沙盒和排练环境，请用 config/sandbox.toml 或 config/rehearsal.toml。"
+        )
     character_id, progress = await read_character(config)
     clock: Clock
     if config.clock.mode == ClockMode.SIM:

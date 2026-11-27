@@ -1,11 +1,66 @@
 from datetime import datetime, timedelta
+from functools import partial
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
 from human.cli import main as cli
+from human.config import Config, load_config
 from human.core.clock import TZ
 from human.core.errors import ConfigError
+from human.runtime import life
+
+
+@pytest.mark.parametrize(
+    ("environment", "command"),
+    [
+        ("production", "chat"),
+        ("qq_acceptance", "chat"),
+        ("production", "run"),
+        ("qq_acceptance", "run"),
+        ("sandbox", "run"),
+    ],
+)
+def test_simulated_channel_cli_refuses_disallowed_environments_before_opening(
+    monkeypatch: pytest.MonkeyPatch,
+    environment: str,
+    command: str,
+) -> None:
+    async def unexpected_runtime(*args: object, **kwargs: object) -> None:
+        pytest.fail("不允许的环境不能打开运行时或写数据库")
+
+    def unexpected_terminal() -> None:
+        pytest.fail("不允许的环境不能打开聊天终端")
+
+    monkeypatch.setattr(cli, "load_config", partial(load_config, read_dotenv=False))
+    monkeypatch.setattr(cli, "start_runtime", unexpected_runtime)
+    monkeypatch.setattr(cli, "TerminalInput", unexpected_terminal)
+    args = ["--config", f"config/{environment}.toml", command]
+    if command == "chat":
+        args += ["--as", "小周", "--fake"]
+
+    result = CliRunner().invoke(cli.app, args)
+
+    assert result.exit_code == 1, result.output
+    if command == "chat":
+        assert "config/sandbox.toml" in result.output
+    assert "config/rehearsal.toml" in result.output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("environment", ["production", "qq_acceptance"])
+async def test_runtime_refuses_simulation_before_reading_database(
+    monkeypatch: pytest.MonkeyPatch, environment: str
+) -> None:
+    config = load_config(Path(f"config/{environment}.toml"), read_dotenv=False)
+
+    async def unexpected_database_read(config: Config) -> None:
+        pytest.fail("不允许的环境不能打开数据库")
+
+    monkeypatch.setattr(life, "read_character", unexpected_database_read)
+    with pytest.raises(ConfigError, match=r"config/sandbox\.toml.*config/rehearsal\.toml"):
+        await life.start_runtime(config)
 
 
 def test_blind_demands_explicit_spend_before_opening_config(
