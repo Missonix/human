@@ -25,9 +25,9 @@ from human.store.chat import (
     Mode,
     ThoughtInput,
     complete_thought,
-    defer_thought,
     deliver_read_receipt,
     fail_thought,
+    may_dispatch_thought,
     next_work,
     queue_retry,
     read_character,
@@ -301,11 +301,8 @@ class Life:
         self._wake.put(None)
 
     async def _thought_may_call(self, thought_id: UUID) -> bool:
-        async with self.store.transaction(self.clock, "核对思考派发模式") as tx:
-            if tx.mode == "normal":
-                return True
-            await defer_thought(tx, thought_id)
-            return False
+        async with self.store.transaction(self.clock, "核对思考派发") as tx:
+            return await may_dispatch_thought(tx, thought_id)
 
     def _send_deadline(self) -> datetime:
         seconds = self.store.config.runtime.send_timeout_seconds

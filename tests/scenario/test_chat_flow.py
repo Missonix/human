@@ -435,7 +435,7 @@ async def test_sleeping_character_waits_until_morning_to_read(sandbox_database: 
 
 class _SaturatedThoughtProvider(FakeProvider):
     def __init__(self, clock: Clock) -> None:
-        super().__init__(clock, [_reply("暂停前想好的话")] * 3 + [_reply("恢复后新想的话")] * 4)
+        super().__init__(clock, [_reply("暂停前想好的话")] * 3 + [_reply("恢复后新想的话")] * 5)
         self.gate = clock.event()
 
     async def complete(self, request: Request) -> Response:
@@ -445,7 +445,7 @@ class _SaturatedThoughtProvider(FakeProvider):
         return response
 
 
-async def test_pause_defers_waiting_thought_and_invalidates_results_returned_during_pause(
+async def test_pause_discards_waiting_thought_and_invalidates_results_returned_during_pause(
     sandbox_database: Config,
 ) -> None:
     async with _scenario(sandbox_database, provider_factory=_SaturatedThoughtProvider) as chat:
@@ -464,7 +464,7 @@ async def test_pause_defers_waiting_thought_and_invalidates_results_returned_dur
         assert len(provider.requests) == 3
         assert await chat.select(
             "SELECT status, count(*) FROM public.thoughts GROUP BY status ORDER BY status"
-        ) == [("done", 3), ("queued", 1)]
+        ) == [("discarded", 1), ("done", 3)]
 
         chat.runtime.submit(ModeChange("normal"))
         await chat.advance(30)
@@ -476,7 +476,92 @@ async def test_pause_defers_waiting_thought_and_invalidates_results_returned_dur
             ]
         assert await chat.select(
             "SELECT count(*) FROM public.thoughts WHERE status = 'discarded'"
-        ) == [(3,)]
+        ) == [(4,)]
+
+
+@pytest.mark.parametrize("new_message_during_pause", [False, True])
+async def test_paused_waiter_skips_model_after_resuming(
+    sandbox_database: Config, new_message_during_pause: bool
+) -> None:
+    async with _scenario(sandbox_database, provider_factory=_SaturatedThoughtProvider) as chat:
+        provider = chat.provider
+        assert isinstance(provider, _SaturatedThoughtProvider)
+        for peer in ("阿甲", "阿乙", "阿丙"):
+            chat.inbound("在忙吗", 1, peer=peer)
+        await chat.advance(60)
+        assert len(provider.requests) == 3
+
+        fourth = "阿丁"
+        chat.inbound("忙完说一声", 1, peer=fourth)
+        await chat.advance(60)
+        thoughts = """
+            SELECT t.trigger_kind, t.based_on_version, t.status,
+                   EXISTS (SELECT 1 FROM public.llm_calls l WHERE l.trace_id = t.trace_id)
+            FROM public.thoughts t JOIN public.conversations c USING (conversation_id)
+            WHERE c.channel_conversation_key = %s
+            ORDER BY t.thought_seq
+            """
+        assert await chat.select(thoughts, (fourth,)) == [("read", 1, "running", False)]
+
+        chat.runtime.submit(ModeChange("paused"))
+        if new_message_during_pause:
+            chat.inbound("我先出门啦", 2, peer=fourth)
+        chat.runtime.submit(ModeChange("normal"))
+        await chat.advance()
+        assert await chat.select("SELECT mode FROM public.character_state") == [("normal",)]
+        assert len(provider.requests) == 3
+
+        provider.gate.set()
+        await chat.advance(80)
+        assert len(provider.requests) == 7
+        expected_thought = (
+            ("read", 2, "done", True) if new_message_during_pause else ("rethink", 1, "done", True)
+        )
+        assert await chat.select(thoughts, (fourth,)) == [
+            ("read", 1, "discarded", False),
+            expected_thought,
+        ]
+        expected_effects = [("read", 1)]
+        if new_message_during_pause:
+            expected_effects.append(("read", 2))
+        assert _effects(await chat.history(fourth)) == [
+            *expected_effects,
+            ("message", "恢复后新想的话"),
+        ]
+
+
+async def test_paused_waiter_stays_invalidated_on_restart(sandbox_database: Config) -> None:
+    fourth = "阿丁"
+    thoughts = """
+        SELECT t.trigger_kind, t.status,
+               EXISTS (SELECT 1 FROM public.llm_calls l WHERE l.trace_id = t.trace_id)
+        FROM public.thoughts t JOIN public.conversations c USING (conversation_id)
+        WHERE c.channel_conversation_key = %s
+        ORDER BY t.thought_seq
+        """
+    async with _scenario(sandbox_database, provider_factory=_SaturatedThoughtProvider) as chat:
+        for peer in ("阿甲", "阿乙", "阿丙"):
+            chat.inbound("在忙吗", 1, peer=peer)
+        await chat.advance(60)
+        chat.inbound("忙完说一声", 1, peer=fourth)
+        await chat.advance(60)
+        assert len(chat.provider.requests) == 3
+        chat.runtime.submit(ModeChange("paused"))
+        chat.runtime.submit(ModeChange("normal"))
+        await chat.advance()
+        assert await chat.select(thoughts, (fourth,)) == [("read", "running", False)]
+
+    replies = [_reply("现在有空啦")] * 4
+    async with _scenario(sandbox_database, *replies) as restarted:
+        await restarted.advance(30)
+        assert await restarted.select(thoughts, (fourth,)) == [
+            ("read", "discarded", False),
+            ("rethink", "done", True),
+        ]
+        assert _effects(await restarted.history(fourth)) == [
+            ("read", 1),
+            ("message", "现在有空啦"),
+        ]
 
 
 async def test_later_beyond_world_time_range_retries_without_blocking_mailbox(

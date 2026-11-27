@@ -15,7 +15,14 @@ from human.core.ids import new_id
 from human.core.rng import Rng
 from human.expression.chat import first_send_time, next_send_time, split_messages, typing_time
 from human.mind.chat import ChatOutput
-from human.store.chat import ChatTransaction, Mail, Thought, fail_thought, load_thought
+from human.store.chat import (
+    ChatTransaction,
+    Mail,
+    Thought,
+    discard_thought,
+    fail_thought,
+    load_thought,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,11 +50,7 @@ async def process_thought_done(tx: ChatTransaction, item: Mail, rng: Rng) -> Non
     room = await tx.room(thought.conversation_id)
     assert thought.result is not None and thought.input_snapshot is not None
     if room.version != thought.version or tx.mode != "normal" or thought.result.get("was_paused"):
-        await tx.conn.execute(
-            "UPDATE public.thoughts SET status = 'discarded' WHERE thought_id = %s", (thought.id,)
-        )
-        if room.version == thought.version:
-            await tx.schedule(room.id, "rethink", str(thought.id))
+        await discard_thought(tx, thought, room)
         await tx.finish_mail(item, superseded=True)
         return
 

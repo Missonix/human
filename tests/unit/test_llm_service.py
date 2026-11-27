@@ -250,6 +250,11 @@ async def test_chat_output_options_and_detail_limit_reach_provider(settings: LLM
         assert "later_minutes" in rules
         assert "messages" in rules and "QQ 消息" in rules
         assert "new_details 指向的那条消息不能超过 40 个字" in rules
+        assert rules.rstrip().endswith(
+            "聊得正起劲，或者朋友说了件你挺在意的事，你就顺手接两句。"
+            "手头走不开、困得眼皮打架，心里又惦记着回，那就等会儿。"
+            "话刚好聊完了，或者你今天实在没心思聊，看过也就算啦。"
+        )
         assert json.loads(sample)["reply"] == "now"
         assert conversation["role"] == "user" and "我到教室了" in conversation["content"]
     finally:

@@ -1,4 +1,5 @@
 from decimal import Decimal
+from errno import EACCES
 from json import dumps, loads
 from pathlib import Path
 from uuid import UUID
@@ -202,6 +203,34 @@ async def test_blind_publishes_no_files_if_staging_write_fails(
     assert list(tmp_path.iterdir()) == [out]
     await blind.run_blind(config, MODELS, out)
     assert {path.name for path in out.iterdir()} == {"review.md", "answers.json", "statistics.json"}
+
+
+@pytest.mark.asyncio
+async def test_blind_refuses_unwritable_output_parent_before_opening_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = load_config(Path("config/rehearsal.toml"), read_dotenv=False)
+    out = tmp_path / "blind"
+    out.mkdir()
+    provider = FakeProvider(RealClock(), [])
+
+    def deny_staging(*, prefix: str, dir: Path) -> None:
+        assert dir == out.parent
+        assert prefix.startswith(f".{out.name}-")
+        raise PermissionError(EACCES, "parent directory is not writable", dir)
+
+    async def unexpected_open(*args, **kwargs) -> None:
+        pytest.fail("暂存目录无法创建时不能打开模型")
+
+    monkeypatch.setattr(blind, "_VAR_ROOT", tmp_path)
+    monkeypatch.setattr(blind, "TemporaryDirectory", deny_staging)
+    monkeypatch.setattr(blind.LLM, "open", unexpected_open)
+    with pytest.raises(ConfigError, match="父目录权限"):
+        await blind.run_blind(config, MODELS, out, provider=provider)
+
+    assert not provider.requests
+    assert list(tmp_path.iterdir()) == [out]
+    assert not list(out.iterdir())
 
 
 @pytest.mark.asyncio

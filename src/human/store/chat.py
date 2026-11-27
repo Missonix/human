@@ -542,6 +542,26 @@ async def start_thought(tx: ChatTransaction, thought_id: UUID) -> ThoughtInput:
     return ThoughtInput(thought, room.display_name, history, message_ids)
 
 
+async def discard_thought(tx: ChatTransaction, thought: Thought, room: Room) -> None:
+    await tx.conn.execute(
+        "UPDATE public.thoughts SET status = 'discarded' WHERE thought_id = %s", (thought.id,)
+    )
+    if room.version == thought.version:
+        await tx.schedule(room.id, "rethink", str(thought.id))
+
+
+async def may_dispatch_thought(tx: ChatTransaction, thought_id: UUID) -> bool:
+    thought = await load_thought(tx, thought_id)
+    if thought.result and thought.result.get("was_paused"):
+        await discard_thought(tx, thought, await tx.room(thought.conversation_id))
+        await tx.advance_progress()
+        return False
+    if tx.mode == "normal":
+        return True
+    await defer_thought(tx, thought_id)
+    return False
+
+
 async def complete_thought(
     tx: ChatTransaction,
     intent: Thought,
@@ -585,9 +605,10 @@ async def fail_thought(
 
 
 async def reset_thoughts(tx: ChatTransaction) -> None:
+    # Dispatch preflight still needs any pause marker after recovery.
     await tx.conn.execute(
         """
-        UPDATE public.thoughts SET status = 'queued', result = NULL
+        UPDATE public.thoughts SET status = 'queued'
         WHERE character_id = %s AND status = 'running'
         """,
         (tx.character_id,),

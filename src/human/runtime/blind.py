@@ -208,7 +208,7 @@ def _lock_output_directory(path: Path, mode: int) -> Iterator[None]:
 
 
 @contextmanager
-def _reserve_output_directory(out: Path) -> Iterator[None]:
+def _reserve_output_directory(out: Path) -> Iterator[Path]:
     root = _VAR_ROOT.resolve()
     out = out.resolve()
     if not out.is_relative_to(root) or out == root:
@@ -227,11 +227,17 @@ def _reserve_output_directory(out: Path) -> Iterator[None]:
             raise ConfigError("无法检查盲评输出目录，请换一个目录。") from None
         if occupied:
             raise ConfigError("盲评输出目录已经有文件，请换一个目录。")
-        yield
+        try:
+            temporary = TemporaryDirectory(prefix=f".{out.name}-", dir=out.parent)
+        except OSError:
+            raise ConfigError("无法创建盲评暂存目录，请检查输出父目录权限或换一个目录。") from None
+        with temporary as staging:
+            yield Path(staging)
 
 
 def _write_results(
     out: Path,
+    staging: Path,
     scripts: dict[str, _Script],
     answers: dict[str, dict[str, str]],
     rounds: dict[tuple[str, str], list[_Round]],
@@ -284,17 +290,15 @@ def _write_results(
         },
     }
     try:
-        with TemporaryDirectory(prefix=f".{out.name}-", dir=out.parent) as temporary:
-            staging = Path(temporary)
-            (staging / "review.md").write_text("\n".join(scores) + "\n", encoding="utf-8")
-            (staging / "answers.json").write_text(
-                dumps(answers, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-            )
-            (staging / "statistics.json").write_text(
-                dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-            )
-            # Atomically replace the empty destination on the same filesystem.
-            staging.rename(out)
+        (staging / "review.md").write_text("\n".join(scores) + "\n", encoding="utf-8")
+        (staging / "answers.json").write_text(
+            dumps(answers, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        (staging / "statistics.json").write_text(
+            dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        # Atomically replace the empty destination on the same filesystem.
+        staging.rename(out)
     except OSError:
         raise ConfigError("无法发布盲评材料，请检查输出目录权限或换一个目录。") from None
 
@@ -310,7 +314,7 @@ async def run_blind(
         raise ConfigError("盲评指定了未知的模型，请检查 llm.toml。")
     _validate_probe_parameters(config, models)
     out = out.resolve()
-    with _reserve_output_directory(out):
+    with _reserve_output_directory(out) as staging:
         scripts = _load_scripts()
         rng = Rng(config.random.seed)
         answers = {}
@@ -339,4 +343,4 @@ async def run_blind(
                 await llm.close()
         finally:
             await clock.close()
-        _write_results(out, scripts, answers, rounds, billing, models)
+        _write_results(out, staging, scripts, answers, rounds, billing, models)
