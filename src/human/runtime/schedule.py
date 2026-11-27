@@ -13,7 +13,11 @@ type Activity = Literal["睡觉", "上课", "空闲"]
 def activity_at(now: datetime, settings: RuntimeConfig) -> Activity:
     beijing = now.astimezone(TZ)
     local_time = beijing.time()
-    if local_time < settings.wake_at or local_time >= settings.sleep_at:
+    if settings.sleep_at < settings.wake_at:
+        sleeping = settings.sleep_at <= local_time < settings.wake_at
+    else:
+        sleeping = local_time >= settings.sleep_at or local_time < settings.wake_at
+    if sleeping:
         return "睡觉"
     if any(
         beijing.weekday() in window.weekdays and window.start <= local_time < window.end
@@ -39,7 +43,7 @@ def next_read_time(
     due = max(glance_at, quiet_until).astimezone(TZ)
     if activity_at(due, settings) == "睡觉":
         wake_day = due.date()
-        if due.time() >= settings.sleep_at:
+        if due.time() >= settings.wake_at:
             wake_day += timedelta(days=1)
         return datetime.combine(wake_day, settings.wake_at, tzinfo=TZ)
     return due

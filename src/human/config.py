@@ -99,7 +99,7 @@ class ClassWindow(_ConfigModel):
 
 
 class RuntimeConfig(_ConfigModel):
-    sleep_at: time = time(23)
+    sleep_at: time = time(1, 30)
     wake_at: time = time(8)
     classes: tuple[ClassWindow, ...] = ()
     class_glance_seconds: DurationRange = DurationRange(minimum=1200, maximum=1800)
@@ -115,8 +115,8 @@ class RuntimeConfig(_ConfigModel):
     sim_idle_seconds: PositiveSeconds = 3600
 
     def model_post_init(self, __context: object) -> None:
-        if self.sleep_at.tzinfo or self.wake_at.tzinfo or self.sleep_at <= self.wake_at:
-            raise ValueError("睡眠区间需使用北京时间，并跨越午夜。")
+        if self.sleep_at.tzinfo or self.wake_at.tzinfo or self.sleep_at == self.wake_at:
+            raise ValueError("睡眠区间需要两个不同的北京时间。")
 
 
 class ProviderConfig(_ConfigModel):
@@ -397,9 +397,9 @@ def load_config(
         raise ConfigError("配置有缺失字段或值的格式不正确，请参考 config 下的示例。") from None
 
     validate_database_names(environment, for_test=for_test)
-    directory = path.absolute().parent
-    llm = _load_llm_config(directory / environment.llm_config)
-    runtime = _load_runtime_config(directory / environment.runtime_config)
+    config_directory = path.absolute().parent
+    llm = _load_llm_config(config_directory / environment.llm_config)
+    runtime = _load_runtime_config(config_directory / environment.runtime_config)
     config = Config(**environment.model_dump(), llm=llm, runtime=runtime)
     config._read_dotenv = read_dotenv
     directory = config.channels.qq.credential_dir

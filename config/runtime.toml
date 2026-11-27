@@ -1,5 +1,5 @@
 # 北京时间，weekdays 从周一（0）到周日（6）。
-sleep_at = "23:00"
+sleep_at = "01:30"
 wake_at = "08:00"
 class_glance_seconds = { minimum = 1200, maximum = 1800 }
 free_glance_seconds = { minimum = 60, maximum = 300 }

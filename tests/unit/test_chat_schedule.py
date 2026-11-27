@@ -32,9 +32,10 @@ def test_read_waits_through_sleep() -> None:
     settings = load_config(read_dotenv=False).runtime
     rng = Rng(1).stream("read")
     early = datetime(2026, 11, 30, 3, tzinfo=TZ)
-    late = early.replace(hour=22, minute=59)
+    late = early.replace(hour=1, minute=29)
     assert next_read_time(early, early, settings, rng) == early.replace(hour=8)
-    assert next_read_time(late, late, settings, rng) == early.replace(hour=8) + timedelta(days=1)
+    assert next_read_time(late, late, settings, rng) == early.replace(hour=8)
+    assert activity_at(early.replace(hour=23), settings) == "空闲"
 
 
 def test_runtime_override_is_relative_to_environment_config(tmp_path: Path) -> None:
@@ -46,6 +47,6 @@ def test_runtime_override_is_relative_to_environment_config(tmp_path: Path) -> N
     schedule = tmp_path / "schedule.toml"
     schedule.write_text('wake_at = "07:25"\n')
     assert load_config(environment, read_dotenv=False).runtime.wake_at.minute == 25
-    schedule.write_text('wake_at = "23:30"\n')
+    schedule.write_text('wake_at = "01:30"\n')
     with pytest.raises(ConfigError, match="运行时配置"):
         load_config(environment, read_dotenv=False)
