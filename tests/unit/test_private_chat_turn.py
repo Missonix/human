@@ -95,6 +95,27 @@ def test_prompt_keeps_thirty_visible_messages_in_beijing_order() -> None:
     assert rendered.index("入站31") < rendered.index("我发过的一句") < rendered.index("入站32")
 
 
+def test_prompt_renders_relationship_after_peer_name_only_when_available() -> None:
+    now = datetime(2026, 11, 30, 10, tzinfo=TZ)
+    history = [ChatLine(now, "你好", 1)]
+    unknown = build_chat_prompt(
+        now, "空闲", "小陈", history, read_watermark_seq=1, relationship=None
+    )
+    known = build_chat_prompt(
+        now, "空闲", "小陈", history, read_watermark_seq=1, relationship="同班同学，还不熟"
+    )
+
+    assert known[0] == unknown[0]
+    unknown_context = unknown[1]["content"]
+    known_context = known[1]["content"]
+    assert isinstance(unknown_context, str) and isinstance(known_context, str)
+    assert "你们的关系" not in unknown_context
+    assert (
+        '对方叫 "小陈"。\n你们的关系：同班同学，还不熟。\n以下是已经看到的私聊记录。'
+        in known_context
+    )
+
+
 def test_split_drafts_preserves_punctuation_and_original_message_keys() -> None:
     prefix = "刚去食堂结果 queue 排了老长，"
     body = "我又绕到隔壁买了个饭团然后被风吹得好冷"

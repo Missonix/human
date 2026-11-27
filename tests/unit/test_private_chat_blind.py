@@ -100,6 +100,7 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
                 assert request.model == model
                 prompt = request.messages[-1]["content"]
                 assert isinstance(prompt, str)
+                assert f"你们的关系：{script.relation}" in prompt
                 assert script.turns[turn - 1].text in prompt
                 for previous in range(1, turn):
                     present = f'"候选{index}第{previous}轮' in prompt
@@ -148,6 +149,17 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
         await blind.run_blind(config, MODELS, out, provider=provider)
     assert {path.name: path.read_bytes() for path in out.iterdir()} == scored
     assert ledger_opens == 1
+
+
+def test_blind_script_requires_relation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fixture = (blind._SCRIPTS / "01-new-classmate.yaml").read_text(encoding="utf-8")
+    without_relation = "\n".join(
+        line for line in fixture.splitlines() if not line.startswith("relation:")
+    )
+    (tmp_path / "no-relation.yaml").write_text(without_relation, encoding="utf-8")
+    monkeypatch.setattr(blind, "_SCRIPTS", tmp_path)
+    with pytest.raises(ConfigError, match="无法读入盲评脚本"):
+        blind._load_scripts()
 
 
 @pytest.mark.asyncio

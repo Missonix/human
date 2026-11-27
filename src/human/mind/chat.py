@@ -101,6 +101,7 @@ def build_chat_prompt(
     history: Sequence[ChatLine],
     *,
     read_watermark_seq: int,
+    relationship: str | None = None,
 ) -> list[Message]:
     visible = (
         line
@@ -112,8 +113,11 @@ def build_chat_prompt(
     context = [
         f"现在是北京时间 {local_now:%Y年%m月%d日} {_WEEKDAYS[local_now.weekday()]} {local_now:%H:%M}。",
         f"此刻你的状态是{activity}。",
-        f"对方叫 {dumps(peer_name, ensure_ascii=False)}。以下是已经看到的私聊记录。",
+        f"对方叫 {dumps(peer_name, ensure_ascii=False)}。",
     ]
+    if relationship is not None:
+        context.append(f"你们的关系：{relationship}。")
+    context.append("以下是已经看到的私聊记录。")
     for line in visible_history:
         local = line.world_time.astimezone(TZ)
         speaker = "她" if line.inbound_seq is None else "对方"

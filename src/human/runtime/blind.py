@@ -50,6 +50,7 @@ class _Script(BaseModel):
 
     title: NonEmptyText
     peer: NonEmptyText
+    relation: NonEmptyText
     turns: Annotated[list[_ScriptTurn], Field(min_length=8, max_length=12)]
 
     @model_validator(mode="after")
@@ -139,6 +140,7 @@ async def _probe_script(llm: LLM, config: Config, script: _Script, model: str) -
             script.peer,
             history,
             read_watermark_seq=seq,
+            relationship=script.relation,
         )
         try:
             result = await llm.probe(

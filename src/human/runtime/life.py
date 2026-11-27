@@ -255,7 +255,12 @@ class Life:
             now = self.clock.now()
             activity = activity_at(now, self.store.config.runtime)
             prompt = build_chat_prompt(
-                now, activity, inputs.peer_name, inputs.history, read_watermark_seq=intent.watermark
+                now,
+                activity,
+                inputs.peer_name,
+                inputs.history,
+                read_watermark_seq=intent.watermark,
+                relationship=None,
             )
             snapshot = {
                 "conversation_id": str(intent.conversation_id),
