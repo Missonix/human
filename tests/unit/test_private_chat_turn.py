@@ -56,6 +56,7 @@ def test_output_example_is_a_valid_turn() -> None:
     result = ChatOutput.model_validate(example)
 
     assert result.reply == "now"
+    assert example["messages"] == [{"key": "m1", "text": "牛 终于不用补测了"}]
     assert [message.text for message in result.messages] == ["牛 终于不用补测了"]
     assert result.new_details == []
     assert (
@@ -85,6 +86,73 @@ def test_new_detail_binds_to_a_short_message_that_was_spoken() -> None:
     assert detail.message_key == message.key
     assert detail.text == message.text
     assert len(message.text) <= MAX_MESSAGE_LENGTH
+
+
+@pytest.mark.parametrize(
+    ("messages", "keys"),
+    [
+        (["哈喽", "我宿舍在三楼", "你呢"], ["m1", "m2", "m3"]),
+        (["哈喽", {"key": "m2", "text": "我宿舍在三楼"}, "你呢"], ["m1", "m2", "m3"]),
+        ([{"key": "greeting", "text": "哈喽"}, "我宿舍在三楼", "你呢"], ["greeting", "m2", "m3"]),
+    ],
+)
+def test_text_messages_take_keys_from_their_positions(
+    messages: list[object], keys: list[str]
+) -> None:
+    result = ChatOutput.model_validate(
+        {
+            "reply": "now",
+            "inner_thought": "她在问宿舍",
+            "messages": messages,
+            "new_details": [{"message_key": "m2", "text": "我宿舍在三楼"}],
+        }
+    )
+
+    assert [message.key for message in result.messages] == keys
+    assert [message.text for message in result.messages] == ["哈喽", "我宿舍在三楼", "你呢"]
+    assert result.new_details[0].message_key == result.messages[1].key
+
+
+def test_new_detail_accepts_key_only_when_message_key_is_absent() -> None:
+    text = "我宿舍在三楼"
+    detail = {"key": "m2", "text": text}
+    turn = {
+        "reply": "now",
+        "inner_thought": "她在问宿舍",
+        "messages": ["哈喽", text],
+        "new_details": [detail],
+    }
+    result = ChatOutput.model_validate(turn)
+
+    assert result.new_details[0].message_key == result.messages[1].key == "m2"
+    assert result.new_details[0].model_dump() == {"message_key": "m2", "text": text}
+
+    with pytest.raises(ValidationError) as error:
+        ChatOutput.model_validate({**turn, "new_details": [{**detail, "message_key": "m2"}]})
+    assert [(item["loc"], item["type"]) for item in error.value.errors()] == [
+        (("new_details", 0, "key"), "extra_forbidden")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [
+        ({"messages": [{"key": "m2", "text": "哈喽"}, "你呢"]}, "key 必须唯一"),
+        ({"messages": [""]}, "string_too_short"),
+        ({"messages": ["  "]}, "string_too_short"),
+        ({"messages": "哈喽"}, "list_type"),
+        ({"type": "json_object"}, "extra_forbidden"),
+        ({"later_messages": ["拜拜"]}, "extra_forbidden"),
+        ({"later_thought": "先吃饭"}, "extra_forbidden"),
+    ],
+)
+def test_text_message_support_keeps_other_format_errors(
+    overrides: dict[str, object], error: str
+) -> None:
+    turn = {"reply": "now", "inner_thought": "刚闲下来", "messages": ["好呀"]}
+
+    with pytest.raises(ValidationError, match=error):
+        ChatOutput.model_validate({**turn, **overrides})
 
 
 @pytest.mark.parametrize(
@@ -165,6 +233,24 @@ def test_prompt_explains_when_to_reply_and_when_to_drop_a_topic() -> None:
     assert "普通话题，你问过一次对方没接，就放下" in instructions
     assert "现在到点了的事（due_promises），照下面的规则决定问不问" in instructions
     assert "每条短一点" not in instructions
+
+
+def test_prompt_describes_the_expected_json_format() -> None:
+    now = datetime(2026, 11, 30, 10, tzinfo=TZ)
+    system, _ = build_chat_prompt(now, "空闲", "小陈", [], read_watermark_seq=0)
+
+    assert isinstance(system["content"], str)
+    assert (
+        '别写成一大段。messages 里的每一条都写成 {"key": "m1", "text": "…"} 这样的对象，'
+        "key 依次用 m1、m2、m3，不要直接写成一串文字。" in system["content"]
+    )
+    assert (
+        '格式是 {"message_key": "m1", "text": "…"}，指向你说出这件事的那一条' in system["content"]
+    )
+    assert system["content"].endswith(
+        "json 里只写这七个字段：reply、later_minutes、inner_thought、messages、"
+        "new_details、promises、due_promises，不要加别的字段。"
+    )
 
 
 def test_prompt_renders_relationship_after_peer_name_only_when_available() -> None:

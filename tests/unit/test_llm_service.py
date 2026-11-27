@@ -249,7 +249,10 @@ async def test_chat_output_options_and_detail_limit_reach_provider(settings: LLM
         assert all(choice in rules for choice in ("now", "later", "seen_no_reply"))
         assert "later_minutes" in rules
         assert "选 now 要写 messages" in rules and "有时一条就够" in rules
-        assert "格式是 {message_key, text}，指向你说出这件事的那一条，那一条不超过 40 字" in rules
+        assert (
+            '格式是 {"message_key": "m1", "text": "…"}，'
+            "指向你说出这件事的那一条，那一条不超过 40 字" in rules
+        )
         assert "普通话题，你问过一次对方没接，就放下" in rules
         example = ChatOutput.model_validate_json(sample)
         assert example.reply == "now"

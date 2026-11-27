@@ -127,10 +127,19 @@ def test_rejects_promise_without_a_short_message_and_resolvable_when(
         chat_output_for(_snapshot()).model_validate(turn)
 
 
-def test_validates_with_captured_time_rules_and_keeps_bound_messages_whole() -> None:
+@pytest.mark.parametrize(
+    "drafts",
+    [
+        [{"key": "m1", "text": "问" * 40}, {"key": "m2", "text": "答" * 40}],
+        ["问" * 40, "答" * 40],
+    ],
+)
+def test_validates_with_captured_time_rules_and_keeps_bound_messages_whole(
+    drafts: list[dict[str, str]] | list[str],
+) -> None:
     turn = {
         **_TURN,
-        "messages": [{"key": "m1", "text": "问" * 40}, {"key": "m2", "text": "答" * 40}],
+        "messages": drafts,
         "promises": [{"topic": " Ｐ Ａ ", "when_text": "今晚", "message_key": "m2"}],
         "due_promises": [_ASK],
     }
@@ -140,7 +149,10 @@ def test_validates_with_captured_time_rules_and_keeps_bound_messages_whole() -> 
     result = chat_output_for(recorded).model_validate(turn)
 
     assert result.promises[0].topic == " Ｐ Ａ "
-    assert [part.text for part in split_messages(result)] == ["问" * 40, "答" * 40]
+    assert [(part.source_message_key, part.text) for part in split_messages(result)] == [
+        ("m1", "问" * 40),
+        ("m2", "答" * 40),
+    ]
     with pytest.raises(ValidationError, match="when_text"):
         chat_output_for(_snapshot("P7", basis=late)).model_validate(turn)
 
