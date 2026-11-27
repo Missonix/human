@@ -685,7 +685,13 @@ class RecordingProvider:
 
 # Business output models must not ask the model to echo image references.
 # A digest in the recorded reply means it cannot be replayed faithfully.
-_image_summary_marker = compile_pattern(r"\[image (?:sha256|reference_sha256|field sha256)=")
+_image_summary_marker = compile_pattern(
+    r"\[image (?:"
+    r"sha256=[0-9a-f]{12} bytes=[0-9]+|"
+    r"reference_sha256=[0-9a-f]{12} reference_bytes=[0-9]+|"
+    r"field sha256=[0-9a-f]{64} bytes=[0-9]+"
+    r")\]"
+)
 
 
 class ReplayProvider:

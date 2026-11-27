@@ -308,6 +308,32 @@ async def test_record_and_replay_fake_using_canonical_payload(tmp_path: Path) ->
     }
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[image sha256=示例]",
+        "[image sha256=abcdef012345]",
+        "[image sha256=abcdef012345 bytes=12",
+        "[image sha256=abcdef012345 bytes=some]",
+        "[image reference_sha256=abcdef01234g reference_bytes=12]",
+        "[image field sha256=abcdef012345 bytes=12]",
+    ],
+)
+async def test_replay_accepts_text_resembling_an_image_summary(tmp_path: Path, text: str) -> None:
+    result = Response(json.dumps({"reply": text}, ensure_ascii=False), "stop")
+    path = tmp_path / "image-summary-text.json"
+    clock = SimClock(datetime(2026, 11, 26, tzinfo=UTC))
+    recorder = RecordingProvider(FakeProvider(clock, [result]), path)
+    try:
+        recorder.record(REQUEST, await recorder.complete(REQUEST))
+    finally:
+        await recorder.close()
+        await clock.close()
+
+    replay = ReplayProvider(path)
+    assert await replay.complete(REQUEST) == result
+
+
 async def test_recording_redacts_key_and_image_and_misses_without_http(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
