@@ -49,6 +49,7 @@ def test_output_example_is_a_valid_turn() -> None:
         {"reply": "now", "messages": []},
         {"reply": "later"},
         {"reply": "later", "later_minutes": 0},
+        {"reply": "later", "later_minutes": 10**18},
         {"reply": "seen_no_reply", "later_minutes": 15},
         {"new_details": [{"message_key": "missing", "text": "榛果"}]},
         {"messages": [{"key": "m1", "text": "嗯"}, {"key": "m1", "text": "呢"}]},

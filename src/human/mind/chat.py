@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from json import dumps
 from typing import Annotated, Literal, Self
 
@@ -14,6 +14,7 @@ from human.persona.provisional import CORE_PERSONA
 
 MAX_MESSAGE_LENGTH = 40
 _HISTORY_LIMIT = 30
+_MAX_CALENDAR_MINUTES = (datetime.max - datetime.min) // timedelta(minutes=1)
 _WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 
 type NonEmptyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -52,7 +53,7 @@ class ChatOutput(BaseModel):
     )
 
     reply: ReplyChoice
-    later_minutes: Annotated[int, Field(gt=0, strict=True)] | None = None
+    later_minutes: Annotated[int, Field(gt=0, le=_MAX_CALENDAR_MINUTES, strict=True)] | None = None
     inner_thought: NonEmptyText
     messages: list[MessageDraft] = Field(default_factory=list)
     new_details: list[NewDetail] = Field(default_factory=list)

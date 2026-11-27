@@ -193,6 +193,13 @@ class ChatTransaction:
         if old_mode != mode:
             if mode == "paused":
                 await cancel_open_batches(self)
+                await self.conn.execute(
+                    """
+                    UPDATE public.thoughts SET result = jsonb_set(result, '{was_paused}', 'true')
+                    WHERE character_id = %s AND status = 'done' AND decision_id IS NULL
+                    """,
+                    (self.character_id,),
+                )
             else:
                 await self._reschedule_reads(rng)
         await self.event(EventType.MODE_CHANGED, previous=old_mode, mode=mode)
@@ -539,7 +546,7 @@ async def complete_thought(
         UPDATE public.thoughts SET status = 'done', result = %s, input_snapshot = %s,
             finished_world_time = %s WHERE thought_id = %s AND status = 'running'
         """,
-        (Jsonb(result), Jsonb(snapshot), tx.now, intent.id),
+        (Jsonb({**result, "was_paused": tx.mode != "normal"}), Jsonb(snapshot), tx.now, intent.id),
     )
     await tx.schedule(intent.conversation_id, "thought_done", str(intent.id))
     await tx.advance_progress()
@@ -554,7 +561,7 @@ async def fail_thought(
     await tx.conn.execute(
         """
         UPDATE public.thoughts SET status = 'failed', input_snapshot = %s, finished_world_time = %s
-        WHERE thought_id = %s AND status = 'running'
+        WHERE thought_id = %s AND status IN ('running', 'done')
         """,
         (Jsonb(snapshot), tx.now, intent.id),
     )
@@ -571,3 +578,11 @@ async def reset_thoughts(tx: ChatTransaction) -> None:
         "UPDATE public.thoughts SET status = 'queued' WHERE character_id = %s AND status = 'running'",
         (tx.character_id,),
     )
+
+
+async def defer_thought(tx: ChatTransaction, thought_id: UUID) -> None:
+    await tx.conn.execute(
+        "UPDATE public.thoughts SET status = 'queued' WHERE thought_id = %s AND status = 'running'",
+        (thought_id,),
+    )
+    await tx.advance_progress()

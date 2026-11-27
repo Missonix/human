@@ -1,4 +1,5 @@
 from asyncio import sleep, timeout
+from dataclasses import dataclass
 from datetime import time
 
 import pytest
@@ -36,23 +37,41 @@ def _configure_turns(config: Config, model: str) -> Config:
     return config.model_copy(update={"llm": llm, "runtime": runtime})
 
 
-async def _sent_batches(config: Config) -> list[tuple[int, str, list[str]]]:
+@dataclass(frozen=True)
+class _Turn:
+    reply: str
+    model: str
+    batch_status: str | None
+    sent: list[str]
+    read_receipt_sent_seq: int
+
+    @property
+    def finished(self) -> bool:
+        return self.reply != "now" or self.batch_status == "sent"
+
+
+async def _read_turn(config: Config, watermark: int) -> _Turn | None:
     async with connect(config) as conn:
-        return await (
+        row = await (
             await conn.execute(
                 """
-                SELECT b.based_on_version, c.model, array_agg(o.content ORDER BY o.seq_in_batch)
-                FROM public.batches b
-                JOIN public.thoughts t ON t.thought_id = b.thought_id
+                SELECT d.decision ->> 'reply', c.model, b.status, ARRAY(
+                    SELECT o.content FROM public.outbox o
+                    WHERE o.batch_id = b.batch_id AND o.status = 'sent'
+                    ORDER BY o.seq_in_batch
+                ), room.read_receipt_sent_seq
+                FROM public.thoughts t
+                JOIN public.conversations room ON room.conversation_id = t.conversation_id
                 JOIN public.decision_records d ON d.decision_id = t.decision_id
                 JOIN public.llm_calls c ON c.call_id = ANY(d.llm_call_ids)
-                JOIN public.outbox o ON o.batch_id = b.batch_id AND o.status = 'sent'
-                WHERE b.status = 'sent' AND c.route = 'chat' AND c.status = 'ok'
-                GROUP BY b.batch_id, c.call_id
-                ORDER BY b.batch_seq, c.call_id
-                """
+                LEFT JOIN public.batches b ON b.thought_id = t.thought_id
+                WHERE room.channel_conversation_key = %s AND t.trigger_kind = 'read'
+                    AND t.read_watermark_seq = %s AND c.route = 'chat' AND c.status = 'ok'
+                """,
+                (_PEER, watermark),
             )
-        ).fetchall()
+        ).fetchone()
+    return _Turn(*row) if row is not None else None
 
 
 @pytest.mark.asyncio
@@ -73,22 +92,25 @@ async def test_live_private_chat_three_turns(database_factory, model: str) -> No
             life.submit(Inbound(_PEER, text, channel_seq=seq, self_account=config.character))
             try:
                 async with timeout(config.llm.routes["chat"].deadline_seconds + 30):
-                    sent_batches = await _sent_batches(config)
-                    while len(sent_batches) < seq:
+                    while True:
+                        turn = await _read_turn(config, seq)
+                        if turn is not None and turn.finished and turn.read_receipt_sent_seq >= seq:
+                            break
                         if life.handle.done():
                             life.handle.result()
                             pytest.fail("生命参与者在私聊结束前退出。")
                         await sleep(0.25)
-                        sent_batches = await _sent_batches(config)
             except TimeoutError:
-                pytest.fail(f"第 {seq} 轮没有完成发送，请检查本轮决策和模型账本。", pytrace=False)
+                pytest.fail(
+                    f"第 {seq} 轮未完成对应的渠道行为，请查本轮决策和模型账本。", pytrace=False
+                )
 
-            assert len(sent_batches) == seq
-            version, actual_model, replies = sent_batches[-1]
-            assert version == seq
-            assert actual_model == model
-            assert replies
-            expected_replies.extend(replies)
+            assert turn.model == model
+            if turn.reply == "now":
+                assert turn.sent
+                expected_replies.extend(turn.sent)
+            else:
+                assert turn.reply in {"later", "seen_no_reply"} and turn.batch_status is None
 
             phone = await life.channel.history(conversation)
             assert [activity.up_to_seq for activity in phone if activity.kind == "read"] == list(
@@ -97,5 +119,6 @@ async def test_live_private_chat_three_turns(database_factory, model: str) -> No
             assert [activity.content for activity in phone if activity.kind == "message"] == (
                 expected_replies
             )
+        assert expected_replies, "这三轮需至少验证一次从模型到送达的完整回复。"
     finally:
         await life.stop()

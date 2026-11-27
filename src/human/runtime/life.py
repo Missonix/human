@@ -25,6 +25,7 @@ from human.store.chat import (
     Mode,
     ThoughtInput,
     complete_thought,
+    defer_thought,
     deliver_read_receipt,
     fail_thought,
     next_work,
@@ -248,6 +249,9 @@ class Life:
     async def _think(self, llm: LLM, inputs: ThoughtInput) -> None:
         intent = inputs.thought
         async with self._thought_slots:
+            if not await self._thought_may_call(intent.id):
+                self._wake.put(None)
+                return
             now = self.clock.now()
             activity = activity_at(now, self.store.config.runtime)
             prompt = build_chat_prompt(
@@ -286,6 +290,13 @@ class Life:
                     )
                 self._check("before_thought_wake")
         self._wake.put(None)
+
+    async def _thought_may_call(self, thought_id: UUID) -> bool:
+        async with self.store.transaction(self.clock, "核对思考派发模式") as tx:
+            if tx.mode == "normal":
+                return True
+            await defer_thought(tx, thought_id)
+            return False
 
     def _send_deadline(self) -> datetime:
         seconds = self.store.config.runtime.send_timeout_seconds

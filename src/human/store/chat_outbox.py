@@ -2,11 +2,12 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
+from pydantic import ValidationError
 
 from human.channels.base import Conversation, Receipt
 from human.core.events import EventType
@@ -14,7 +15,7 @@ from human.core.ids import new_id
 from human.core.rng import Rng
 from human.expression.chat import first_send_time, next_send_time, split_messages, typing_time
 from human.mind.chat import ChatOutput
-from human.store.chat import ChatTransaction, Mail, Thought, load_thought
+from human.store.chat import ChatTransaction, Mail, Thought, fail_thought, load_thought
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,7 +41,8 @@ class Delivery:
 async def process_thought_done(tx: ChatTransaction, item: Mail, rng: Rng) -> None:
     thought = await load_thought(tx, UUID(item.ref))
     room = await tx.room(thought.conversation_id)
-    if room.version != thought.version or tx.mode != "normal":
+    assert thought.result is not None and thought.input_snapshot is not None
+    if room.version != thought.version or tx.mode != "normal" or thought.result.get("was_paused"):
         await tx.conn.execute(
             "UPDATE public.thoughts SET status = 'discarded' WHERE thought_id = %s", (thought.id,)
         )
@@ -49,8 +51,20 @@ async def process_thought_done(tx: ChatTransaction, item: Mail, rng: Rng) -> Non
         await tx.finish_mail(item, superseded=True)
         return
 
-    assert thought.result is not None and thought.input_snapshot is not None
-    output = ChatOutput.model_validate(thought.result["output"])
+    try:
+        output = ChatOutput.model_validate(thought.result["output"])
+        later_at = (
+            tx.now + timedelta(minutes=output.later_minutes)
+            if output.later_minutes is not None
+            else None
+        )
+        # A timestamp in range in the local timezone must also be representable in UTC.
+        if later_at is not None:
+            later_at = later_at.astimezone(UTC)
+    except (OverflowError, ValidationError):
+        await fail_thought(tx, thought, "InvalidChatOutput", thought.input_snapshot)
+        await tx.finish_mail(item, superseded=True)
+        return
     decision_id = new_id()
     call_ids = thought.result["call_ids"]
     assert isinstance(call_ids, list)
@@ -92,11 +106,8 @@ async def process_thought_done(tx: ChatTransaction, item: Mail, rng: Rng) -> Non
     )
     if output.reply == "now":
         await _plan_batch(tx, thought, decision_id, room.channel.channel, output, rng)
-    elif output.reply == "later":
-        assert output.later_minutes is not None
-        await tx.schedule(
-            room.id, "later", str(thought.id), tx.now + timedelta(minutes=output.later_minutes)
-        )
+    elif later_at is not None:
+        await tx.schedule(room.id, "later", str(thought.id), later_at)
     await tx.finish_mail(item)
 
 

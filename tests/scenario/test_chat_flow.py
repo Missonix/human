@@ -397,3 +397,67 @@ async def test_sleeping_character_waits_until_morning_to_read(sandbox_database: 
         assert _effects(await chat.history()) == [("read", 1)]
         await chat.advance(20)
         assert _effects(await chat.history()) == [("read", 1), ("message", "刚醒哈哈")]
+
+
+class _SaturatedThoughtProvider(FakeProvider):
+    def __init__(self, clock: Clock) -> None:
+        super().__init__(clock, [_reply("暂停前想好的话")] * 3 + [_reply("恢复后新想的话")] * 4)
+        self.gate = clock.event()
+
+    async def complete(self, request: Request) -> Response:
+        response = await super().complete(request)
+        if len(self.requests) <= 3:
+            await self.gate.wait()
+        return response
+
+
+async def test_pause_defers_waiting_thought_and_invalidates_results_returned_during_pause(
+    sandbox_database: Config,
+) -> None:
+    async with _scenario(sandbox_database, provider_factory=_SaturatedThoughtProvider) as chat:
+        provider = chat.provider
+        assert isinstance(provider, _SaturatedThoughtProvider)
+        peers = [f"同学{i}" for i in range(4)]
+        for peer in peers:
+            chat.inbound("在忙吗", 1, peer=peer)
+        await chat.advance(60)
+        assert len(provider.requests) == 3
+
+        chat.runtime.submit(ModeChange("paused"))
+        await chat.advance()
+        provider.gate.set()
+        await chat.advance()
+        assert len(provider.requests) == 3
+        assert await chat.select(
+            "SELECT status, count(*) FROM public.thoughts GROUP BY status ORDER BY status"
+        ) == [("done", 3), ("queued", 1)]
+
+        chat.runtime.submit(ModeChange("normal"))
+        await chat.advance(30)
+        assert len(provider.requests) == 7
+        for peer in peers:
+            assert _effects(await chat.history(peer)) == [
+                ("read", 1),
+                ("message", "恢复后新想的话"),
+            ]
+        assert await chat.select(
+            "SELECT count(*) FROM public.thoughts WHERE status = 'discarded'"
+        ) == [(3,)]
+
+
+async def test_later_beyond_world_time_range_retries_without_blocking_mailbox(
+    sandbox_database: Config,
+) -> None:
+    late = Response(
+        '{"reply":"later","later_minutes":5000000000,"inner_thought":"很久以后才方便"}',
+        "stop",
+    )
+    async with _scenario(sandbox_database, late, _reply("隔一会儿回")) as chat:
+        chat.inbound("等你空了说一声", 1)
+        await chat.advance(60)
+        assert await chat.select("SELECT status FROM public.thoughts") == [("failed",)]
+        assert _effects(await chat.history()) == [("read", 1)]
+        await chat.advance(20)
+        assert len(chat.provider.requests) == 1
+        await chat.advance(600)
+        assert _effects(await chat.history()) == [("read", 1), ("message", "隔一会儿回")]
