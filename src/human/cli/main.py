@@ -395,8 +395,8 @@ async def _chat(config: Config, name: str, *, fake: bool, speed: float) -> None:
             provider_factory=fake_factory if fake else None,
         )
         try:
+            sampled_at = monotonic()
             while not life.handle.done():
-                started = monotonic()
                 try:
                     line = await terminal.next_line(0.25)
                 except TimeoutError:
@@ -409,7 +409,9 @@ async def _chat(config: Config, name: str, *, fake: bool, speed: float) -> None:
                 except ConfigError as error:
                     typer.echo(str(error), err=True)
                 if isinstance(life.clock, SimClock):
-                    elapsed = timedelta(seconds=(monotonic() - started) * speed)
+                    now = monotonic()
+                    elapsed = timedelta(seconds=(now - sampled_at) * speed)
+                    sampled_at = now
                     await life.clock.advance(elapsed)
                 show_activity()
         finally:
