@@ -153,6 +153,13 @@ def test_validates_with_captured_time_rules_and_keeps_bound_messages_whole(
         ("m1", "问" * 40),
         ("m2", "答" * 40),
     ]
+    # Settlement re-validates the stored output against the same snapshot.
+    stored = chat_output_for(recorded).model_validate(result.model_dump(mode="json"))
+    assert stored.model_dump() == result.model_dump()
+    assert [(decision.handle, decision.message_key) for decision in stored.due_promises] == [
+        ("P7", "m1")
+    ]
+    assert [promise.message_key for promise in stored.promises] == ["m2"]
     with pytest.raises(ValidationError, match="when_text"):
         chat_output_for(_snapshot("P7", basis=late)).model_validate(turn)
 
