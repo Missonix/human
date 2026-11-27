@@ -232,7 +232,7 @@ async def test_chat_output_options_and_detail_limit_reach_provider(settings: LLM
     response = Response('{"reply":"seen_no_reply","inner_thought":"先不回啦"}', "stop")
     clock, provider, _, service = rig(settings, response)
     messages = build_chat_prompt(
-        START, "课间", "小陈", [ChatLine(START, "我到教室了", 1)], read_watermark_seq=1
+        START, "上课", "小陈", [ChatLine(START, "我到教室了", 1)], read_watermark_seq=1
     )
     await clock.advance(timedelta(0))
     task = clock.spawn(
@@ -248,15 +248,15 @@ async def test_chat_output_options_and_detail_limit_reach_provider(settings: LLM
         rules, sample = instructions["content"].split("请只输出一个 json 对象。样例：", 1)
         assert all(choice in rules for choice in ("now", "later", "seen_no_reply"))
         assert "later_minutes" in rules
-        assert "messages" in rules and "QQ 消息" in rules
-        assert "new_details 指向的那条消息不能超过 40 个字" in rules
-        assert rules.rstrip().endswith(
-            "聊得正起劲，或者朋友说了件你挺在意的事，你就顺手接两句。"
-            "手头走不开、困得眼皮打架，心里又惦记着回，那就等会儿。"
-            "话刚好聊完了，或者你今天实在没心思聊，看过也就算啦。"
-        )
-        assert json.loads(sample)["reply"] == "now"
-        assert conversation["role"] == "user" and "我到教室了" in conversation["content"]
+        assert "选 now 要写 messages" in rules and "有时一条就够" in rules
+        assert "格式是 {message_key, text}，指向你说出这件事的那一条，那一条不超过 40 字" in rules
+        assert "普通话题，你问过一次对方没接，就放下" in rules
+        example = ChatOutput.model_validate_json(sample)
+        assert example.reply == "now"
+        assert len(example.messages) == 1 and not example.new_details
+        assert conversation["role"] == "user"
+        assert "你此刻在上课。" in conversation["content"]
+        assert "我到教室了" in conversation["content"]
     finally:
         await service.close()
         await clock.close()

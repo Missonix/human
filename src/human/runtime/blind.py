@@ -1,20 +1,31 @@
 """Run the cross-day private-chat scripts and write blind review materials."""
 
+from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, flock
+from hashlib import sha256
+from importlib.resources import files
 from json import dumps
 from os import O_DIRECTORY, O_RDONLY, close
 from os import open as open_fd
 from pathlib import Path
-from re import IGNORECASE, escape
+from re import IGNORECASE, Pattern, escape
 from re import compile as compile_pattern
 from tempfile import TemporaryDirectory
-from typing import Annotated, Literal, Self, cast
+from typing import Annotated, Literal, Self, TypedDict, cast
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from yaml import YAMLError, safe_load
 
 from human import startup
@@ -27,13 +38,15 @@ from human.core.rng import Rng
 from human.expression.chat import split_messages
 from human.llm.provider import Provider
 from human.llm.service import LLM
-from human.mind.chat import ChatLine, ChatOutput, NonEmptyText, build_chat_prompt
+from human.mind.chat import ChatLine, ChatOutput, NonEmptyText, ReplyChoice, build_chat_prompt
 from human.runtime.schedule import activity_at
 
 _ROOT = Path(__file__).resolve().parents[3]
 _SCRIPTS = _ROOT / "tests" / "fixtures" / "blind"
 _VAR_ROOT = _ROOT / "var"
 _LETTERS = "ABCD"
+_SILENT = "（本组暂未回复）"
+_FAILED = "（这一组生成失败）"
 
 type TechnicalResult = Literal["ok", "invalid_output", "gateway_failure", "not_dispatched"]
 
@@ -43,6 +56,21 @@ class _ScriptTurn(BaseModel):
 
     at: AwareDatetime
     text: NonEmptyText
+    group: Annotated[int, Field(strict=True)] | None = None
+
+    @field_validator("group")
+    @classmethod
+    def _require_group_number(cls, value: int | None) -> int:
+        if value is None:
+            raise ValueError("写了 group 就要填写整数。")
+        return value
+
+
+class _Revisit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    after: AwareDatetime
+    keywords: Annotated[list[NonEmptyText], Field(min_length=1)]
 
 
 class _Script(BaseModel):
@@ -52,6 +80,18 @@ class _Script(BaseModel):
     peer: NonEmptyText
     relation: NonEmptyText
     turns: Annotated[list[_ScriptTurn], Field(min_length=8, max_length=12)]
+    revisit: _Revisit | None = None
+
+    @property
+    def groups(self) -> list[list[_ScriptTurn]]:
+        groups: list[list[_ScriptTurn]] = []
+        previous = None
+        for turn in self.turns:
+            if turn.group is None or turn.group != previous:
+                groups.append([])
+            groups[-1].append(turn)
+            previous = turn.group
+        return groups
 
     @model_validator(mode="after")
     def _validate_days(self) -> Self:
@@ -70,6 +110,8 @@ class _Script(BaseModel):
 class _Round:
     trace_id: str
     dispatched: bool = False
+    reply: ReplyChoice | None = None
+    drafts: tuple[str, ...] = ()
     replies: tuple[str, ...] = ()
     error: str | None = None
 
@@ -83,11 +125,181 @@ class _Billing:
     error_kind: str | None
 
 
-def _load_scripts() -> dict[str, _Script]:
+class _TimedText(TypedDict):
+    at: str
+    text: str
+
+
+class _ReviewMessage(TypedDict):
+    id: str
+    text: str
+
+
+class _ReviewVersion(TypedDict):
+    status: Literal["reply", "silent", "failed"]
+    messages: list[_ReviewMessage]
+
+
+class _ReviewGroup(TypedDict):
+    number: int
+    inbound: list[_TimedText]
+    versions: dict[str, _ReviewVersion]
+
+
+class _ReviewScript(TypedDict):
+    id: str
+    title: str
+    peer: str
+    groups: list[_ReviewGroup]
+
+
+class _Hit(_ReviewMessage):
+    script: str
+    group: int
+
+
+class _DraftLength(TypedDict):
+    script: str
+    group: int
+    total_chars: int
+
+
+def _message_id(script_id: str, letter: str, group: int, part: int | str) -> str:
+    return f"{script_id}/{letter}/g{group}/{part}"
+
+
+_QUESTION_ENDS = ("?", "？", "吗", "呢", "啥", "么")
+_ASKED_ACTIVITY = ("在干嘛", "在干啥", "忙啥", "在哪")
+_SELF_REPORT = ("我在", "我刚", "我正在", "我现在", "我还在", "刚下课", "在宿舍", "在图书馆")
+_MENTOR_TONE = compile_pattern(
+    r"随时(?:找我|来|戳|发|聊|说|奉陪|叫我)|别一个人|有我在|我陪你|说出来(?:会|就)|我听着"
+)
+
+
+class _Metrics:
+    def __init__(self) -> None:
+        self.bubbles: Counter[int] = Counter()
+        self.draft_count = 0
+        self.draft_lengths: list[_DraftLength] = []
+        self.choices: dict[ReplyChoice, int] = dict.fromkeys(("now", "later", "seen_no_reply"), 0)
+        self.results: dict[TechnicalResult, int] = dict.fromkeys(
+            ("ok", "invalid_output", "gateway_failure", "not_dispatched"), 0
+        )
+        self.questions: list[_Hit] = []
+        self.self_reports: list[_Hit] = []
+        self.mentor_tone: list[_Hit] = []
+        self.revisits: list[_Hit] = []
+
+    def record(
+        self,
+        script_id: str,
+        letter: str,
+        group_no: int,
+        inbound: Sequence[_ScriptTurn],
+        revisit: _Revisit | None,
+        result: _Round,
+        technical: TechnicalResult,
+    ) -> None:
+        self.results[technical] += 1
+        if technical != "ok":
+            return
+        assert result.reply is not None
+        self.choices[result.reply] += 1
+        if result.reply != "now":
+            return
+        self.draft_lengths.append(
+            {"script": script_id, "group": group_no, "total_chars": sum(map(len, result.drafts))}
+        )
+        self.draft_count += len(result.drafts)
+        if not result.replies:
+            return
+        self.bubbles[len(result.replies)] += 1
+
+        # These coarse rule matches flag anomalies for review. They cannot replace human judgment.
+        inbound_texts = [turn.text for turn in inbound]
+        asked_activity = any(word in text for word in _ASKED_ACTIVITY for text in inbound_texts)
+        revisit_words = (
+            [word for word in revisit.keywords if not any(word in text for text in inbound_texts)]
+            if revisit is not None and inbound[-1].at > revisit.after
+            else []
+        )
+        for index, text in enumerate(result.replies, 1):
+            hit: _Hit = {
+                "id": _message_id(script_id, letter, group_no, index),
+                "script": script_id,
+                "group": group_no,
+                "text": text,
+            }
+            if text.rstrip().endswith(_QUESTION_ENDS):
+                self.questions.append(hit)
+            if not asked_activity and text.lstrip().startswith(_SELF_REPORT):
+                self.self_reports.append(hit)
+            if _MENTOR_TONE.search(text):
+                self.mentor_tone.append(hit)
+            if any(word in text for word in revisit_words):
+                self.revisits.append(hit)
+
+    @property
+    def spoken_groups(self) -> int:
+        return self.bubbles.total()
+
+    @property
+    def average_bubbles(self) -> float | None:
+        if not self.spoken_groups:
+            return None
+        return sum(bubbles * count for bubbles, count in self.bubbles.items()) / self.spoken_groups
+
+    @property
+    def bubble_distribution(self) -> dict[str, int]:
+        return {
+            "1": self.bubbles[1],
+            "2": self.bubbles[2],
+            "3": self.bubbles[3],
+            "4+": sum(count for bubbles, count in self.bubbles.items() if bubbles >= 4),
+        }
+
+    @property
+    def average_draft_chars(self) -> float | None:
+        if not self.draft_count:
+            return None
+        return sum(length["total_chars"] for length in self.draft_lengths) / self.draft_count
+
+    @property
+    def question_groups(self) -> int:
+        return len({(hit["script"], hit["group"]) for hit in self.questions})
+
+    def summary(self) -> dict[str, object]:
+        return {
+            "bubbles": {
+                "spoken_groups": self.spoken_groups,
+                "counts": self.bubble_distribution,
+                "average": self.average_bubbles,
+            },
+            "draft_length": {
+                "messages": self.draft_count,
+                "average_chars": self.average_draft_chars,
+                "groups": self.draft_lengths,
+            },
+            "reply_choices": {"ok_groups": self.results["ok"], "counts": self.choices},
+            "questions": {
+                "groups": self.question_groups,
+                "spoken_groups": self.spoken_groups,
+                "hits": self.questions,
+            },
+            "self_reports": {"count": len(self.self_reports), "hits": self.self_reports},
+            "mentor_tone": {"count": len(self.mentor_tone), "hits": self.mentor_tone},
+            "revisits": {"count": len(self.revisits), "hits": self.revisits},
+            "technical_results": self.results,
+        }
+
+
+def _load_scripts(*, model_names: Pattern[str] | None = None) -> dict[str, _Script]:
     try:
         paths = sorted(_SCRIPTS.glob("*.yaml"))
         if not paths:
             raise ConfigError("找不到 tests/fixtures/blind 下的盲评脚本。")
+        if model_names is not None and any(model_names.search(path.name) for path in paths):
+            raise ConfigError("盲评脚本文件名含有候选模型名，请改名。")
         return {
             path.stem: _Script.model_validate(safe_load(path.read_text(encoding="utf-8")))
             for path in paths
@@ -130,13 +342,17 @@ def _validate_probe_parameters(config: Config, models: Sequence[str]) -> None:
 async def _probe_script(llm: LLM, config: Config, script: _Script, model: str) -> list[_Round]:
     history: list[ChatLine] = []
     rounds: list[_Round] = []
-    for seq, turn in enumerate(script.turns, 1):
-        history.append(ChatLine(turn.at, turn.text, inbound_seq=seq))
+    seq = 0
+    for group in script.groups:
+        for turn in group:
+            seq += 1
+            history.append(ChatLine(turn.at, turn.text, inbound_seq=seq))
+        now = group[-1].at
         round_result = _Round(new_trace_id())
         rounds.append(round_result)
         messages = build_chat_prompt(
-            turn.at,
-            activity_at(turn.at, config.runtime),
+            now,
+            activity_at(now, config.runtime),
             script.peer,
             history,
             read_watermark_seq=seq,
@@ -154,9 +370,11 @@ async def _probe_script(llm: LLM, config: Config, script: _Script, model: str) -
         except LLMFailure as error:
             round_result.error = type(error).__name__
             continue
-        if result.output.reply == "now":
+        round_result.reply = result.output.reply
+        if round_result.reply == "now":
+            round_result.drafts = tuple(draft.text for draft in result.output.messages)
             round_result.replies = tuple(part.text for part in split_messages(result.output))
-            history.extend(ChatLine(turn.at, reply) for reply in round_result.replies)
+            history.extend(ChatLine(now, reply) for reply in round_result.replies)
     return rounds
 
 
@@ -243,42 +461,90 @@ def _write_results(
     rounds: dict[tuple[str, str], list[_Round]],
     billing: dict[str, _Billing],
     models: Sequence[str],
+    model_names: Pattern[str],
 ) -> None:
-    model_names = compile_pattern("|".join(escape(model) for model in models), IGNORECASE)
-    scores = ["# 私聊盲评"]
+    review: list[_ReviewScript] = []
     stats: list[dict[str, object]] = []
+    metrics = {model: _Metrics() for model in models}
     totals = dict.fromkeys(models, Decimal(0))
     unknown_costs = dict.fromkeys(models, 0)
     for script_id, script in scripts.items():
-        scores.append(f"\n## {script.title}")
+        groups = script.groups
+        review_groups: list[_ReviewGroup] = [
+            {
+                "number": number,
+                "inbound": [
+                    {
+                        "at": turn.at.astimezone(TZ).isoformat(),
+                        "text": model_names.sub("…", turn.text),
+                    }
+                    for turn in group
+                ],
+                "versions": {},
+            }
+            for number, group in enumerate(groups, 1)
+        ]
+        review.append(
+            {
+                "id": script_id,
+                "title": model_names.sub("…", script.title),
+                "peer": model_names.sub("…", script.peer),
+                "groups": review_groups,
+            }
+        )
         for letter, model in answers[script_id].items():
-            scores.append(f"\n### 版本 {letter}\n")
-            for seq, (turn, result) in enumerate(
-                zip(script.turns, rounds[script_id, model], strict=True), 1
+            for group, review_group, result in zip(
+                groups, review_groups, rounds[script_id, model], strict=True
             ):
-                label = turn.at.astimezone(TZ).strftime("%Y-%m-%d %H:%M")
-                inbound = model_names.sub("…", turn.text).replace("\n", "\n  ")
-                scores.append(f"- {label} {script.peer}　{inbound}")
-                for reply in result.replies or ("（已读，没回）",):
-                    visible = model_names.sub("…", reply).replace("\n", "\n  ")
-                    scores.append(f"- {label} 姜海怡　{visible}")
+                group_no = review_group["number"]
                 entry = billing.get(result.trace_id)
-                cost = entry.cost if entry is not None else None
+                technical = _technical_result(result, entry)
+                if not result.dispatched:
+                    cost: Decimal | None = Decimal(0)
+                else:
+                    cost = entry.cost if entry is not None else None
                 if cost is not None:
                     totals[model] += cost
-                elif result.dispatched:
+                else:
                     unknown_costs[model] += 1
                 stats.append(
                     {
                         "script": script_id,
                         "version": letter,
-                        "round": seq,
-                        "result": _technical_result(result, entry),
+                        "round": group_no,
+                        "result": technical,
+                        "reply": result.reply if technical == "ok" else None,
                         "error": (entry.error_kind if entry is not None else None) or result.error,
                         "cost_yuan": None if cost is None else str(cost),
                     }
                 )
-            scores.append("\n评分 ______\n")
+                metrics[model].record(
+                    script_id, letter, group_no, group, script.revisit, result, technical
+                )
+                if technical != "ok":
+                    version: _ReviewVersion = {"status": "failed", "messages": []}
+                elif result.reply != "now":
+                    version = {
+                        "status": "silent",
+                        "messages": [
+                            {
+                                "id": _message_id(script_id, letter, group_no, "silent"),
+                                "text": _SILENT,
+                            }
+                        ],
+                    }
+                else:
+                    version = {
+                        "status": "reply",
+                        "messages": [
+                            {
+                                "id": _message_id(script_id, letter, group_no, index),
+                                "text": model_names.sub("…", text),
+                            }
+                            for index, text in enumerate(result.replies, 1)
+                        ],
+                    }
+                review_group["versions"][letter] = version
     summary = {
         "rounds": stats,
         "models": {
@@ -288,19 +554,93 @@ def _write_results(
             }
             for model in models
         },
+        "metrics": {model: record.summary() for model, record in metrics.items()},
     }
     try:
-        (staging / "review.md").write_text("\n".join(scores) + "\n", encoding="utf-8")
+        (staging / "review.md").write_text(_review_markdown(review), encoding="utf-8")
         (staging / "answers.json").write_text(
             dumps(answers, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
         (staging / "statistics.json").write_text(
             dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
+        template = files("human.runtime").joinpath("blind_review.html").read_text(encoding="utf-8")
+        data = dumps({"run_id": out.name, "scripts": review}, ensure_ascii=False)
+        digest = sha256(data.encode("utf-8")).hexdigest()[:12]
+        # Escaping every '<' also prevents HTML script-data escape sequences in a reply.
+        page = template.replace("__DATA_HASH__", digest).replace(
+            "__DATA__", data.replace("<", r"\u003c"), 1
+        )
+        (staging / "review.html").write_text(page, encoding="utf-8")
         # Atomically replace the empty destination on the same filesystem.
         staging.rename(out)
     except OSError:
         raise ConfigError("无法发布盲评材料，请检查输出目录权限或换一个目录。") from None
+    _print_metrics(metrics)
+
+
+def _review_markdown(scripts: Sequence[_ReviewScript]) -> str:
+    lines = ["# 私聊盲评"]
+
+    def bubble(at: str, speaker: str, text: str) -> str:
+        label = at[:16].replace("T", " ")
+        visible = text.replace("\n", "\n  ")
+        return f"- {label} {speaker}　{visible}"
+
+    for script in scripts:
+        lines.append(f"\n## {script['title']}")
+        for letter in _LETTERS:
+            lines.append(f"\n### 版本 {letter}")
+            for group in script["groups"]:
+                lines.append(f"\n#### 第 {group['number']} 组\n")
+                for inbound in group["inbound"]:
+                    lines.append(bubble(inbound["at"], script["peer"], inbound["text"]))
+                version = group["versions"][letter]
+                replies = [message["text"] for message in version["messages"]] or [_FAILED]
+                at = group["inbound"][-1]["at"]
+                lines.extend(bubble(at, "姜海怡", text) for text in replies)
+            lines.append("\n评分 ______\n")
+    return "\n".join(lines) + "\n"
+
+
+def _print_metrics(metrics: dict[str, _Metrics]) -> None:
+    def average(value: float | None) -> str:
+        return "—" if value is None else f"{value:.2f}"
+
+    headings = (
+        "模型",
+        "气泡 1/2/3/4+（发话组）",
+        "条/组",
+        "字/原稿",
+        "now/later/未回（成功组）",
+        "问句组/发话组",
+        "自报",
+        "导师腔",
+        "回提",
+        "成功/格式失败/网关失败/未派发",
+    )
+    print(" | ".join(headings))
+    print(" | ".join("---" for _ in headings))
+    for model, record in metrics.items():
+        bubbles = "/".join(map(str, record.bubble_distribution.values()))
+        choices = "/".join(map(str, record.choices.values()))
+        results = "/".join(map(str, record.results.values()))
+        print(
+            " | ".join(
+                (
+                    model,
+                    f"{bubbles}（{record.spoken_groups}）",
+                    average(record.average_bubbles),
+                    average(record.average_draft_chars),
+                    f"{choices}（{record.results['ok']}）",
+                    f"{record.question_groups}/{record.spoken_groups}",
+                    str(len(record.self_reports)),
+                    str(len(record.mentor_tone)),
+                    str(len(record.revisits)),
+                    results,
+                )
+            )
+        )
 
 
 async def run_blind(
@@ -313,9 +653,15 @@ async def run_blind(
     if any(model not in config.llm.models for model in models):
         raise ConfigError("盲评指定了未知的模型，请检查 llm.toml。")
     _validate_probe_parameters(config, models)
+    model_names = compile_pattern(
+        "|".join(escape(model) for model in sorted(models, key=len, reverse=True)), IGNORECASE
+    )
+    output_name = out.name
     out = out.resolve()
+    if model_names.search(output_name) or model_names.search(out.name):
+        raise ConfigError("盲评输出目录名含有候选模型名，请改名。")
+    scripts = _load_scripts(model_names=model_names)
     with _reserve_output_directory(out) as staging:
-        scripts = _load_scripts()
         rng = Rng(config.random.seed)
         answers = {}
         for script_id in scripts:
@@ -343,4 +689,4 @@ async def run_blind(
                 await llm.close()
         finally:
             await clock.close()
-        _write_results(out, staging, scripts, answers, rounds, billing, models)
+        _write_results(out, staging, scripts, answers, rounds, billing, models, model_names)

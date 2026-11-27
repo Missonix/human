@@ -1,16 +1,20 @@
+from datetime import datetime
 from decimal import Decimal
 from errno import EACCES
 from json import dumps, loads
 from pathlib import Path
+from re import search
 from uuid import UUID
 
 import pytest
 
 from human.config import Config, RandomConfig, load_config
-from human.core.clock import RealClock
-from human.core.errors import ConfigError
+from human.core.clock import TZ, RealClock
+from human.core.errors import BudgetExceeded, ConfigError
+from human.expression.chat import split_messages
 from human.llm import service
-from human.llm.provider import FakeProvider, Response, Usage
+from human.llm.provider import FakeProvider, GatewayError, Response, Usage
+from human.mind.chat import ChatOutput
 from human.runtime import blind
 from human.store.llm_ledger import CallOutcome, CallRequest, LedgerEvent, Reservation
 
@@ -19,38 +23,84 @@ MODELS = ("deepseek-v4-flash", "deepseek-v4.1-flash", "glm-5.3-flash", "glm-5.2"
 
 @pytest.mark.asyncio
 async def test_blind_script_keeps_histories_and_fees_per_model(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     config = load_config(Path("config/rehearsal.toml"), read_dotenv=False).model_copy(
         update={"random": RandomConfig(seed=182)}
     )
     scripts = blind._load_scripts()
-    assert len(scripts) == 3
+    assert [len(script.groups) for script in scripts.values()] == [8, 8, 8]
+    assert {
+        script_id: [
+            [turn.at.strftime("%H:%M") for turn in group]
+            for group in script.groups
+            if len(group) > 1
+        ]
+        for script_id, script in scripts.items()
+    } == {
+        "01-new-classmate": [["19:13", "19:16"], ["12:13", "12:18"]],
+        "02-friend-interview": [["20:41", "20:45"], ["17:48", "17:51"]],
+        "03-late-night": [["11:38", "11:42", "11:45"]],
+    }
 
-    outcomes = []
-    failure = ("02-friend-interview", MODELS[1], 4)
-    price = Decimal("0.005123")
-    usage = Usage(input_tokens=10, output_tokens=4, platform_cost=price)
+    outcomes: list[Response | GatewayError] = []
+    invalid = ("02-friend-interview", MODELS[1], 4)
+    gateway = ("02-friend-interview", MODELS[2], 4)
+    undispatched = ("03-late-night", MODELS[0], 1)
+    seen = ("03-late-night", MODELS[1], 5)
+    later = ("03-late-night", MODELS[3], 7)
+    failures = {
+        invalid: "invalid_output",
+        gateway: "gateway_failure",
+        undispatched: "not_dispatched",
+    }
+    silent = {seen, later}
+    hides_reply = failures.keys() | silent
+    two_replies = ("01-new-classmate", MODELS[0], 3)
+    second_text = "随时找我 反正我也睡得晚"
+    all_calls = []
+    expected_costs: dict[tuple[str, str, int], Decimal | None] = {}
     for script_id, script in scripts.items():
         for index, model in enumerate(MODELS):
-            for turn in range(1, len(script.turns) + 1):
-                if (script_id, model, turn) == failure:
+            for turn in range(1, len(script.groups) + 1):
+                case = (script_id, model, turn)
+                all_calls.append(case)
+                if case == undispatched:
+                    expected_costs[case] = Decimal(0)
+                    continue
+                if case == gateway:
+                    expected_costs[case] = None
+                    outcomes.append(GatewayError())
+                    continue
+                cost = Decimal("0.005000") + Decimal("0.000001") * len(all_calls)
+                expected_costs[case] = cost
+                usage = Usage(input_tokens=10, output_tokens=4, platform_cost=cost)
+                if case == invalid:
                     outcomes.append(Response("网关返回了不可解析的结果", "stop", usage))
                     continue
                 text = f"候选{index + 1}第{turn}轮"
                 if turn == 6:
                     text += f" {model}"
+                if turn == 7:
+                    text += "<!--<script></script>"
+                reply = "seen_no_reply" if case == seen else "later" if case == later else "now"
+                messages = [{"key": "m1", "text": text}] if reply == "now" else []
+                if case == two_replies:
+                    messages.append({"key": "m2", "text": second_text})
                 output = {
-                    "reply": "now",
+                    "reply": reply,
                     "inner_thought": "不想把心里话发出去",
-                    "messages": [{"key": "m1", "text": text}],
+                    "later_minutes": 5 if case == later else None,
+                    "messages": messages,
                 }
                 outcomes.append(Response(dumps(output, ensure_ascii=False), "stop", usage))
     provider = FakeProvider(RealClock(), outcomes)
 
     requests: dict[UUID, CallRequest] = {}
+    reserve_cases: dict[UUID, tuple[str, str, int]] = {}
     billed: dict[str, blind._Billing] = {}
     ledger_opens = 0
+    attempted = []
 
     class Ledger:
         def attach(self) -> None:
@@ -58,16 +108,23 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
 
         async def reserve(self, request, *, soft, admit) -> Reservation:
             assert soft is None
+            case = all_calls[len(attempted)]
+            attempted.append(case)
+            assert request.model == case[1]
+            if case == undispatched:
+                raise BudgetExceeded()
             reservation = Reservation(request, soft_limited=False)
             admit(reservation)
             requests[request.call_id] = reservation.request
+            reserve_cases[request.call_id] = case
             return reservation
 
         async def finish(
             self, call_id: UUID, outcome: CallOutcome, *, event: LedgerEvent | None
         ) -> None:
             request = requests[call_id]
-            billed[request.trace_id] = blind._Billing(outcome.cost, outcome.error_kind)
+            cost = None if reserve_cases[call_id] == gateway else outcome.cost
+            billed[request.trace_id] = blind._Billing(cost, outcome.error_kind)
 
         async def close(self) -> None:
             pass
@@ -89,6 +146,12 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
     out = tmp_path / "blind"
     await blind.run_blind(config, MODELS, out, provider=provider)
 
+    assert attempted == all_calls
+    assert len(attempted) == 24 * 4
+    assert len(provider.requests) == 24 * 4 - 1
+    printed = capsys.readouterr().out
+    assert "气泡 1/2/3/4+（发话组）" in printed
+    assert all(model in printed for model in MODELS)
     assert {
         (request.reasoning_effort, request.temperature, request.max_tokens)
         for request in provider.requests
@@ -96,16 +159,26 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
     requests_seen = iter(provider.requests)
     for script_id, script in scripts.items():
         for index, model in enumerate(MODELS, 1):
-            for turn in range(1, len(script.turns) + 1):
+            for turn, group in enumerate(script.groups, 1):
+                if (script_id, model, turn) == undispatched:
+                    continue
                 request = next(requests_seen)
                 assert request.model == model
                 prompt = request.messages[-1]["content"]
                 assert isinstance(prompt, str)
                 assert f"你们的关系：{script.relation}" in prompt
-                assert script.turns[turn - 1].text in prompt
+                assert group[-1].at.strftime("%H:%M") in prompt.splitlines()[0]
+                for message in group:
+                    stamp = f"{message.at.month}月{message.at.day}日 {message.at:%H:%M}"
+                    assert f'{stamp} 对方："{message.text}"' in prompt
+                assert all(
+                    message.text not in prompt
+                    for future in script.groups[turn:]
+                    for message in future
+                )
                 for previous in range(1, turn):
                     present = f'"候选{index}第{previous}轮' in prompt
-                    assert present is ((script_id, model, previous) != failure)
+                    assert present is ((script_id, model, previous) not in hides_reply)
                 assert all(
                     f'"候选{other}第' not in prompt for other in range(1, 5) if other != index
                 )
@@ -114,6 +187,13 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
     review = (out / "review.md").read_text(encoding="utf-8")
     answers = loads((out / "answers.json").read_text(encoding="utf-8"))
     stats = loads((out / "statistics.json").read_text(encoding="utf-8"))
+    page = (out / "review.html").read_text(encoding="utf-8")
+    assert {path.name for path in out.iterdir()} == {
+        "review.md",
+        "review.html",
+        "answers.json",
+        "statistics.json",
+    }
     assert set(answers) == set(scripts)
     assert len({tuple(mapping.values()) for mapping in answers.values()}) == len(scripts)
     for script_id, script in scripts.items():
@@ -121,28 +201,99 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
         excerpt = review.split(heading, 1)[1].split("\n## ", 1)[0]
         for letter, model in answers[script_id].items():
             version = excerpt.split(f"### 版本 {letter}\n", 1)[1].split("\n### ", 1)[0]
-            assert f"候选{MODELS.index(model) + 1}第1轮" in version
+            if (script_id, model, 1) != undispatched:
+                assert f"候选{MODELS.index(model) + 1}第1轮" in version
             assert "评分 ______" in version
+            assert version.count("#### 第 ") == len(script.groups)
 
     for invisible in (*MODELS, "网关返回了不可解析的结果", "invalid_output", "不想把心里话发出去"):
         assert invisible not in review
-    assert review.count("（已读，没回）") == 1
-    assert "2026-12-03 11:38 阿宁" in review
-
-    script_id, model, turn = failure
-    failed = [row for row in stats["rounds"] if row["result"] != "ok"]
-    assert len(failed) == 1
-    assert failed[0]["result"] == "invalid_output"
+        assert invisible not in page
+    assert review.count("（这一组生成失败）") == 3
+    assert review.count("（本组暂未回复）") == 2
+    groups_at_midday = review.split("#### 第 6 组\n")[1:]
+    together = next(group for group in groups_at_midday if "2026-12-03 11:38 阿宁" in group)
     assert (
-        failed[0]["script"],
-        answers[script_id][failed[0]["version"]],
-        failed[0]["round"],
-    ) == failure
+        together.index("11:38 阿宁") < together.index("11:42 阿宁") < together.index("11:45 阿宁")
+    )
+    assert "11:45 姜海怡" in together.split("#### 第 7 组", 1)[0]
+
+    match = search(r'<script id="blind-data" type="application/json">(.*?)</script>', page)
+    assert match is not None
+    assert "<!--<script>" not in match[1]
+    data = loads(match[1])
+    assert set(data) == {"run_id", "scripts"}
+    assert data["run_id"] == out.name
+    page_scripts = data["scripts"]
+    assert [script["id"] for script in page_scripts] == list(scripts)
+    expected_ids = set()
+    page_messages = {}
+    for (script_id, script), page_script in zip(scripts.items(), page_scripts, strict=True):
+        groups = page_script["groups"]
+        numbers = range(1, len(script.groups) + 1)
+        assert [group["number"] for group in groups] == list(numbers)
+        for number, group in zip(numbers, groups, strict=True):
+            assert set(group["versions"]) == set("ABCD")
+            for letter in "ABCD":
+                case = script_id, answers[script_id][letter], number
+                prefix = f"{script_id}/{letter}/g{number}/"
+                version = group["versions"][letter]
+                if case in failures:
+                    assert version == {"status": "failed", "messages": []}
+                    continue
+                elif case in silent:
+                    assert version == {
+                        "status": "silent",
+                        "messages": [{"id": prefix + "silent", "text": "（本组暂未回复）"}],
+                    }
+                    parts = ["silent"]
+                else:
+                    assert set(version) == {"status", "messages"}
+                    assert version["status"] == "reply"
+                    assert all(set(message) == {"id", "text"} for message in version["messages"])
+                    parts = ["1", "2"] if case == two_replies else ["1"]
+                    if number == 7:
+                        assert version["messages"][0]["text"].endswith("<!--<script></script>")
+                message_ids = [prefix + part for part in parts]
+                expected_ids.update(message_ids)
+                assert [message["id"] for message in version["messages"]] == message_ids
+                page_messages.update(
+                    (message["id"], message["text"]) for message in version["messages"]
+                )
+    assert page_messages.keys() == expected_ids
+
+    script_id, model, group_no = two_replies
+    letter = next(letter for letter, candidate in answers[script_id].items() if candidate == model)
+    second_id = f"{script_id}/{letter}/g{group_no}/2"
+    assert page_messages[second_id] == second_text
+    assert stats["metrics"][model]["mentor_tone"]["hits"] == [
+        {"id": second_id, "script": script_id, "group": group_no, "text": second_text},
+    ]
+
+    rows = {
+        (row["script"], answers[row["script"]][row["version"]], row["round"]): row
+        for row in stats["rounds"]
+    }
+    assert len(stats["rounds"]) == len(rows) == 96
+    assert {case: row["result"] for case, row in rows.items() if row["result"] != "ok"} == failures
+    assert rows[seen]["reply"] == "seen_no_reply"
+    assert rows[later]["reply"] == "later"
+    assert rows[invalid]["reply"] is rows[gateway]["reply"] is rows[undispatched]["reply"] is None
+    assert rows[undispatched]["cost_yuan"] == "0"
+    assert rows[gateway]["cost_yuan"] is None
+    for case, cost in expected_costs.items():
+        assert rows[case]["cost_yuan"] == (str(cost) if cost is not None else None), case
     for model in MODELS:
+        known_cost = sum(
+            cost
+            for (_, candidate, _), cost in expected_costs.items()
+            if candidate == model and cost is not None
+        )
         assert stats["models"][model] == {
-            "known_cost_yuan": str(price * 30),
-            "unknown_cost_rounds": 0,
+            "known_cost_yuan": str(known_cost),
+            "unknown_cost_rounds": int(model == gateway[1]),
         }
+        assert stats["metrics"][model]["reply_choices"]["ok_groups"] == 24 - int(model != later[1])
 
     (out / "review.md").write_text(review.replace("评分 ______", "评分 9/10", 1), encoding="utf-8")
     scored = {path.name: path.read_bytes() for path in out.iterdir()}
@@ -150,6 +301,106 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
         await blind.run_blind(config, MODELS, out, provider=provider)
     assert {path.name: path.read_bytes() for path in out.iterdir()} == scored
     assert ledger_opens == 1
+
+
+def test_blind_metrics_count_visible_messages_and_keep_hit_ids() -> None:
+    metrics = blind._Metrics()
+    revisit = blind._Revisit(after=datetime(2026, 12, 1, tzinfo=TZ), keywords=["面试", "衣服"])
+    scenarios = [
+        (0, ["好累"], ["我刚下课 随时找我 面试咋样？"]),
+        (1, ["你在干嘛", "我在找衣服"], ["我正在看衣服", "面试还顺利吗"]),
+        (1, ["我们去哪吃"], ["衣服还没选？", "你想吃啥", "我听着"]),
+        (1, ["笑死"], ["哈" * 161]),
+    ]
+    lengths = []
+    for number, (hour, inbound, drafts) in enumerate(scenarios, 1):
+        output = ChatOutput.model_validate(
+            {
+                "reply": "now",
+                "inner_thought": "随口回",
+                "messages": [
+                    {"key": f"m{index}", "text": text} for index, text in enumerate(drafts, 1)
+                ],
+            }
+        )
+        result = blind._Round(
+            str(number),
+            dispatched=True,
+            reply="now",
+            drafts=tuple(drafts),
+            replies=tuple(part.text for part in split_messages(output)),
+        )
+        group = [
+            blind._ScriptTurn(at=datetime(2026, 12, 1, hour, minute, tzinfo=TZ), text=text)
+            for minute, text in enumerate(inbound)
+        ]
+        metrics.record("script", "B", number, group, revisit, result, "ok")
+        lengths.append(sum(map(len, drafts)))
+
+    silent = [blind._ScriptTurn(at=datetime(2026, 12, 1, 2, tzinfo=TZ), text="拜拜")]
+    metrics.record("script", "B", 5, silent, revisit, blind._Round("5", reply="later"), "ok")
+    metrics.record(
+        "script", "B", 6, silent, revisit, blind._Round("6", reply="seen_no_reply"), "ok"
+    )
+    metrics.record("script", "B", 7, silent, revisit, blind._Round("7"), "invalid_output")
+    summary = metrics.summary()
+    assert summary["bubbles"] == {
+        "spoken_groups": 4,
+        "counts": {"1": 1, "2": 1, "3": 1, "4+": 1},
+        "average": 2.75,
+    }
+    assert summary["draft_length"] == {
+        "messages": 7,
+        "average_chars": sum(lengths) / 7,
+        "groups": [
+            {"script": "script", "group": index, "total_chars": length}
+            for index, length in enumerate(lengths, 1)
+        ],
+    }
+    assert summary["reply_choices"] == {
+        "ok_groups": 6,
+        "counts": {"now": 4, "later": 1, "seen_no_reply": 1},
+    }
+    assert summary["technical_results"] == {
+        "ok": 6,
+        "invalid_output": 1,
+        "gateway_failure": 0,
+        "not_dispatched": 0,
+    }
+    assert summary["questions"]["groups"] == 3
+    expected_hits = {
+        "questions": [(1, 1), (2, 2), (3, 1), (3, 2)],
+        "self_reports": [(1, 1)],
+        "mentor_tone": [(1, 1), (3, 3)],
+        "revisits": [(2, 2), (3, 1)],
+    }
+    for kind, positions in expected_hits.items():
+        actual = summary[kind]
+        assert actual["hits"] == [
+            {
+                "id": f"script/B/g{group}/{index}",
+                "script": "script",
+                "group": group,
+                "text": scenarios[group - 1][2][index - 1],
+            }
+            for group, index in positions
+        ]
+        if kind != "questions":
+            assert actual["count"] == len(positions)
+
+
+def test_blind_metrics_ignore_unsent_draft_length() -> None:
+    metrics = blind._Metrics()
+    inbound = [blind._ScriptTurn(at=datetime(2026, 12, 1, 2, tzinfo=TZ), text="拜拜")]
+    spoken = blind._Round("spoken", reply="now", drafts=("回头见",), replies=("回头见",))
+    silent = blind._Round("silent", reply="seen_no_reply", drafts=("哈" * 80,))
+    metrics.record("script", "A", 1, inbound, None, spoken, "ok")
+    metrics.record("script", "A", 2, inbound, None, silent, "ok")
+    assert metrics.summary()["draft_length"] == {
+        "messages": 1,
+        "average_chars": 3,
+        "groups": [{"script": "script", "group": 1, "total_chars": 3}],
+    }
 
 
 def test_blind_script_requires_relation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -161,6 +412,50 @@ def test_blind_script_requires_relation(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(blind, "_SCRIPTS", tmp_path)
     with pytest.raises(ConfigError, match="无法读入盲评脚本"):
         blind._load_scripts()
+
+
+def test_blind_script_rejects_explicit_empty_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = (blind._SCRIPTS / "01-new-classmate.yaml").read_text(encoding="utf-8")
+    (tmp_path / "empty-group.yaml").write_text(
+        fixture.replace("    group: 3\n", "    group:\n", 1), encoding="utf-8"
+    )
+    monkeypatch.setattr(blind, "_SCRIPTS", tmp_path)
+    with pytest.raises(ConfigError, match="无法读入盲评脚本"):
+        blind._load_scripts()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "location", ["输出目录名", "脚本文件名"], ids=["output-dir", "script-file"]
+)
+async def test_blind_refuses_candidate_names_before_reserving_output_or_opening_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str
+) -> None:
+    config = load_config(Path("config/rehearsal.toml"), read_dotenv=False)
+    root = tmp_path / "var"
+    out = root / "blind"
+    provider = FakeProvider(RealClock(), [])
+    if location == "输出目录名":
+        out = root / f"blind-{MODELS[-1].upper()}"
+    else:
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        fixture = (blind._SCRIPTS / "01-new-classmate.yaml").read_text(encoding="utf-8")
+        (scripts / f"01-{MODELS[0].upper()}.yaml").write_text(fixture, encoding="utf-8")
+        monkeypatch.setattr(blind, "_SCRIPTS", scripts)
+
+    async def unexpected_open(*args, **kwargs) -> None:
+        pytest.fail("文件名含候选名时不能打开模型")
+
+    monkeypatch.setattr(blind, "_VAR_ROOT", root)
+    monkeypatch.setattr(blind.LLM, "open", unexpected_open)
+    with pytest.raises(ConfigError, match=f"{location}含有候选模型名，请改名"):
+        await blind.run_blind(config, MODELS, out, provider=provider)
+
+    assert not provider.requests
+    assert not root.exists()
 
 
 @pytest.mark.asyncio
@@ -179,7 +474,7 @@ async def test_blind_publishes_no_files_if_staging_write_fails(
         return FakeLLM()
 
     async def fake_probe(llm, config, script, model) -> list[blind._Round]:
-        return [blind._Round(str(index)) for index, _ in enumerate(script.turns)]
+        return [blind._Round(str(index)) for index, _ in enumerate(script.groups)]
 
     monkeypatch.setattr(blind, "_VAR_ROOT", tmp_path)
     monkeypatch.setattr(blind.LLM, "open", fake_open)
@@ -188,21 +483,30 @@ async def test_blind_publishes_no_files_if_staging_write_fails(
 
     with monkeypatch.context() as fail:
 
-        def fail_second_write(self: Path, *args, **kwargs) -> int:
-            if self.name == "answers.json":
-                assert (self.parent / "review.md").is_file()
+        def fail_last_write(self: Path, *args, **kwargs) -> int:
+            if self.name == "review.html":
+                assert {path.name for path in self.parent.iterdir()} == {
+                    "review.md",
+                    "answers.json",
+                    "statistics.json",
+                }
                 assert not list(out.iterdir())
                 raise OSError("simulate a full disk")
             return write_text(self, *args, **kwargs)
 
-        fail.setattr(Path, "write_text", fail_second_write)
+        fail.setattr(Path, "write_text", fail_last_write)
         with pytest.raises(ConfigError, match="无法发布"):
             await blind.run_blind(config, MODELS, out)
 
     assert not list(out.iterdir())
     assert list(tmp_path.iterdir()) == [out]
     await blind.run_blind(config, MODELS, out)
-    assert {path.name for path in out.iterdir()} == {"review.md", "answers.json", "statistics.json"}
+    assert {path.name for path in out.iterdir()} == {
+        "review.md",
+        "answers.json",
+        "statistics.json",
+        "review.html",
+    }
 
 
 @pytest.mark.asyncio
