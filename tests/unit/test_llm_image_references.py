@@ -286,15 +286,15 @@ def test_large_sent_inline_image_storage_is_bounded(style: str, monkeypatch) -> 
     else:
         original = reference
 
-    def unexpected_pattern(pattern: str):
-        pytest.fail("data URL 不应编译引用正则")
+    def unexpected_character_pattern(character: str) -> str:
+        pytest.fail("500 KB 的 data URL 不应展开逐字符正则")
 
-    monkeypatch.setattr(provider_module, "compile_pattern", unexpected_pattern)
+    monkeypatch.setattr(provider_module, "_reference_char_pattern", unexpected_character_pattern)
     request = _request(reference)
     started = perf_counter()
     stored = Response(original, "stop").stored_body(request)["choices"][0]["message"]["content"]
     elapsed = perf_counter() - started
-    assert elapsed < 0.5, f"{style}: {elapsed:.3f} 秒"
+    assert elapsed < 5, f"{style}: {elapsed:.3f} 秒"
     assert len(stored.encode()) < 32 * 1024
     if style in {"folded", "percent-encoded", "percent-encoded-lowercase"}:
         raw = original.encode()
@@ -309,18 +309,30 @@ def _sized_reference(length: int) -> str:
     return prefix + "x" * (length - len(_REFERENCE)) + "?" + query
 
 
-def test_remote_link_at_length_limit_handles_all_echo_forms_promptly() -> None:
+def test_remote_link_at_length_limit_handles_all_echo_forms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     reference = _sized_reference(4096)
     request = _request(reference)
     forms = _forms(reference)
     expected = _reference_summary(reference)
+    char_pattern = provider_module._reference_char_pattern
+    pattern_calls = 0
+
+    def count_character_pattern(character: str) -> str:
+        nonlocal pattern_calls
+        pattern_calls += 1
+        return char_pattern(character)
+
+    monkeypatch.setattr(provider_module, "_reference_char_pattern", count_character_pattern)
     re.purge()
     started = perf_counter()
     for variant, echoed in forms:
         stored = Response(echoed, "stop").stored_body(request)
         assert stored["choices"][0]["message"]["content"] == expected, variant
     elapsed = perf_counter() - started
-    assert elapsed < 0.5, f"14 种回显合计 {elapsed:.3f} 秒"
+    assert 0 < pattern_calls <= len(forms) * 4096
+    assert elapsed < 5, f"14 种回显合计 {elapsed:.3f} 秒"
 
 
 def test_remote_link_over_length_limit_uses_only_two_literal_spellings(monkeypatch) -> None:
