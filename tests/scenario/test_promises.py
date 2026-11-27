@@ -24,6 +24,7 @@ _STATE = "SELECT status, run_seq, chances_used, interrupts FROM public.promises"
 _NEXT_DUE = """
     SELECT due_world_time FROM public.mailbox WHERE kind = 'promise_due' AND status = 'pending'
 """
+_SEND_FAILED_AT = "SELECT world_time FROM public.domain_events WHERE event_type = %s"
 
 
 def _response(
@@ -197,11 +198,48 @@ async def test_a_question_known_not_to_have_been_sent_uses_one_chance(
         assert await _receive(chat) == first_received
         assert len(chat.provider.requests) == 2
         [(next_due,)] = await chat.select(_NEXT_DUE)
-        assert _THURSDAY + timedelta(minutes=30) <= next_due < _THURSDAY + timedelta(minutes=31)
+        if first_question.outcome == "failed":
+            [(failed_at,)] = await chat.select(_SEND_FAILED_AT, (EventType.SEND_FAILED,))
+            assert next_due == failed_at + timedelta(minutes=30)
+        else:
+            assert _THURSDAY + timedelta(minutes=30) <= next_due < _THURSDAY + timedelta(minutes=31)
+
+        await chat.clock.advance_to(next_due - timedelta(minutes=1))
+        assert await _receive(chat) == first_received
+        assert len(chat.provider.requests) == 2
 
         await chat.clock.advance_to(next_due + timedelta(minutes=1))
         assert await chat.select(_STATE) == [("fulfilled", 2, 1, 0)]
-        assert (await _receive(chat)).count(_QUESTION) == 1
+        assert await _receive(chat) == [*first_received, _GREETING, _QUESTION]
+        assert len(chat.provider.requests) == 3
+
+
+async def test_ordinary_reply_can_ask_during_the_proactive_cooldown(sandbox_database):
+    ordinary = _response(_QUESTION, asks={"P1": 0})
+    steps = (SendStep(), SendStep(), SendStep(outcome="failed"))
+    async with _scenario(sandbox_database, _promise(), _ask(), ordinary, send_steps=steps) as chat:
+        await _register(chat)
+        await chat.clock.advance_to(_THURSDAY + timedelta(minutes=1))
+        assert await chat.select(_STATE) == [("pending", 2, 1, 0)]
+        assert await _receive(chat) == [_PROMISE, _GREETING]
+        [(failed_at,)] = await chat.select(_SEND_FAILED_AT, (EventType.SEND_FAILED,))
+        [(next_due,)] = await chat.select(_NEXT_DUE)
+        assert next_due == failed_at + timedelta(minutes=30)
+
+        await chat.clock.advance_to(failed_at + timedelta(minutes=1))
+        chat.inbound("在", 2)
+        await chat.advance(10)
+        assert await chat.select(_STATE) == [("fulfilled", 2, 1, 0)]
+        assert await _receive(chat) == [_PROMISE, _GREETING, _QUESTION]
+        assert await chat.select(_NEXT_DUE) == [(next_due,)]
+        assert len(chat.provider.requests) == 3
+        context = _context(chat.provider.requests[-1])
+        assert "[P1] 你之前答应过" in context and '对方："在"' in context
+
+        await chat.clock.advance_to(next_due + timedelta(minutes=1))
+        assert await chat.select(_STATE) == [("fulfilled", 2, 1, 0)]
+        assert await chat.select(_NEXT_DUE) == []
+        assert await _receive(chat) == [_PROMISE, _GREETING, _QUESTION]
         assert len(chat.provider.requests) == 3
 
 

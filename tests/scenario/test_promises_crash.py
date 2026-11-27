@@ -1,4 +1,7 @@
+from datetime import timedelta
+
 import pytest
+from test_promises import _NEXT_DUE, _ask, _scenario
 from test_terminal_chat import (
     _CHAT_ARGS,
     _FAKE_CLI,
@@ -10,6 +13,7 @@ from test_terminal_chat import (
     _simulated_deliveries,
 )
 
+from human.store.chat import read_character
 from human.store.db import connect
 
 pytestmark = pytest.mark.asyncio
@@ -85,6 +89,7 @@ async def test_sigkill_during_a_promise_batch_does_not_repeat_the_question(
         )
         assert (await _received(sandbox.config)).count(target) == int(delivered)
 
+    _, restart_at = await read_character(sandbox.config, resume_thoughts=True)
     await _invoke_cli(sandbox.path, *_CHAT_ARGS, launcher=_RECOVERY_CLI)
     assert await _rows(
         sandbox.config,
@@ -98,14 +103,21 @@ async def test_sigkill_during_a_promise_batch_does_not_repeat_the_question(
             WHERE content IN ('在吗', '面试咋样') ORDER BY seq_in_batch
             """,
         ) == [(_GREETING, "sent"), (_QUESTION, "cancelled")]
-        assert _QUESTION not in await _received(sandbox.config)
+        before_retry = await _received(sandbox.config)
+        assert _QUESTION not in before_retry
+        [(next_due,)] = await _rows(sandbox.config, _NEXT_DUE)
+        assert next_due == restart_at + timedelta(minutes=30)
 
-    await _invoke_cli(
-        sandbox.path,
-        *_CHAT_ARGS,
-        launcher=_FAKE_CLI if target == _GREETING else _RECOVERY_CLI,
-        inputs=b"/time +2h\n",
-    )
+        async with _scenario(sandbox.config, _ask()) as resumed:
+            await resumed.clock.advance_to(next_due - timedelta(minutes=1))
+            assert await _received(sandbox.config) == before_retry
+            assert resumed.provider.requests == []
+
+            await resumed.clock.advance_to(next_due + timedelta(minutes=1))
+            assert await _received(sandbox.config) == [*before_retry, _GREETING, _QUESTION]
+            assert len(resumed.provider.requests) == 1
+    else:
+        await _invoke_cli(sandbox.path, *_CHAT_ARGS, launcher=_RECOVERY_CLI, inputs=b"/time +2h\n")
     assert await _rows(sandbox.config, "SELECT status, chances_used FROM public.promises") == [
         (final_status, final_chances)
     ]
