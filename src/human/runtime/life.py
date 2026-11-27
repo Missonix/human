@@ -16,7 +16,7 @@ from human.core.errors import ConfigError, LifeProgressChanged, LLMFailure
 from human.core.rng import Rng
 from human.llm.provider import Provider
 from human.llm.service import LLM
-from human.mind.chat import ChatOutput, build_chat_prompt
+from human.mind.chat import build_chat_prompt, chat_output_for
 from human.runtime.schedule import activity_at
 from human.store.chat import (
     ChatStore,
@@ -26,9 +26,9 @@ from human.store.chat import (
     ThoughtInput,
     complete_thought,
     deliver_read_receipt,
-    fail_thought,
-    may_dispatch_thought,
     next_work,
+    prepare_thought,
+    process_promise_due,
     queue_retry,
     read_character,
     read_inbound,
@@ -42,6 +42,7 @@ from human.store.chat_outbox import (
     confirm_sent,
     fail_send,
     finish_reconcile,
+    mark_reconcile_unmatched,
     matching_receipt,
     prepare_reconcile,
     process_thought_done,
@@ -83,7 +84,9 @@ type MailboxAction = ThoughtInput | Delivery | ReadReceipt | Reconciliation
 @dataclass(frozen=True, slots=True)
 class MailboxStep:
     action: MailboxAction | None = None
-    after_commit_hook: Literal["after_read"] | None = None
+    after_commit_hook: Literal["after_read", "after_promise_due", "after_promise_claim"] | None = (
+        None
+    )
     idle: bool = False
     next_due: datetime | None = None
 
@@ -100,11 +103,16 @@ class Life:
     def __post_init__(self) -> None:
         self._inputs: deque[Input] = deque()
         self._wake: ClockQueue[None] = self.clock.queue()
-        self._thought_slots = self.clock.semaphore(3)
+        self._thought_slots = self.clock.semaphore(
+            min(3, self.store.config.llm.provider.max_concurrency)
+        )
         self._thoughts: set[TaskHandle[None]] = set()
 
     def submit(self, item: Input) -> None:
         self._inputs.append(item)
+        self.wake()
+
+    def wake(self) -> None:
         self._wake.put(None)
 
     async def stop(self, *, progress_at: datetime | None = None) -> None:
@@ -243,66 +251,56 @@ class Life:
                 return MailboxStep(action=ReadReceipt(item, room.channel))
             if item.kind == "reconcile":
                 return MailboxStep(action=Reconciliation(UUID(item.ref)))
+            if item.kind == "promise_due":
+                queued = await process_promise_due(tx, item)
+                return MailboxStep(after_commit_hook="after_promise_due" if queued else None)
             if item.kind == "thought_done":
-                await process_thought_done(tx, item, self.rng)
+                claimed = await process_thought_done(tx, item, self.rng)
                 self._check("before_thought_done_commit")
-            else:
-                await queue_retry(tx, item)
+                return MailboxStep(after_commit_hook="after_promise_claim" if claimed else None)
+            await queue_retry(tx, item)
             return MailboxStep()
 
     async def _think(self, llm: LLM, inputs: ThoughtInput) -> None:
         intent = inputs.thought
         async with self._thought_slots:
-            if not await self._thought_may_call(intent.id):
-                self._wake.put(None)
+            async with self.store.transaction(self.clock, "拍摄私聊思考快照") as tx:
+                activity = activity_at(tx.now, self.store.config.runtime)
+                prepared = await prepare_thought(tx, inputs, activity)
+            if prepared is None:
+                self.wake()
                 return
-            now = self.clock.now()
-            activity = activity_at(now, self.store.config.runtime)
+            promises, snapshot = prepared
             prompt = build_chat_prompt(
-                now,
+                promises.validation_basis,
                 activity,
                 inputs.peer_name,
                 inputs.history,
                 read_watermark_seq=intent.watermark,
                 relationship=None,
+                due_promises=promises.due_promises,
+                proactive=intent.trigger == "promise",
             )
-            snapshot = {
-                "conversation_id": str(intent.conversation_id),
-                "peer_name": inputs.peer_name,
-                "world_time": now.isoformat(),
-                "activity": activity,
-                "message_ids": [str(value) for value in inputs.message_ids],
-                "based_on_version": intent.version,
-                "read_watermark_seq": intent.watermark,
-            }
+            payload: dict[str, object]
             try:
                 result = await llm.call(
                     route="chat",
                     messages=prompt,
-                    output=ChatOutput,
+                    output=chat_output_for(promises),
                     trace_id=intent.trace_id,
                 )
             except LLMFailure as error:
-                async with self.store.transaction(self.clock, "记录思考失败") as tx:
-                    await fail_thought(tx, intent, type(error).__name__, snapshot)
+                payload = {"failure": type(error).__name__}
             else:
-                async with self.store.transaction(self.clock, "提交私聊思考结果") as tx:
-                    await complete_thought(
-                        tx,
-                        intent,
-                        {
-                            "output": result.output.model_dump(mode="json"),
-                            "model": result.model,
-                            "call_ids": [str(value) for value in result.call_ids],
-                        },
-                        snapshot,
-                    )
-                self._check("before_thought_wake")
-        self._wake.put(None)
-
-    async def _thought_may_call(self, thought_id: UUID) -> bool:
-        async with self.store.transaction(self.clock, "核对思考派发") as tx:
-            return await may_dispatch_thought(tx, thought_id)
+                payload = {
+                    "output": result.output.model_dump(mode="json"),
+                    "model": result.model,
+                    "call_ids": [str(value) for value in result.call_ids],
+                }
+            async with self.store.transaction(self.clock, "提交私聊思考结果") as tx:
+                await complete_thought(tx, intent, payload, snapshot)
+            self._check("before_thought_wake")
+        self.wake()
 
     def _send_deadline(self) -> datetime:
         seconds = self.store.config.runtime.send_timeout_seconds
@@ -331,15 +329,22 @@ class Life:
             async with self.store.transaction(self.clock, "记录发送失败") as tx:
                 await fail_send(tx, delivery.entry, uncertain=not isinstance(error, SendFailed))
         else:
+            registered = False
             async with self.store.transaction(self.clock, "确认发出") as tx:
-                if not await confirm_sent(tx, delivery.entry.id, receipt):
+                confirmation = await confirm_sent(tx, delivery.entry.id, receipt)
+                if not confirmation:
                     await fail_send(tx, delivery.entry, uncertain=True)
+                else:
+                    registered = confirmation.registered_promise
+            if registered:
+                self._check("after_promise_registration")
 
     async def _reconcile(self, entry_id: UUID) -> None:
         async with self.store.transaction(self.clock, "核对发件箱条目") as tx:
+            lookup_at = tx.now
             delivery = await prepare_reconcile(tx, entry_id)
             if delivery is None:
-                await finish_reconcile(tx, entry_id)
+                await finish_reconcile(tx, entry_id, lookup_at=lookup_at)
                 return
         try:
             async with self.clock.timeout_at(self._send_deadline()):
@@ -351,13 +356,23 @@ class Life:
                 )
         except (TimeoutError, SendFailed, SendUncertain):
             receipts = ()
+        registered = False
         async with self.store.transaction(self.clock, "提交对账结果") as tx:
             receipt = await matching_receipt(
                 tx, delivery, receipts, exact=self.channel.echo_client_ref
             )
-            if receipt is not None:
-                await confirm_sent(tx, entry_id, receipt)
-            await finish_reconcile(tx, entry_id)
+            confirmation = (
+                await confirm_sent(tx, entry_id, receipt) if receipt is not None else None
+            )
+            if confirmation is None:
+                await mark_reconcile_unmatched(tx, entry_id)
+            else:
+                registered = confirmation.registered_promise
+            await finish_reconcile(
+                tx, entry_id, lookup_at=lookup_at, confirmed=confirmation is not None
+            )
+        if registered:
+            self._check("after_promise_registration")
 
 
 async def start_runtime(
@@ -371,7 +386,7 @@ async def start_runtime(
         raise ConfigError(
             "模拟私聊只接受沙盒和排练环境，请用 config/sandbox.toml 或 config/rehearsal.toml。"
         )
-    character_id, progress = await read_character(config)
+    character_id, progress = await read_character(config, resume_thoughts=True)
     clock: Clock
     if config.clock.mode == ClockMode.SIM:
         if provider_factory is None:

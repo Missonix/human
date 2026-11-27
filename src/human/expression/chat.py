@@ -15,12 +15,8 @@ class MessagePart:
 
 
 def split_messages(output: ChatOutput) -> list[MessagePart]:
-    detail_keys = {detail.message_key for detail in output.new_details}
     parts = []
     for message in output.messages:
-        if message.key in detail_keys:
-            parts.append(MessagePart(message.key, message.text))
-            continue
         remaining = message.text
         while len(remaining) > MAX_MESSAGE_LENGTH:
             window = remaining[:MAX_MESSAGE_LENGTH]

@@ -44,6 +44,8 @@ async def test_migration_creates_schema_and_rerun_preserves_ledger(empty_databas
             "messages",
             "outbox",
             "people",
+            "promise_sources",
+            "promises",
             "reservations",
             "schema_migrations",
             "self_facts",
@@ -102,7 +104,7 @@ async def test_llm_migrations_preserve_existing_calls_and_create_nullable_runner
                 (fresh_id, character_id),
             )
         ).fetchone() == (True, "abandoned")
-        assert await migrate(conn) == (3, 4)
+        assert await migrate(conn) == (3, 4, 5)
         assert await (
             await conn.execute("SELECT status, runner_id FROM public.llm_calls ORDER BY status")
         ).fetchall() == [("abandoned", None), ("ok", None)]

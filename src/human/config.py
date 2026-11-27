@@ -21,6 +21,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
 
 from human.core.environment import ClockMode, Environment
 from human.core.errors import ConfigError
+from human.promises.dates import PromiseDateRules
 
 _SOURCE_ROOT = Path(__file__).resolve().parents[2]
 _ROOT = _SOURCE_ROOT if (_SOURCE_ROOT / "pyproject.toml").is_file() else Path.cwd()
@@ -113,6 +114,11 @@ class RuntimeConfig(_ConfigModel):
     send_timeout_seconds: PositiveSeconds = 10
     real_idle_seconds: PositiveSeconds = 30
     sim_idle_seconds: PositiveSeconds = 3600
+    promise_max_chances: Annotated[int, Field(ge=1, strict=True)] = 3
+    promise_max_interrupts: Annotated[int, Field(ge=0, strict=True)] = 3
+    promise_retry_minutes: PositiveSeconds = 30
+    promise_interrupt_minutes: PositiveSeconds = 10
+    promise_dates: PromiseDateRules = Field(default_factory=PromiseDateRules)
 
     def model_post_init(self, __context: object) -> None:
         if self.sleep_at.tzinfo or self.wake_at.tzinfo or self.sleep_at == self.wake_at:

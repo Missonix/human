@@ -28,7 +28,7 @@ from human.llm.provider import Provider
 from human.llm.service import open_ledger
 from human.runtime.blind import run_blind
 from human.runtime.fake import TerminalFakeProvider
-from human.runtime.life import Life, ModeChange, TimeJump, start_runtime, switch_mode
+from human.runtime.life import Life, TimeJump, start_runtime, switch_mode
 from human.store.chat import Inbound, Mode
 from human.store.events import append_event
 from human.store.migrate import migrate, migration_status
@@ -347,7 +347,8 @@ async def _terminal_line(life: Life, name: str, line: str) -> bool:
         arg = line.removeprefix("/mode").strip()
         if arg not in ("normal", "paused"):
             raise ConfigError("请用 /mode normal 或 /mode paused。")
-        life.submit(ModeChange(cast(Mode, arg)))
+        await switch_mode(life.store.config, cast(Mode, arg))
+        life.wake()
     elif line.startswith("/time"):
         if not isinstance(life.clock, SimClock):
             raise ConfigError("/time 只在沙盒里可用。")
@@ -380,7 +381,7 @@ async def _chat(config: Config, name: str, *, fake: bool, speed: float) -> None:
         return sim
 
     def fake_factory(clock: Clock) -> Provider:
-        return TerminalFakeProvider(clock, rng)
+        return TerminalFakeProvider(clock, rng, date_rules=config.runtime.promise_dates)
 
     def show_activity() -> None:
         assert sim is not None

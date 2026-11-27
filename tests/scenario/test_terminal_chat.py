@@ -29,7 +29,7 @@ cli.load_config = partial(load_config, read_dotenv=False, for_test=True)
 _SCRIPTED_CLI = (
     _CLI_BOOTSTRAP
     + """
-def scripted_provider(clock, rng):
+def scripted_provider(clock, rng, *, date_rules):
     return FakeProvider(clock, [
         Response('{"reply":"now","inner_thought":"打个招呼",'
                  '"messages":[{"key":"m1","text":"你好呀"}],"new_details":[]}', "stop"),
@@ -68,7 +68,7 @@ from human.channels.cli_sim import CliSim, SendStep
 async def stop_before_receipt(receipt):
     stop_at_marker(receipt.channel_receipt)
 
-def scripted_provider(clock, rng):
+def scripted_provider(clock, rng, *, date_rules):
     return FakeProvider(clock, [Response(
         '{"reply":"now","inner_thought":"就照实说",'
         '"messages":[{"key":"m1","text":"我今天去了图书馆"}],'
@@ -97,7 +97,7 @@ class StopAfterJump(TerminalInput):
         return line
 
 cli.TerminalInput = StopAfterJump
-cli.TerminalFakeProvider = lambda clock, rng: FakeProvider(clock, [])
+cli.TerminalFakeProvider = lambda clock, rng, *, date_rules: FakeProvider(clock, [])
 cli.app()
 """
 )
@@ -117,7 +117,7 @@ def observe_clock(config, clock, **kwargs):
     return CliSim(config, clock, **kwargs)
 
 cli.CliSim = observe_clock
-cli.TerminalFakeProvider = lambda clock, rng: FakeProvider(clock, [])
+cli.TerminalFakeProvider = lambda clock, rng, *, date_rules: FakeProvider(clock, [])
 cli.app()
 """
 )
@@ -125,10 +125,12 @@ cli.app()
 _RECOVERY_CLI = (
     _CLI_BOOTSTRAP
     + """
-cli.TerminalFakeProvider = lambda clock, rng: FakeProvider(clock, [])
+cli.TerminalFakeProvider = lambda clock, rng, *, date_rules: FakeProvider(clock, [])
 cli.app()
 """
 )
+
+_FAKE_CLI = _CLI_BOOTSTRAP + "\ncli.app()\n"
 
 
 async def _start_cli(config, *args, launcher, launcher_args=()):
@@ -186,6 +188,22 @@ async def test_chat_reads_from_a_pipe_and_shuts_down_at_eof(database_factory):
     assert output.count("姜海怡：已读") == 2, output
     assert "姜海怡：你好呀" in output
     assert "姜海怡：我刚吃完早饭" in output
+    print(output, end="")
+
+
+@pytest.mark.asyncio
+async def test_chat_pipe_delivers_a_thursday_follow_up(database_factory):
+    sandbox = await _monday_sandbox(database_factory)
+    output = await _invoke_cli(
+        sandbox.path,
+        *_CHAT_ARGS,
+        launcher=_FAKE_CLI,
+        inputs="周四我有个面试\n/time 2026-12-03 21:00\n".encode(),
+    )
+
+    assert "姜海怡：周四我问你" in output
+    assert output.count("姜海怡：面试咋样") == 1
+    assert (await _simulated_deliveries(sandbox.config))[-1].content == "面试咋样"
     print(output, end="")
 
 

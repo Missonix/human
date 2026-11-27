@@ -1,13 +1,15 @@
 from asyncio import sleep, timeout
 from dataclasses import dataclass
-from datetime import time
+from datetime import datetime, time, timedelta
 
 import pytest
 
 from human.channels.base import Conversation
 from human.channels.cli_sim import CliSim
 from human.config import Config, DurationRange, load_config
+from human.core.clock import TZ, RealClock
 from human.core.environment import Environment
+from human.llm.provider import OpenDesignProvider, Request, RequestRejected, Response
 from human.store.chat import Inbound, read_character
 from human.store.db import connect
 
@@ -122,3 +124,98 @@ async def test_live_private_chat_three_turns(database_factory, model: str) -> No
         assert expected_replies, "这三轮需至少验证一次从模型到送达的完整回复。"
     finally:
         await life.stop()
+
+
+class _CappedOpenDesign(OpenDesignProvider):
+    calls = 0
+
+    async def complete(self, request: Request) -> Response:
+        if self.calls >= 8:
+            raise RequestRejected()
+        self.calls += 1
+        return await super().complete(request)
+
+
+@pytest.mark.asyncio
+async def test_live_tonight_promise_is_delivered_then_fulfilled(database_factory) -> None:
+    from human.runtime.life import ModeChange, start_runtime
+
+    if datetime.now(TZ).time() >= time(23, 50):
+        pytest.fail("北京时间已经过了 23:50，请午夜后再运行今晚履约冒烟。", pytrace=False)
+
+    model = "deepseek-v4.1-flash"
+    async with timeout(300):
+        database = await database_factory(Environment.REHEARSAL)
+        config = _configure_turns(load_config(database.path, for_test=True), model)
+        runtime = config.runtime.model_copy(
+            update={
+                "promise_dates": config.runtime.promise_dates.model_copy(
+                    update={"today_offset_minutes": 2}
+                )
+            }
+        )
+        config = config.model_copy(update={"runtime": runtime})
+        provider = _CappedOpenDesign(
+            config.require_opendesign_api_key(),
+            base_url=config.llm.provider.base_url,
+            request_timeout_seconds=config.llm.provider.request_timeout_seconds,
+        )
+        life = await start_runtime(config, provider_factory=lambda _: provider)
+        try:
+            assert isinstance(life.clock, RealClock)
+            assert isinstance(life.channel, CliSim)
+            life.submit(ModeChange("normal"))
+            life.submit(
+                Inbound(
+                    _PEER,
+                    "我今晚有个面试，你等会问问我结果",
+                    channel_seq=1,
+                    self_account=config.character,
+                )
+            )
+            phone = Conversation(life.store.character_id, "cli_sim", config.character, _PEER)
+            async with connect(config) as conn:
+                while True:
+                    rows = await (
+                        await conn.execute(
+                            """
+                            SELECT p.when_text, p.due_world_time, said.sent_world_time,
+                                   said.outbox_id, asked.outbox_id,
+                                   ARRAY(SELECT model FROM public.llm_calls
+                                         WHERE call_id = ANY(said_decision.llm_call_ids)
+                                             AND status = 'ok'),
+                                   ARRAY(SELECT model FROM public.llm_calls
+                                         WHERE call_id = ANY(asked_decision.llm_call_ids)
+                                             AND status = 'ok')
+                            FROM public.promises p
+                            JOIN public.promise_sources s USING (promise_id)
+                            JOIN public.reservations r USING (reservation_id)
+                            JOIN public.outbox said ON said.outbox_id = r.outbox_id
+                            JOIN public.outbox asked ON asked.outbox_id = p.fulfilled_by_outbox_id
+                            JOIN public.decision_records said_decision
+                                ON said_decision.decision_id = said.decision_id
+                            JOIN public.decision_records asked_decision
+                                ON asked_decision.decision_id = asked.decision_id
+                            WHERE p.status = 'fulfilled'
+                            """
+                        )
+                    ).fetchall()
+                    if rows:
+                        break
+                    if life.handle.done():
+                        life.handle.result()
+                        pytest.fail("生命参与者在问句确认送达前退出。")
+                    await sleep(0.25)
+
+            [(when_text, due, first_time, first_id, question_id, first_models, asked_models)] = rows
+            assert when_text == "今晚"
+            assert due == first_time + timedelta(minutes=2)
+            assert first_models == asked_models == [model]
+            deliveries = await life.channel.history(phone)
+            [promise] = [delivery for delivery in deliveries if delivery.client_ref == first_id]
+            [question] = [delivery for delivery in deliveries if delivery.client_ref == question_id]
+            assert promise.delivered_world_time == first_time
+            assert question.delivered_world_time >= due
+            assert 2 <= provider.calls <= 8
+        finally:
+            await life.stop()

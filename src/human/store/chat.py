@@ -18,14 +18,18 @@ from human.config import Config
 from human.core.clock import Clock
 from human.core.events import EventType
 from human.core.ids import new_id, new_trace_id
-from human.mind.chat import ChatLine
+from human.mind.chat import ChatLine, PromiseSnapshot
+from human.promises.store import get_pending, list_due
 from human.runtime.schedule import awake_at_or_after, next_read_time
 from human.store.db import connect
 from human.store.events import append_event
 
 type Mode = Literal["normal", "paused"]
-type Trigger = Literal["read", "later", "rethink"]
-type MailKind = Literal["read", "later", "rethink", "read_receipt", "reconcile", "thought_done"]
+type Trigger = Literal["read", "later", "rethink", "promise"]
+type MailKind = Literal[
+    "read", "later", "rethink", "read_receipt", "reconcile", "thought_done", "promise_due"
+]
+type SkipReason = Literal["stale", "paused"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +84,7 @@ class Thought:
     status: str
     result: dict[str, object] | None
     input_snapshot: dict[str, object] | None
+    skip_reason: SkipReason | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,9 +95,20 @@ class ThoughtInput:
     message_ids: tuple[UUID, ...]
 
 
-async def read_character(config: Config) -> tuple[UUID, datetime]:
+async def read_character(config: Config, *, resume_thoughts: bool = False) -> tuple[UUID, datetime]:
     async with startup.check(config) as conn:
         character_id, _, progress, _ = await startup.character_state(conn, config.character)
+        if resume_thoughts:
+            # Completed workers persist their own time, while only life advances its progress.
+            row = await (
+                await conn.execute(
+                    "SELECT GREATEST(%s, max(finished_world_time)) FROM public.thoughts "
+                    "WHERE character_id = %s",
+                    (progress, character_id),
+                )
+            ).fetchone()
+            assert row is not None
+            progress = row[0]
     return character_id, progress
 
 
@@ -192,7 +208,7 @@ class ChatTransaction:
         )
         if old_mode != mode:
             if mode == "paused":
-                await cancel_open_batches(self)
+                await cancel_open_batches(self, reason="pause")
                 await self.conn.execute(
                     """
                     UPDATE public.thoughts
@@ -466,6 +482,17 @@ async def read_inbound(tx: ChatTransaction, item: Mail) -> bool:
     return True
 
 
+async def process_promise_due(tx: ChatTransaction, item: Mail) -> bool:
+    pending = await get_pending(tx, item.conversation_id, item.ref)
+    if pending is not None:
+        room = await tx.room(item.conversation_id)
+        await _queue_thought(
+            tx, room.id, "promise", item.ref, room.version, room.read_watermark, tx.now
+        )
+    await tx.finish_mail(item)
+    return pending is not None
+
+
 async def deliver_read_receipt(tx: ChatTransaction, item: Mail, *, ok: bool) -> None:
     room = await tx.room(item.conversation_id)
     if ok:
@@ -489,7 +516,7 @@ async def load_thought(tx: ChatTransaction, thought_id: UUID) -> Thought:
             """
             SELECT conversation_id, trigger_kind, trigger_ref, based_on_version, read_watermark_seq,
                    read_world_time, finished_world_time, retry_count, trace_id, status, result,
-                   input_snapshot
+                   input_snapshot, skip_reason
             FROM public.thoughts WHERE character_id = %s AND thought_id = %s
             """,
             (tx.character_id, thought_id),
@@ -546,20 +573,45 @@ async def discard_thought(tx: ChatTransaction, thought: Thought, room: Room) -> 
     await tx.conn.execute(
         "UPDATE public.thoughts SET status = 'discarded' WHERE thought_id = %s", (thought.id,)
     )
-    if room.version == thought.version:
+    if thought.trigger != "promise" and room.version == thought.version:
         await tx.schedule(room.id, "rethink", str(thought.id))
 
 
-async def may_dispatch_thought(tx: ChatTransaction, thought_id: UUID) -> bool:
-    thought = await load_thought(tx, thought_id)
-    if thought.result and thought.result.get("was_paused"):
-        await discard_thought(tx, thought, await tx.room(thought.conversation_id))
-        await tx.advance_progress()
-        return False
-    if tx.mode == "normal":
-        return True
-    await defer_thought(tx, thought_id)
-    return False
+async def prepare_thought(
+    tx: ChatTransaction, inputs: ThoughtInput, activity: str
+) -> tuple[PromiseSnapshot, dict[str, object]] | None:
+    thought = await load_thought(tx, inputs.thought.id)
+    skip: SkipReason | None = None
+    if thought.trigger == "promise":
+        pending = await get_pending(tx, thought.conversation_id, thought.trigger_ref)
+        due = [pending] if pending is not None else []
+        if pending is None:
+            skip = "stale"
+    else:
+        due = await list_due(tx, thought.conversation_id)
+    if skip is None and (tx.mode != "normal" or (thought.result or {}).get("was_paused")):
+        skip = "paused"
+    promises = PromiseSnapshot(
+        due_promises=due, validation_basis=tx.now, date_rules=tx.config.runtime.promise_dates
+    )
+    snapshot: dict[str, object] = {
+        "conversation_id": str(thought.conversation_id),
+        "peer_name": inputs.peer_name,
+        "world_time": tx.now.isoformat(),
+        "activity": activity,
+        "message_ids": [str(value) for value in inputs.message_ids],
+        "based_on_version": thought.version,
+        "read_watermark_seq": thought.watermark,
+        **promises.model_dump(mode="json"),
+    }
+    if skip is not None:
+        await complete_thought(tx, thought, {}, snapshot, skip_reason=skip)
+        return None
+    await tx.conn.execute(
+        "UPDATE public.thoughts SET input_snapshot = %s WHERE thought_id = %s AND status = 'running'",
+        (Jsonb(snapshot), thought.id),
+    )
+    return promises, snapshot
 
 
 async def complete_thought(
@@ -567,41 +619,50 @@ async def complete_thought(
     intent: Thought,
     result: dict[str, object],
     snapshot: dict[str, object],
+    *,
+    skip_reason: SkipReason | None = None,
 ) -> None:
-    await tx.conn.execute(
+    updated = await tx.conn.execute(
         """
-        UPDATE public.thoughts SET status = 'done',
+        UPDATE public.thoughts SET status = %s,
             result = %s || jsonb_build_object(
                 'was_paused', %s OR COALESCE(result @> '{"was_paused": true}', false)
             ),
-            input_snapshot = %s, finished_world_time = %s
+            input_snapshot = %s, finished_world_time = %s, skip_reason = %s
         WHERE thought_id = %s AND status = 'running'
         """,
-        (Jsonb(result), tx.mode != "normal", Jsonb(snapshot), tx.now, intent.id),
+        (
+            "discarded" if skip_reason else "done",
+            Jsonb(result),
+            tx.mode != "normal",
+            Jsonb(snapshot),
+            tx.now,
+            skip_reason,
+            intent.id,
+        ),
     )
-    await tx.schedule(intent.conversation_id, "thought_done", str(intent.id))
-    await tx.advance_progress()
+    if updated.rowcount == 1:
+        await tx.schedule(intent.conversation_id, "thought_done", str(intent.id))
 
 
 async def fail_thought(
     tx: ChatTransaction,
     intent: Thought,
     reason: str,
-    snapshot: dict[str, object],
 ) -> None:
     await tx.conn.execute(
         """
-        UPDATE public.thoughts SET status = 'failed', input_snapshot = %s, finished_world_time = %s
-        WHERE thought_id = %s AND status IN ('running', 'done')
+        UPDATE public.thoughts SET status = 'failed' WHERE thought_id = %s AND status = 'done'
         """,
-        (Jsonb(snapshot), tx.now, intent.id),
+        (intent.id,),
     )
+    if intent.trigger == "promise":
+        return
     if intent.retries < 2:
         due = tx.now + timedelta(seconds=tx.config.runtime.rethink_seconds)
         await tx.schedule(intent.conversation_id, "rethink", str(intent.id), due)
     else:
         await tx.event(EventType.THOUGHT_GAVE_UP, thought_id=str(intent.id), reason=reason)
-    await tx.advance_progress()
 
 
 async def reset_thoughts(tx: ChatTransaction) -> None:
@@ -613,14 +674,3 @@ async def reset_thoughts(tx: ChatTransaction) -> None:
         """,
         (tx.character_id,),
     )
-
-
-async def defer_thought(tx: ChatTransaction, thought_id: UUID) -> None:
-    await tx.conn.execute(
-        """
-        UPDATE public.thoughts SET status = 'queued', result = NULL
-        WHERE thought_id = %s AND status = 'running'
-        """,
-        (thought_id,),
-    )
-    await tx.advance_progress()
