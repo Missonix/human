@@ -12,12 +12,20 @@ from json import dumps
 from os import O_DIRECTORY, O_RDONLY, close
 from os import open as open_fd
 from pathlib import Path
-from re import IGNORECASE, escape
+from re import IGNORECASE, Pattern, escape
 from re import compile as compile_pattern
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal, Self, TypedDict, cast
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from yaml import YAMLError, safe_load
 
 from human import startup
@@ -49,6 +57,13 @@ class _ScriptTurn(BaseModel):
     at: AwareDatetime
     text: NonEmptyText
     group: Annotated[int, Field(strict=True)] | None = None
+
+    @field_validator("group")
+    @classmethod
+    def _require_group_number(cls, value: int | None) -> int:
+        if value is None:
+            raise ValueError("写了 group 就要填写整数。")
+        return value
 
 
 class _Revisit(BaseModel):
@@ -186,14 +201,16 @@ class _Metrics:
         technical: TechnicalResult,
     ) -> None:
         self.results[technical] += 1
-        self.draft_lengths.append(
-            {"script": script_id, "group": group_no, "total_chars": sum(map(len, result.drafts))}
-        )
-        self.draft_count += len(result.drafts)
         if technical != "ok":
             return
         assert result.reply is not None
         self.choices[result.reply] += 1
+        if result.reply != "now":
+            return
+        self.draft_lengths.append(
+            {"script": script_id, "group": group_no, "total_chars": sum(map(len, result.drafts))}
+        )
+        self.draft_count += len(result.drafts)
         if not result.replies:
             return
         self.bubbles[len(result.replies)] += 1
@@ -276,11 +293,13 @@ class _Metrics:
         }
 
 
-def _load_scripts() -> dict[str, _Script]:
+def _load_scripts(*, model_names: Pattern[str] | None = None) -> dict[str, _Script]:
     try:
         paths = sorted(_SCRIPTS.glob("*.yaml"))
         if not paths:
             raise ConfigError("找不到 tests/fixtures/blind 下的盲评脚本。")
+        if model_names is not None and any(model_names.search(path.name) for path in paths):
+            raise ConfigError("盲评脚本文件名含有候选模型名，请改名。")
         return {
             path.stem: _Script.model_validate(safe_load(path.read_text(encoding="utf-8")))
             for path in paths
@@ -352,8 +371,8 @@ async def _probe_script(llm: LLM, config: Config, script: _Script, model: str) -
             round_result.error = type(error).__name__
             continue
         round_result.reply = result.output.reply
-        round_result.drafts = tuple(draft.text for draft in result.output.messages)
         if round_result.reply == "now":
+            round_result.drafts = tuple(draft.text for draft in result.output.messages)
             round_result.replies = tuple(part.text for part in split_messages(result.output))
             history.extend(ChatLine(now, reply) for reply in round_result.replies)
     return rounds
@@ -442,10 +461,8 @@ def _write_results(
     rounds: dict[tuple[str, str], list[_Round]],
     billing: dict[str, _Billing],
     models: Sequence[str],
+    model_names: Pattern[str],
 ) -> None:
-    model_names = compile_pattern(
-        "|".join(escape(model) for model in sorted(models, key=len, reverse=True)), IGNORECASE
-    )
     review: list[_ReviewScript] = []
     stats: list[dict[str, object]] = []
     metrics = {model: _Metrics() for model in models}
@@ -548,9 +565,7 @@ def _write_results(
             dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
         template = files("human.runtime").joinpath("blind_review.html").read_text(encoding="utf-8")
-        data = dumps(
-            {"run_id": model_names.sub("…", out.name), "scripts": review}, ensure_ascii=False
-        )
+        data = dumps({"run_id": out.name, "scripts": review}, ensure_ascii=False)
         digest = sha256(data.encode("utf-8")).hexdigest()[:12]
         # Escaping every '<' also prevents HTML script-data escape sequences in a reply.
         page = template.replace("__DATA_HASH__", digest).replace(
@@ -638,9 +653,15 @@ async def run_blind(
     if any(model not in config.llm.models for model in models):
         raise ConfigError("盲评指定了未知的模型，请检查 llm.toml。")
     _validate_probe_parameters(config, models)
+    model_names = compile_pattern(
+        "|".join(escape(model) for model in sorted(models, key=len, reverse=True)), IGNORECASE
+    )
+    output_name = out.name
     out = out.resolve()
+    if model_names.search(output_name) or model_names.search(out.name):
+        raise ConfigError("盲评输出目录名含有候选模型名，请改名。")
+    scripts = _load_scripts(model_names=model_names)
     with _reserve_output_directory(out) as staging:
-        scripts = _load_scripts()
         rng = Rng(config.random.seed)
         answers = {}
         for script_id in scripts:
@@ -668,4 +689,4 @@ async def run_blind(
                 await llm.close()
         finally:
             await clock.close()
-        _write_results(out, staging, scripts, answers, rounds, billing, models)
+        _write_results(out, staging, scripts, answers, rounds, billing, models, model_names)

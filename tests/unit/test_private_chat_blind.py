@@ -348,7 +348,7 @@ def test_blind_metrics_count_visible_messages_and_keep_hit_ids() -> None:
         "average_chars": sum(lengths) / 7,
         "groups": [
             {"script": "script", "group": index, "total_chars": length}
-            for index, length in enumerate([*lengths, 0, 0, 0], 1)
+            for index, length in enumerate(lengths, 1)
         ],
     }
     assert summary["reply_choices"] == {
@@ -383,6 +383,20 @@ def test_blind_metrics_count_visible_messages_and_keep_hit_ids() -> None:
             assert actual["count"] == len(positions)
 
 
+def test_blind_metrics_ignore_unsent_draft_length() -> None:
+    metrics = blind._Metrics()
+    inbound = [blind._ScriptTurn(at=datetime(2026, 12, 1, 2, tzinfo=TZ), text="拜拜")]
+    spoken = blind._Round("spoken", reply="now", drafts=("回头见",), replies=("回头见",))
+    silent = blind._Round("silent", reply="seen_no_reply", drafts=("哈" * 80,))
+    metrics.record("script", "A", 1, inbound, None, spoken, "ok")
+    metrics.record("script", "A", 2, inbound, None, silent, "ok")
+    assert metrics.summary()["draft_length"] == {
+        "messages": 1,
+        "average_chars": 3,
+        "groups": [{"script": "script", "group": 1, "total_chars": 3}],
+    }
+
+
 def test_blind_script_requires_relation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fixture = (blind._SCRIPTS / "01-new-classmate.yaml").read_text(encoding="utf-8")
     without_relation = "\n".join(
@@ -392,6 +406,50 @@ def test_blind_script_requires_relation(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(blind, "_SCRIPTS", tmp_path)
     with pytest.raises(ConfigError, match="无法读入盲评脚本"):
         blind._load_scripts()
+
+
+def test_blind_script_rejects_explicit_empty_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = (blind._SCRIPTS / "01-new-classmate.yaml").read_text(encoding="utf-8")
+    (tmp_path / "empty-group.yaml").write_text(
+        fixture.replace("    group: 3\n", "    group:\n", 1), encoding="utf-8"
+    )
+    monkeypatch.setattr(blind, "_SCRIPTS", tmp_path)
+    with pytest.raises(ConfigError, match="无法读入盲评脚本"):
+        blind._load_scripts()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "location", ["输出目录名", "脚本文件名"], ids=["output-dir", "script-file"]
+)
+async def test_blind_refuses_candidate_names_before_reserving_output_or_opening_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str
+) -> None:
+    config = load_config(Path("config/rehearsal.toml"), read_dotenv=False)
+    root = tmp_path / "var"
+    out = root / "blind"
+    provider = FakeProvider(RealClock(), [])
+    if location == "输出目录名":
+        out = root / f"blind-{MODELS[-1].upper()}"
+    else:
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        fixture = (blind._SCRIPTS / "01-new-classmate.yaml").read_text(encoding="utf-8")
+        (scripts / f"01-{MODELS[0].upper()}.yaml").write_text(fixture, encoding="utf-8")
+        monkeypatch.setattr(blind, "_SCRIPTS", scripts)
+
+    async def unexpected_open(*args, **kwargs) -> None:
+        pytest.fail("文件名含候选名时不能打开模型")
+
+    monkeypatch.setattr(blind, "_VAR_ROOT", root)
+    monkeypatch.setattr(blind.LLM, "open", unexpected_open)
+    with pytest.raises(ConfigError, match=f"{location}含有候选模型名，请改名"):
+        await blind.run_blind(config, MODELS, out, provider=provider)
+
+    assert not provider.requests
+    assert not root.exists()
 
 
 @pytest.mark.asyncio
