@@ -1,13 +1,14 @@
 import asyncio
 from importlib.resources import files
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from psycopg import AsyncConnection, sql
-from psycopg.errors import ObjectNotInPrerequisiteState
+from psycopg.errors import FeatureNotSupported, ObjectNotInPrerequisiteState, UniqueViolation
 from psycopg.rows import TupleRow
 
+from human import startup
 from human.config import Config
 from human.core.errors import MigrationError
 from human.core.events import EventType
@@ -27,15 +28,26 @@ async def test_migration_creates_schema_and_rerun_preserves_ledger(empty_databas
 
         tables = await conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
         assert {
+            "accounts",
             "alarms",
+            "batches",
             "character_state",
             "characters",
+            "cli_sim_deliveries",
+            "conversations",
             "decision_records",
             "domain_events",
             "instance_identity",
             "llm_call_payloads",
             "llm_calls",
+            "mailbox",
+            "messages",
+            "outbox",
+            "people",
+            "reservations",
             "schema_migrations",
+            "self_facts",
+            "thoughts",
         } <= {name for (name,) in await tables.fetchall()}
         before = await (await conn.execute("SELECT * FROM public.schema_migrations")).fetchall()
         assert await migrate(conn) == ()
@@ -90,10 +102,80 @@ async def test_llm_migrations_preserve_existing_calls_and_create_nullable_runner
                 (fresh_id, character_id),
             )
         ).fetchone() == (True, "abandoned")
-        assert await migrate(conn) == (3,)
+        assert await migrate(conn) == (3, 4)
         assert await (
             await conn.execute("SELECT status, runner_id FROM public.llm_calls ORDER BY status")
         ).fetchall() == [("abandoned", None), ("ok", None)]
+
+
+@pytest.mark.asyncio
+async def test_private_chat_schema_fences_mailbox_and_thoughts(sandbox_database: Config) -> None:
+    async with startup.check(sandbox_database) as conn:
+        character_id, _, world_time, _ = await startup.character_state(
+            conn, sandbox_database.character
+        )
+        person_id = uuid4()
+        await conn.execute(
+            "INSERT INTO public.people (person_id, character_id, display_name) VALUES (%s, %s, '同学')",
+            (person_id, character_id),
+        )
+        first, second = uuid4(), uuid4()
+        for conversation in (first, second):
+            await conn.execute(
+                """
+                INSERT INTO public.conversations (
+                    conversation_id, character_id, channel, self_account,
+                    channel_conversation_key, kind, peer_person_id
+                ) VALUES (%s, %s, 'cli_sim', 'self', %s, 'private', %s)
+                """,
+                (conversation, character_id, str(conversation), person_id),
+            )
+
+        async def mailbox(conversation: UUID, kind: str, ref: str) -> None:
+            await conn.execute(
+                """
+                INSERT INTO public.mailbox (
+                    mailbox_id, character_id, conversation_id, kind, ref, due_world_time, status
+                ) VALUES (%s, %s, %s, %s, %s, %s, 'pending')
+                """,
+                (uuid4(), character_id, conversation, kind, ref, world_time),
+            )
+
+        async def thought(conversation: UUID, ref: str, status: str) -> None:
+            await conn.execute(
+                """
+                INSERT INTO public.thoughts (
+                    thought_id, character_id, conversation_id, trigger_kind, trigger_ref,
+                    based_on_version, read_watermark_seq, read_world_time, trace_id, status
+                ) VALUES (%s, %s, %s, 'read', %s, 1, 1, %s, 'trace', %s)
+                """,
+                (uuid4(), character_id, conversation, ref, world_time, status),
+            )
+
+        await mailbox(first, "read", "1")
+        with pytest.raises(UniqueViolation, match="mailbox_one_pending_read"):
+            await mailbox(first, "read", "2")
+        await mailbox(second, "read", "1")
+        await conn.execute(
+            "UPDATE public.mailbox SET status = 'superseded' WHERE conversation_id = %s", (first,)
+        )
+        await mailbox(first, "read", "2")
+
+        await thought(first, "1", "running")
+        await thought(second, "1", "running")
+        with pytest.raises(UniqueViolation, match="thoughts_one_running"):
+            await thought(first, "2", "running")
+        await thought(first, "2", "queued")
+        with pytest.raises(UniqueViolation):
+            await thought(first, "1", "queued")
+
+        thought_ref = str(uuid4())
+        await mailbox(first, "thought_done", thought_ref)
+        await conn.execute(
+            "UPDATE public.mailbox SET status = 'done' WHERE ref = %s", (thought_ref,)
+        )
+        with pytest.raises(UniqueViolation, match="mailbox_unique_item"):
+            await mailbox(first, "thought_done", thought_ref)
 
 
 @pytest.mark.asyncio
@@ -243,11 +325,13 @@ async def test_history_tables_reject_updates_deletes_and_truncation(
             statements = (
                 sql.SQL("UPDATE {} SET {} = {}").format(table_name, key, key),
                 sql.SQL("DELETE FROM {}").format(table_name),
-                sql.SQL("TRUNCATE {}").format(table_name),
+                sql.SQL("TRUNCATE {} CASCADE").format(table_name),
             )
             for statement in statements:
                 with pytest.raises(ObjectNotInPrerequisiteState, match="只允许追加记录"):
                     await conn.execute(statement)
+        with pytest.raises(FeatureNotSupported, match="referenced in a foreign key"):
+            await conn.execute("TRUNCATE public.decision_records")
 
 
 @pytest.mark.asyncio
