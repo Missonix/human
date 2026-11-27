@@ -51,6 +51,10 @@ Claude 定期组织文档巡检。执行治理任务时，以当前代码为准�
   - 业务输出不得要求模型回显图片引用；
   - SimClock 下必须显式传入假模型或回放。
   - 规则见架构 9.6。
+- **私聊运行时**（架构 2.6）：
+  - 业务状态只在生命参与者里修改。思考任务只做两件事：调用模型；在一个事务里写入结果和 `thought_done`。
+  - 新增的信箱事项类型，处理时和它的效果放在同一个事务里，通知放在提交之后。
+  - 环境限制：`humanctl chat` 只用于沙盒库和排练库；`run`（模拟渠道）和 `blind` 只用于排练库。
 - **测试隔离**：
   - 测试只碰 `human_test_` 开头的库和账号；
   - 不连 QQ；
@@ -65,4 +69,6 @@ Claude 定期组织文档巡检。执行治理任务时，以当前代码为准�
   - `src/human/startup.py`
   - `src/human/llm/`
   - `src/human/store/llm_ledger.py`
+  - `src/human/runtime/`
+  - `src/human/store/chat.py`、`src/human/store/chat_outbox.py`
 - **迁移**：已执行的迁移文件不得修改；新迁移用更大的编号。
