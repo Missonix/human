@@ -25,9 +25,7 @@ test:
 	uv run --no-env-file pytest -m 'unit or db or scenario'
 
 test-live:
-	@uv run --no-env-file pytest -m live; status=$$?; \
-	if [ "$$status" -eq 5 ]; then printf '%s\n' '还没有 live 测试'; \
-	else exit "$$status"; fi
+	uv run --no-env-file pytest -s -m live
 
 test-db-clean:
 	uv run humanctl db clean-tests

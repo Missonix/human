@@ -39,3 +39,35 @@ class DatabaseNotInitialized(StartupRefused):
 
 class SuperuserNotAllowed(StartupRefused):
     default_message = "超级用户可以绕过环境隔离。请改用当前环境的普通数据库账号。"
+
+
+class LLMFailure(HumanError):
+    default_message = "模型调用失败。"
+
+
+class BudgetExceeded(LLMFailure):
+    default_message = "本次模型调用将超过预算硬上限。"
+
+
+class CircuitOpen(LLMFailure):
+    default_message = "模型网关处于熔断冷却期。"
+
+
+class DeadlineExceeded(LLMFailure):
+    default_message = "模型调用超过截止时间。"
+
+
+class LLMAuthError(LLMFailure):
+    default_message = "模型网关认证失败。请检查 OPENDESIGN_API_KEY。"
+
+
+class LLMUnavailable(LLMFailure):
+    default_message = "模型调用的所有尝试均失败。"
+
+
+class CassetteMiss(LLMFailure):
+    default_message = "回放文件中没有此模型请求的录制记录。"
+
+
+class CassetteUnfaithful(CassetteMiss):
+    default_message = "这条录制的回复里有已脱敏的图片引用，无法保真回放。"

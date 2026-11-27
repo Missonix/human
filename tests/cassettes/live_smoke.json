@@ -1,0 +1,264 @@
+{
+  "081f202a24cd3fc1c6a54ef3f505e80c64afa5ac604f07ec934b95600cf5ac6e": {
+    "request": {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "只输出一个 JSON 对象，例如 {\"reply\": \"你好\"}。",
+          "role": "system"
+        },
+        {
+          "content": "请在 reply 中用一句话打招呼。",
+          "role": "user"
+        }
+      ],
+      "model": "glm-5.3-flash",
+      "reasoning_effort": "low",
+      "response_format": {
+        "type": "json_object"
+      }
+    },
+    "response": {
+      "choices": [
+        {
+          "finish_reason": "stop",
+          "index": 0,
+          "message": {
+            "content": "{\"reply\": \"你好，很高兴见到你！\"}",
+            "reasoning_details": [
+              {
+                "index": 0,
+                "summary": "No schema constraints beyond object; produce object with reply.",
+                "type": "reasoning.summary"
+              },
+              {
+                "data": "a3f24db5-2c7b-4293-8fc4-b35f2369b54d-0",
+                "index": 1,
+                "type": "reasoning.encrypted"
+              }
+            ],
+            "role": "assistant"
+          }
+        }
+      ],
+      "created": 1795721728,
+      "id": "resp_021795721727741938a0312c1a8c2e332f47e263cd7c43eb2894b",
+      "model": "glm-5.3-flash",
+      "object": "chat.completion",
+      "system_fingerprint": "",
+      "usage": {
+        "completion_tokens": 23,
+        "completion_tokens_details": {
+          "reasoning_tokens": 11
+        },
+        "prompt_tokens": 151,
+        "prompt_tokens_details": {
+          "cached_read_tokens": 0,
+          "cached_tokens": 0
+        },
+        "total_tokens": 174
+      }
+    }
+  },
+  "8a7c666d9cf35edf9c1a2ab1f8d47beab83e246bc7bdf53f3c5ffae65409a79c": {
+    "request": {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "只输出一个 JSON 对象，例如 {\"reply\": \"你好\"}。",
+          "role": "system"
+        },
+        {
+          "content": "请在 reply 中用一句话打招呼。",
+          "role": "user"
+        }
+      ],
+      "model": "deepseek-v4.1-flash",
+      "reasoning_effort": "low",
+      "response_format": {
+        "type": "json_object"
+      }
+    },
+    "response": {
+      "choices": [
+        {
+          "finish_reason": "stop",
+          "index": 0,
+          "message": {
+            "content": "{\"reply\":\"你好，很高兴见到你！\"}",
+            "reasoning_details": [
+              {
+                "index": 0,
+                "summary": "我们需要回答用户。用户要求：只输出一个 JSON 对象，例如 {\"reply\": \"你好\"}。并且 Response Format 必须严格遵循 schema: {\"type\": \"json_object\"}。用户说“请在 reply 中用一句话打招呼。” 所以我们需要输出一个 JSON 对象，包含 reply 字段，内容是一句打招呼的话。还需要满足 schema? 这里有点矛盾：schema 要求 {\"type\": \"json_object\"}，但示例是 {\"reply\": \"你好\"}。他们明确要求只输出一个 JSON 对象，例如 {\"reply\": \"你好\"}。Response Format 说 MUST strictly adhere to schema: {\"type\": \"json_object\"}。这可能是系统要求输出 JSON 对象，而不是具体字段。通常应输出 {\"reply\": \"你好\"}。但为了严格，可能只需一个 JSON 对象。我们需要在 reply 中用一句话打招呼。所以输出 {\"reply\":\"你好！\"} 即可。不能有其他文本。确保 JSON 有效。一句话打招呼： \"你好，很高兴见到你！\" 可以。只输出 JSON。注意不要 markdown。最终：{\"reply\":\"你好，很高兴见到你！\"}。需要符合只输出一个 JSON 对象。好。",
+                "type": "reasoning.summary"
+              },
+              {
+                "data": "6c9e0688-de5a-4f28-814c-c8bf2eb4dd47-0",
+                "index": 1,
+                "type": "reasoning.encrypted"
+              }
+            ],
+            "role": "assistant"
+          }
+        }
+      ],
+      "created": 1795721723,
+      "id": "resp_03AaIZWvxrwKiLUwAAAACzBqPNAgH76tRj-MUe6wCMatdXXAgDjYs",
+      "model": "deepseek-v4.1-flash",
+      "object": "chat.completion",
+      "system_fingerprint": "",
+      "usage": {
+        "completion_tokens": 255,
+        "completion_tokens_details": {
+          "reasoning_tokens": 244
+        },
+        "prompt_tokens": 74,
+        "prompt_tokens_details": {
+          "cached_read_tokens": 0,
+          "cached_tokens": 0
+        },
+        "total_tokens": 329
+      }
+    }
+  },
+  "95d5965e300a40c4a36725f067ebae43f18836663d5221b18eae7138f38a5063": {
+    "request": {
+      "max_tokens": 5,
+      "messages": [
+        {
+          "content": "只输出一个 JSON 对象，例如 {\"reply\": \"你好\"}。",
+          "role": "system"
+        },
+        {
+          "content": "用 reply 写一篇至少一百字的小猫故事。",
+          "role": "user"
+        }
+      ],
+      "model": "glm-5.2",
+      "reasoning_effort": "none",
+      "response_format": {
+        "type": "json_object"
+      }
+    },
+    "response": {
+      "choices": [
+        {
+          "finish_reason": "length",
+          "index": 0,
+          "message": {
+            "content": "{\"reply\": \"在一个洒满金色阳光的午后，一只名叫“橘子",
+            "role": "assistant"
+          }
+        }
+      ],
+      "created": 1795721732,
+      "id": "chatcmpl-50f4bb64-6a35-4119-8a7e-412dd1804525",
+      "model": "glm-5.2",
+      "object": "chat.completion",
+      "system_fingerprint": "",
+      "usage": {
+        "completion_tokens": 16,
+        "prompt_tokens": 33,
+        "prompt_tokens_details": {
+          "cached_read_tokens": 0,
+          "cached_tokens": 0
+        },
+        "total_tokens": 49
+      }
+    }
+  },
+  "9df5be58a776cde25e296603a867924dd2ecc5d941354b75fdb4f54c031237c2": {
+    "request": {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "只输出一个 JSON 对象，例如 {\"reply\": \"你好\"}。",
+          "role": "system"
+        },
+        {
+          "content": "请在 reply 中用一句话打招呼。",
+          "role": "user"
+        }
+      ],
+      "model": "glm-5.3-flash",
+      "reasoning_effort": "none",
+      "response_format": {
+        "type": "json_object"
+      }
+    },
+    "response": {
+      "choices": [
+        {
+          "finish_reason": "stop",
+          "index": 0,
+          "message": {
+            "content": "{\"reply\": \"你好！很高兴见到你。\"}",
+            "role": "assistant"
+          }
+        }
+      ],
+      "created": 1795721731,
+      "id": "resp_0217957217302992e69d8f77ebb6ff0d882025244d1e9e010807c",
+      "model": "glm-5.3-flash",
+      "object": "chat.completion",
+      "system_fingerprint": "",
+      "usage": {
+        "completion_tokens": 12,
+        "completion_tokens_details": {},
+        "prompt_tokens": 151,
+        "prompt_tokens_details": {
+          "cached_read_tokens": 0,
+          "cached_tokens": 0
+        },
+        "total_tokens": 163
+      }
+    }
+  },
+  "b732a56f1fa76dec317d3ee3dca7348eb34ae2c5ffc0222debf03f40ec4f2d79": {
+    "request": {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "只输出一个 JSON 对象，例如 {\"reply\": \"你好\"}。",
+          "role": "system"
+        },
+        {
+          "content": "请在 reply 中用一句话打招呼。",
+          "role": "user"
+        }
+      ],
+      "model": "deepseek-v4.1-flash",
+      "reasoning_effort": "none",
+      "response_format": {
+        "type": "json_object"
+      }
+    },
+    "response": {
+      "choices": [
+        {
+          "finish_reason": "stop",
+          "index": 0,
+          "message": {
+            "content": "{\"reply\": \"你好！\"}",
+            "role": "assistant"
+          }
+        }
+      ],
+      "created": 1795721726,
+      "id": "resp_03AaIZWwgUwKiy-QAAAACzBqPNAgHKdCutApkMMwCMatdXXAgDjYs",
+      "model": "deepseek-v4.1-flash",
+      "object": "chat.completion",
+      "system_fingerprint": "",
+      "usage": {
+        "completion_tokens": 7,
+        "completion_tokens_details": {},
+        "prompt_tokens": 49,
+        "prompt_tokens_details": {
+          "cached_read_tokens": 0,
+          "cached_tokens": 0
+        },
+        "total_tokens": 56
+      }
+    }
+  }
+}

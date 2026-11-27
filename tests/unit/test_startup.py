@@ -1,4 +1,5 @@
 from pathlib import Path
+from shutil import copyfile
 
 import pytest
 
@@ -19,6 +20,7 @@ def test_identity_checks_environment_before_clock() -> None:
 
 def test_qq_marker_must_match_enabled_environment(tmp_path: Path) -> None:
     original = Path("config/qq_acceptance.toml").read_text()
+    copyfile("config/llm.toml", tmp_path / "llm.toml")
     config_path = tmp_path / "config.toml"
     config_path.write_text(original.replace("../var/qq/qq_acceptance", "qq"))
     config = load_config(config_path, read_dotenv=False)
