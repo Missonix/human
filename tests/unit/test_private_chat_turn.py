@@ -80,7 +80,9 @@ def test_prompt_keeps_thirty_visible_messages_in_beijing_order() -> None:
         origin + timedelta(minutes=34), "空闲", "小陈", messages[::-1], read_watermark_seq=32
     )
 
-    assert persona == {"role": "system", "content": CORE_PERSONA}
+    assert persona["role"] == "system"
+    assert isinstance(persona["content"], str)
+    assert persona["content"].startswith(CORE_PERSONA)
     assert context["role"] == "user"
     rendered = context["content"]
     assert isinstance(rendered, str)

@@ -16,6 +16,15 @@ MAX_MESSAGE_LENGTH = 40
 _HISTORY_LIMIT = 30
 _MAX_CALENDAR_MINUTES = (datetime.max - datetime.min) // timedelta(minutes=1)
 _WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+_CHAT_OUTPUT_INSTRUCTIONS = (
+    "reply 只能填 now（现在回）、later（晚点回）或 seen_no_reply（看到了，先不回）。"
+    "选 now 要写 messages，每条短一点，像你平时发的 QQ 消息。"
+    "选 later 要在 later_minutes 里写晚几分钟回，填正整数。"
+    f"new_details 指向的那条消息不能超过 {MAX_MESSAGE_LENGTH} 个字。\n"
+    "我手头有事或者困得眼皮打架，就想等会儿再回。"
+    "有时候我不太想聊，或者对方那句看完就够啦，我看到也可以先不回。"
+)
+_SYSTEM_PROMPT = f"{CORE_PERSONA}\n\n{_CHAT_OUTPUT_INSTRUCTIONS}"
 
 type NonEmptyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 type ReplyChoice = Literal["now", "later", "seen_no_reply"]
@@ -113,6 +122,6 @@ def build_chat_prompt(
             f"{dumps(line.text, ensure_ascii=False)}"
         )
     return [
-        {"role": "system", "content": CORE_PERSONA},
+        {"role": "system", "content": _SYSTEM_PROMPT},
         {"role": "user", "content": "\n".join(context)},
     ]
