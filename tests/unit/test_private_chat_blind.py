@@ -49,22 +49,34 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
     undispatched = ("03-late-night", MODELS[0], 1)
     seen = ("03-late-night", MODELS[1], 5)
     later = ("03-late-night", MODELS[3], 7)
-    hides_reply = {invalid, gateway, undispatched, seen, later}
+    failures = {
+        invalid: "invalid_output",
+        gateway: "gateway_failure",
+        undispatched: "not_dispatched",
+    }
+    silent = {seen, later}
+    hides_reply = failures.keys() | silent
+    two_replies = ("01-new-classmate", MODELS[0], 3)
+    second_text = "随时找我 反正我也睡得晚"
     all_calls = []
-    price = Decimal("0.005123")
-    usage = Usage(input_tokens=10, output_tokens=4, platform_cost=price)
+    expected_costs: dict[tuple[str, str, int], Decimal | None] = {}
     for script_id, script in scripts.items():
         for index, model in enumerate(MODELS):
             for turn in range(1, len(script.groups) + 1):
                 case = (script_id, model, turn)
                 all_calls.append(case)
                 if case == undispatched:
-                    continue
-                if case == invalid:
-                    outcomes.append(Response("网关返回了不可解析的结果", "stop", usage))
+                    expected_costs[case] = Decimal(0)
                     continue
                 if case == gateway:
+                    expected_costs[case] = None
                     outcomes.append(GatewayError())
+                    continue
+                cost = Decimal("0.005000") + Decimal("0.000001") * len(all_calls)
+                expected_costs[case] = cost
+                usage = Usage(input_tokens=10, output_tokens=4, platform_cost=cost)
+                if case == invalid:
+                    outcomes.append(Response("网关返回了不可解析的结果", "stop", usage))
                     continue
                 text = f"候选{index + 1}第{turn}轮"
                 if turn == 6:
@@ -72,11 +84,14 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
                 if turn == 7:
                     text += "<!--<script></script>"
                 reply = "seen_no_reply" if case == seen else "later" if case == later else "now"
+                messages = [{"key": "m1", "text": text}] if reply == "now" else []
+                if case == two_replies:
+                    messages.append({"key": "m2", "text": second_text})
                 output = {
                     "reply": reply,
                     "inner_thought": "不想把心里话发出去",
                     "later_minutes": 5 if case == later else None,
-                    "messages": [{"key": "m1", "text": text}] if reply == "now" else [],
+                    "messages": messages,
                 }
                 outcomes.append(Response(dumps(output, ensure_ascii=False), "stop", usage))
     provider = FakeProvider(RealClock(), outcomes)
@@ -209,45 +224,68 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
     data = loads(match[1])
     assert set(data) == {"run_id", "scripts"}
     assert data["run_id"] == out.name
-    for script in data["scripts"]:
-        for group in script["groups"]:
-            for letter, version in group["versions"].items():
-                case = script["id"], answers[script["id"]][letter], group["number"]
-                prefix = f"{script['id']}/{letter}/g{group['number']}/"
-                if case in {invalid, gateway, undispatched}:
-                    assert version == {"status": "failed", "messages": []}
-                elif case in {seen, later}:
-                    assert version == {
-                        "status": "silent",
-                        "messages": [{"id": prefix + "silent", "text": "（本组暂未回复）"}],
-                    }
+    page_scripts = data["scripts"]
+    assert [script["id"] for script in page_scripts] == list(scripts)
+    expected_ids = set()
+    page_messages = {}
+    for (script_id, script), page_script in zip(scripts.items(), page_scripts, strict=True):
+        groups = page_script["groups"]
+        numbers = range(1, len(script.groups) + 1)
+        assert [group["number"] for group in groups] == list(numbers)
+        for number, group in zip(numbers, groups, strict=True):
+            assert set(group["versions"]) == set("ABCD")
+            for letter in "ABCD":
+                case = script_id, answers[script_id][letter], number
+                prefix = f"{script_id}/{letter}/g{number}/"
+                version = group["versions"][letter]
+                if case in failures:
+                    status, parts = "failed", []
+                elif case in silent:
+                    status, parts = "silent", ["silent"]
+                    assert version["messages"][0]["text"] == "（本组暂未回复）"
                 else:
-                    assert version["status"] == "reply"
-                    assert [message["id"] for message in version["messages"]] == [prefix + "1"]
-                    if group["number"] == 7:
+                    status, parts = "reply", ["1", "2"] if case == two_replies else ["1"]
+                    if number == 7:
                         assert version["messages"][0]["text"].endswith("<!--<script></script>")
+                message_ids = [prefix + part for part in parts]
+                expected_ids.update(message_ids)
+                assert version["status"] == status
+                assert [message["id"] for message in version["messages"]] == message_ids
+                page_messages.update(
+                    (message["id"], message["text"]) for message in version["messages"]
+                )
+    assert page_messages.keys() == expected_ids
+
+    script_id, model, group_no = two_replies
+    letter = next(letter for letter, candidate in answers[script_id].items() if candidate == model)
+    second_id = f"{script_id}/{letter}/g{group_no}/2"
+    assert page_messages[second_id] == second_text
+    assert stats["metrics"][model]["mentor_tone"]["hits"] == [
+        {"id": second_id, "script": script_id, "group": group_no, "text": second_text},
+    ]
 
     rows = {
         (row["script"], answers[row["script"]][row["version"]], row["round"]): row
         for row in stats["rounds"]
     }
-    assert len(rows) == 96
-    assert {case: row["result"] for case, row in rows.items() if row["result"] != "ok"} == {
-        invalid: "invalid_output",
-        gateway: "gateway_failure",
-        undispatched: "not_dispatched",
-    }
+    assert len(stats["rounds"]) == len(rows) == 96
+    assert {case: row["result"] for case, row in rows.items() if row["result"] != "ok"} == failures
     assert rows[seen]["reply"] == "seen_no_reply"
     assert rows[later]["reply"] == "later"
     assert rows[invalid]["reply"] is rows[gateway]["reply"] is rows[undispatched]["reply"] is None
     assert rows[undispatched]["cost_yuan"] == "0"
     assert rows[gateway]["cost_yuan"] is None
+    for case, cost in expected_costs.items():
+        assert rows[case]["cost_yuan"] == (str(cost) if cost is not None else None), case
     for model in MODELS:
-        unknown = int(model == gateway[1])
-        not_sent = int(model == undispatched[1])
+        known_cost = sum(
+            cost
+            for (_, candidate, _), cost in expected_costs.items()
+            if candidate == model and cost is not None
+        )
         assert stats["models"][model] == {
-            "known_cost_yuan": str(price * (24 - unknown - not_sent)),
-            "unknown_cost_rounds": unknown,
+            "known_cost_yuan": str(known_cost),
+            "unknown_cost_rounds": int(model == gateway[1]),
         }
         assert stats["metrics"][model]["reply_choices"]["ok_groups"] == 24 - int(model != later[1])
 
