@@ -1,12 +1,17 @@
 """Run the cross-day private-chat scripts and write blind review materials."""
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
+from fcntl import LOCK_EX, LOCK_NB, flock
 from json import dumps
+from os import O_DIRECTORY, O_RDONLY, close
+from os import open as open_fd
 from pathlib import Path
 from re import IGNORECASE, escape
 from re import compile as compile_pattern
+from tempfile import TemporaryDirectory
 from typing import Annotated, Literal, Self, cast
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -150,6 +155,28 @@ def _technical_result(round_result: _Round, billing: _Billing | None) -> Technic
     return "gateway_failure" if round_result.error is not None else "ok"
 
 
+@contextmanager
+def _reserve_output_directory(out: Path) -> Iterator[None]:
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+        descriptor = open_fd(out, O_RDONLY | O_DIRECTORY)
+    except OSError:
+        raise ConfigError("无法创建盲评输出目录，请换一个目录。") from None
+    try:
+        try:
+            flock(descriptor, LOCK_EX | LOCK_NB)
+            occupied = any(out.iterdir())
+        except BlockingIOError:
+            raise ConfigError("已有盲评正在使用此目录，请换一个目录。") from None
+        except OSError:
+            raise ConfigError("无法独占盲评输出目录，请换一个目录。") from None
+        if occupied:
+            raise ConfigError("盲评输出目录已经有文件，请换一个目录。")
+        yield
+    finally:
+        close(descriptor)
+
+
 def _write_results(
     out: Path,
     scripts: dict[str, _Script],
@@ -204,15 +231,19 @@ def _write_results(
         },
     }
     try:
-        (out / "review.md").write_text("\n".join(scores) + "\n", encoding="utf-8")
-        (out / "answers.json").write_text(
-            dumps(answers, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
-        (out / "statistics.json").write_text(
-            dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
+        with TemporaryDirectory(prefix=f".{out.name}-", dir=out.parent) as temporary:
+            staging = Path(temporary)
+            (staging / "review.md").write_text("\n".join(scores) + "\n", encoding="utf-8")
+            (staging / "answers.json").write_text(
+                dumps(answers, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            (staging / "statistics.json").write_text(
+                dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            # Atomically replace the empty destination on the same filesystem.
+            staging.rename(out)
     except OSError:
-        raise ConfigError("无法写入盲评材料，请检查输出目录权限。") from None
+        raise ConfigError("无法发布盲评材料，请检查输出目录权限或换一个目录。") from None
 
 
 async def run_blind(
@@ -224,36 +255,36 @@ async def run_blind(
         raise ConfigError("请为盲评指定四个不同的候选模型。")
     if any(model not in config.llm.models for model in models):
         raise ConfigError("盲评指定了未知的模型，请检查 llm.toml。")
-    if not out.resolve().is_relative_to(_VAR_ROOT.resolve()):
+    out = out.resolve()
+    if not out.is_relative_to(_VAR_ROOT.resolve()):
         raise ConfigError("盲评材料须写到仓库的 var/ 目录下。")
-    scripts = _load_scripts()
-    try:
-        out.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        raise ConfigError("无法创建盲评输出目录。") from None
+    with _reserve_output_directory(out):
+        scripts = _load_scripts()
+        rng = Rng(config.random.seed)
+        answers = {}
+        for script_id in scripts:
+            shuffled = list(models)
+            rng.stream(f"blind.versions.{script_id}").shuffle(shuffled)
+            answers[script_id] = dict(zip(_LETTERS, shuffled, strict=True))
 
-    rng = Rng(config.random.seed)
-    answers = {}
-    for script_id in scripts:
-        shuffled = list(models)
-        rng.stream(f"blind.versions.{script_id}").shuffle(shuffled)
-        answers[script_id] = dict(zip(_LETTERS, shuffled, strict=True))
-
-    clock = RealClock()
-    try:
-        llm = await LLM.open(config, clock, rng=rng, provider=provider)
+        clock = RealClock()
         try:
-            rounds = {
-                (script_id, model): await _probe_script(llm, config, script, model)
-                for script_id, script in scripts.items()
-                for model in models
-            }
-            dispatched = [
-                result.trace_id for run in rounds.values() for result in run if result.dispatched
-            ]
-            billing = await _read_billing(config, clock, dispatched) if dispatched else {}
+            llm = await LLM.open(config, clock, rng=rng, provider=provider)
+            try:
+                rounds = {
+                    (script_id, model): await _probe_script(llm, config, script, model)
+                    for script_id, script in scripts.items()
+                    for model in models
+                }
+                dispatched = [
+                    result.trace_id
+                    for run in rounds.values()
+                    for result in run
+                    if result.dispatched
+                ]
+                billing = await _read_billing(config, clock, dispatched) if dispatched else {}
+            finally:
+                await llm.close()
         finally:
-            await llm.close()
-    finally:
-        await clock.close()
-    _write_results(out, scripts, answers, rounds, billing, models)
+            await clock.close()
+        _write_results(out, scripts, answers, rounds, billing, models)

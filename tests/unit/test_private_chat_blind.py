@@ -7,6 +7,7 @@ import pytest
 
 from human.config import Config, RandomConfig, load_config
 from human.core.clock import RealClock
+from human.core.errors import ConfigError
 from human.llm import service
 from human.llm.provider import FakeProvider, Response, Usage
 from human.runtime import blind
@@ -48,6 +49,7 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
 
     requests: dict[UUID, CallRequest] = {}
     billed: dict[str, blind._Billing] = {}
+    ledger_opens = 0
 
     class Ledger:
         def attach(self) -> None:
@@ -70,6 +72,8 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
             pass
 
     async def open_ledger(config: Config, clock: RealClock) -> Ledger:
+        nonlocal ledger_opens
+        ledger_opens += 1
         assert config.database.name == "human_rehearsal"
         assert isinstance(clock, RealClock)
         return Ledger()
@@ -133,3 +137,70 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
             "known_cost_yuan": str(price * 30),
             "unknown_cost_rounds": 0,
         }
+
+    (out / "review.md").write_text(review.replace("评分 ______", "评分 9/10", 1), encoding="utf-8")
+    scored = {path.name: path.read_bytes() for path in out.iterdir()}
+    with pytest.raises(ConfigError, match="换一个目录"):
+        await blind.run_blind(config, MODELS, out, provider=provider)
+    assert {path.name: path.read_bytes() for path in out.iterdir()} == scored
+    assert ledger_opens == 1
+
+
+@pytest.mark.asyncio
+async def test_blind_publishes_no_files_if_staging_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = load_config(Path("config/rehearsal.toml"), read_dotenv=False)
+    out = tmp_path / "blind"
+    out.mkdir()
+
+    class FakeLLM:
+        async def close(self) -> None:
+            pass
+
+    async def fake_open(*args, **kwargs) -> FakeLLM:
+        return FakeLLM()
+
+    async def fake_probe(llm, config, script, model) -> list[blind._Round]:
+        return [blind._Round(str(index)) for index, _ in enumerate(script.turns)]
+
+    monkeypatch.setattr(blind, "_VAR_ROOT", tmp_path)
+    monkeypatch.setattr(blind.LLM, "open", fake_open)
+    monkeypatch.setattr(blind, "_probe_script", fake_probe)
+    write_text = Path.write_text
+
+    with monkeypatch.context() as fail:
+
+        def fail_second_write(self: Path, *args, **kwargs) -> int:
+            if self.name == "answers.json":
+                assert (self.parent / "review.md").is_file()
+                assert not list(out.iterdir())
+                raise OSError("simulate a full disk")
+            return write_text(self, *args, **kwargs)
+
+        fail.setattr(Path, "write_text", fail_second_write)
+        with pytest.raises(ConfigError, match="无法发布"):
+            await blind.run_blind(config, MODELS, out)
+
+    assert not list(out.iterdir())
+    assert list(tmp_path.iterdir()) == [out]
+    await blind.run_blind(config, MODELS, out)
+    assert {path.name for path in out.iterdir()} == {"review.md", "answers.json", "statistics.json"}
+
+
+@pytest.mark.asyncio
+async def test_blind_refuses_a_concurrently_reserved_output_before_opening_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = load_config(Path("config/rehearsal.toml"), read_dotenv=False)
+
+    async def unexpected_open(*args, **kwargs) -> None:
+        pytest.fail("盲评在已有输出预约时仍打开了 LLM")
+
+    monkeypatch.setattr(blind, "_VAR_ROOT", tmp_path)
+    monkeypatch.setattr(blind.LLM, "open", unexpected_open)
+    out = tmp_path / "blind"
+    with blind._reserve_output_directory(out):
+        with pytest.raises(ConfigError, match="正在使用此目录"):
+            await blind.run_blind(config, MODELS, out)
+    assert not list(out.iterdir())
