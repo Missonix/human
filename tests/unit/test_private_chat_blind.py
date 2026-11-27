@@ -223,6 +223,48 @@ async def test_blind_refuses_a_concurrently_reserved_output_before_opening_model
 
 
 @pytest.mark.asyncio
+async def test_blind_refuses_to_replace_var_root_before_opening_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = load_config(Path("config/rehearsal.toml"), read_dotenv=False)
+    root = tmp_path / "var"
+    root.mkdir()
+
+    async def unexpected_open(*args, **kwargs) -> None:
+        pytest.fail("盲评不能把 var 根目录作为输出")
+
+    monkeypatch.setattr(blind, "_VAR_ROOT", root)
+    monkeypatch.setattr(blind.LLM, "open", unexpected_open)
+    with pytest.raises(ConfigError, match="子目录"):
+        await blind.run_blind(config, MODELS, root)
+    assert list(tmp_path.iterdir()) == [root]
+    assert not list(root.iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent_first", [True, False])
+async def test_blind_refuses_overlapping_output_directories_without_creating_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parent_first: bool
+) -> None:
+    config = load_config(Path("config/rehearsal.toml"), read_dotenv=False)
+    parent = tmp_path / "blind"
+    child = parent / "today"
+    held, refused = (parent, child) if parent_first else (child, parent)
+
+    async def unexpected_open(*args, **kwargs) -> None:
+        pytest.fail("父子输出位置交叠时不能打开模型")
+
+    monkeypatch.setattr(blind, "_VAR_ROOT", tmp_path)
+    monkeypatch.setattr(blind.LLM, "open", unexpected_open)
+    with blind._reserve_output_directory(held):
+        with pytest.raises(ConfigError, match="父子目录"):
+            await blind.run_blind(config, MODELS, refused)
+        assert not list(held.iterdir())
+        with blind._reserve_output_directory(tmp_path / "sibling"):
+            assert not list((tmp_path / "sibling").iterdir())
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("field", "changed_model", "changed_value", "reference_value"),
     [

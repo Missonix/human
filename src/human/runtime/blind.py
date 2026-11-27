@@ -1,10 +1,10 @@
 """Run the cross-day private-chat scripts and write blind review materials."""
 
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
-from fcntl import LOCK_EX, LOCK_NB, flock
+from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, flock
 from json import dumps
 from os import O_DIRECTORY, O_RDONLY, close
 from os import open as open_fd
@@ -189,25 +189,45 @@ def _technical_result(round_result: _Round, billing: _Billing | None) -> Technic
 
 
 @contextmanager
-def _reserve_output_directory(out: Path) -> Iterator[None]:
+def _lock_output_directory(path: Path, mode: int) -> Iterator[None]:
     try:
-        out.mkdir(parents=True, exist_ok=True)
-        descriptor = open_fd(out, O_RDONLY | O_DIRECTORY)
+        path.mkdir(parents=True, exist_ok=True)
+        descriptor = open_fd(path, O_RDONLY | O_DIRECTORY)
     except OSError:
         raise ConfigError("无法创建盲评输出目录，请换一个目录。") from None
     try:
         try:
-            flock(descriptor, LOCK_EX | LOCK_NB)
-            occupied = any(out.iterdir())
+            flock(descriptor, mode | LOCK_NB)
         except BlockingIOError:
-            raise ConfigError("已有盲评正在使用此目录，请换一个目录。") from None
+            raise ConfigError("已有盲评正在使用此目录或其父子目录，请换一个目录。") from None
         except OSError:
             raise ConfigError("无法独占盲评输出目录，请换一个目录。") from None
-        if occupied:
-            raise ConfigError("盲评输出目录已经有文件，请换一个目录。")
         yield
     finally:
         close(descriptor)
+
+
+@contextmanager
+def _reserve_output_directory(out: Path) -> Iterator[None]:
+    root = _VAR_ROOT.resolve()
+    out = out.resolve()
+    if not out.is_relative_to(root) or out == root:
+        raise ConfigError("请将盲评输出指定为仓库 var/ 下的一个子目录。")
+
+    # A reservation must prevent another run from creating a child in its empty target.
+    with ExitStack() as locks:
+        path = root
+        for part in out.relative_to(root).parts:
+            locks.enter_context(_lock_output_directory(path, LOCK_SH))
+            path = path / part
+        locks.enter_context(_lock_output_directory(out, LOCK_EX))
+        try:
+            occupied = any(out.iterdir())
+        except OSError:
+            raise ConfigError("无法检查盲评输出目录，请换一个目录。") from None
+        if occupied:
+            raise ConfigError("盲评输出目录已经有文件，请换一个目录。")
+        yield
 
 
 def _write_results(
@@ -290,8 +310,6 @@ async def run_blind(
         raise ConfigError("盲评指定了未知的模型，请检查 llm.toml。")
     _validate_probe_parameters(config, models)
     out = out.resolve()
-    if not out.is_relative_to(_VAR_ROOT.resolve()):
-        raise ConfigError("盲评材料须写到仓库的 var/ 目录下。")
     with _reserve_output_directory(out):
         scripts = _load_scripts()
         rng = Rng(config.random.seed)
