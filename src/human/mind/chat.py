@@ -29,17 +29,21 @@ _MAX_CALENDAR_MINUTES = (datetime.max - datetime.min) // timedelta(minutes=1)
 _WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 _CHAT_OUTPUT_INSTRUCTIONS = (
     "reply 只能填 now（现在回）、later（晚点回）或 seen_no_reply（看到了，先不回）。"
-    "选 now 要写 messages，每条短一点，像你平时发的 QQ 消息。"
-    "选 later 要在 later_minutes 里写晚几分钟回，填正整数。"
-    f"new_details 指向的那条消息不能超过 {MAX_MESSAGE_LENGTH} 个字。\n"
+    "你有空又有话，就选 now。手头走不开或者困了，但你心里惦记着，就选 later，"
+    "在 later_minutes 里用正整数写晚几分钟回。话已经聊完了、对方那句不用接，"
+    "或者你今天实在没心思，就可以选 seen_no_reply。\n"
+    "选 now 要写 messages，这是你要发的话。发几条看你想说多少，照「你平时怎么回消息」来。"
+    "有时一条就够，聊上头了或者对方真有事，就多说几句。每条是口语短句，一个意思说完整，别写成一大段。\n"
+    "这一轮你确实说出口了关于自己的、具体的新事情，比如「我宿舍在三楼」，才写进 new_details。"
+    "格式是 {message_key, text}，指向你说出这件事的那一条，"
+    f"那一条不超过 {MAX_MESSAGE_LENGTH} 字。大多数时候是空的。\n"
+    "普通话题，你问过一次对方没接，就放下。你已经答应过、现在到点了的事（due_promises），"
+    "照下面的规则决定问不问。\n"
     "你明确答应要做的事才写进 promises，写清 topic、原话里的 when_text 和对应的 message_key。"
     "时间要能落到具体哪天，比如今晚、明天、周四、12 号。说不准的就别答应。"
     "每个已到点的编号都在 due_promises 写一次，用 handle 填编号，用 asked 写这次问不问。"
     "问的话选 now，并在 message_key 指出是哪条消息问出口的。不问就留空。"
-    f"说出答应或问出口的那条消息最多 {MAX_MESSAGE_LENGTH} 个字。\n"
-    "聊得正起劲，或者朋友说了件你挺在意的事，你就顺手接两句。"
-    "手头走不开、困得眼皮打架，心里又惦记着回，那就等会儿。"
-    "话刚好聊完了，或者你今天实在没心思聊，看过也就算啦。"
+    f"说出答应或问出口的那条消息最多 {MAX_MESSAGE_LENGTH} 个字。"
 )
 _SYSTEM_PROMPT = f"{CORE_PERSONA}\n\n{_CHAT_OUTPUT_INSTRUCTIONS}"
 
@@ -99,12 +103,9 @@ class PromiseSnapshot(BaseModel):
 _CHAT_EXAMPLE: JsonDict = {
     "reply": "now",
     "later_minutes": None,
-    "inner_thought": "她问我在干嘛，刚好想摸会儿鱼",
-    "messages": [
-        {"key": "m1", "text": "图书馆呢"},
-        {"key": "m2", "text": "我最近常坐二楼靠窗那排"},
-    ],
-    "new_details": [{"message_key": "m2", "text": "最近常坐图书馆二楼靠窗那排"}],
+    "inner_thought": "她说八百米终于跑及格了，替她高兴",
+    "messages": [{"key": "m1", "text": "牛 终于不用补测了"}],
+    "new_details": [],
     "promises": [],
     "due_promises": [],
 }
@@ -152,8 +153,8 @@ def chat_output_for(snapshot: PromiseSnapshot) -> type[ChatOutput]:
         example = {
             "reply": "now",
             "later_minutes": None,
-            "inner_thought": "到点了，去问问",
-            "messages": [{"key": "m1", "text": "结果咋样"}],
+            "inner_thought": "到点了，想知道后来咋样了",
+            "messages": [{"key": "m1", "text": "诶 后来咋样了？"}],
             "new_details": [],
             "promises": [],
             "due_promises": [
@@ -230,9 +231,11 @@ def build_chat_prompt(
     )
     visible_history = sorted(visible, key=lambda line: line.world_time)[-_HISTORY_LIMIT:]
     local_now = now.astimezone(TZ)
+    activity_phrase = "没什么事" if activity == "空闲" else f"在{activity}"
     context = [
         f"现在是北京时间 {local_now:%Y年%m月%d日} {_WEEKDAYS[local_now.weekday()]} {local_now:%H:%M}。",
-        f"此刻你的状态是{activity}。",
+        "（这是你此刻大概在做的事，影响你是现在回还是晚点回。对方问起才说，没人问不用主动提）"
+        f"你此刻{activity_phrase}。",
         f"对方叫 {dumps(peer_name, ensure_ascii=False)}。",
     ]
     if relationship is not None:

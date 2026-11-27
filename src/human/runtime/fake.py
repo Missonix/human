@@ -5,7 +5,7 @@ from datetime import datetime
 from json import loads
 from re import MULTILINE, compile
 
-from human.core.clock import Clock
+from human.core.clock import TZ, Clock
 from human.core.rng import Rng
 from human.llm.provider import FakeProvider, FakeStep, Request, Response
 from human.mind.chat import ChatOutput, DuePromiseDecision, MessageDraft, PromiseDraft
@@ -13,7 +13,12 @@ from human.promises.dates import PromiseDateRules, resolve
 
 _DUE_HANDLE = compile(r"^\[(P[1-9][0-9]*)\] 你之前答应过：", MULTILINE)
 _INBOUND_LINE = compile(r"^[0-9]+月[0-9]+日 [0-9:]+ 对方：(.*)$", MULTILINE)
-_INTERVIEW_WEEKDAY = compile(r"(下周|这周|周|星期|礼拜)([一二三四五六日天1-7])")
+_INTERVIEW_WEEKDAY = compile(
+    r"(上个?(?:周|星期|礼拜)|[下这]周|周|星期|礼拜)([一二三四五六日天1-7])"
+)
+_SNAPSHOT_TIME = compile(
+    r"\A现在是北京时间 (\d{4})年(\d{2})月(\d{2})日 星期[一二三四五六日] (\d{2}):(\d{2})。"
+)
 
 
 class TerminalFakeProvider(FakeProvider):
@@ -42,7 +47,7 @@ class TerminalFakeProvider(FakeProvider):
             ),
             "",
         )
-        output = _promise_turn(context, self._clock.now(), self._date_rules)
+        output = _promise_turn(context, self._date_rules)
         if output is None:
             output = self._casual_turn()
         return Response(output.model_dump_json(), "stop")
@@ -61,7 +66,7 @@ class TerminalFakeProvider(FakeProvider):
         return ChatOutput(reply="now", inner_thought="想回两句", messages=messages)
 
 
-def _promise_turn(context: str, now: datetime, rules: PromiseDateRules) -> ChatOutput | None:
+def _promise_turn(context: str, rules: PromiseDateRules) -> ChatOutput | None:
     handles = _DUE_HANDLE.findall(context)
     if handles:
         first, *remaining = handles
@@ -82,12 +87,19 @@ def _promise_turn(context: str, now: datetime, rules: PromiseDateRules) -> ChatO
     if "面试" not in latest:
         return None
     weekday = _INTERVIEW_WEEKDAY.search(latest)
-    if weekday is None:
+    snapshot_time = _SNAPSHOT_TIME.match(context)
+    if weekday is None or snapshot_time is None:
         return None
-    prefix = weekday[1] if weekday[1] in ("下周", "这周") else "周"
-    when = prefix + weekday[2]
+    prefix, day_of_week = weekday.groups()
+    if prefix.startswith("上"):
+        return None
+    # The prompt is rendered from the same snapshot as the output validator.
+    # Its minute precision is sufficient for these weekday/evening rules.
+    year, month, day, hour, minute = map(int, snapshot_time.groups())
+    basis = datetime(year, month, day, hour, minute, tzinfo=TZ)
+    when = (prefix if prefix in ("下周", "这周") else "周") + day_of_week
     when_text = f"{when}晚上"
-    if resolve(when_text, now, rules) is None:
+    if resolve(when_text, basis, rules) is None:
         return None
     return ChatOutput(
         reply="now",

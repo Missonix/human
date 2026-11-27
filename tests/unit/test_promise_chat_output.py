@@ -57,6 +57,10 @@ def test_dynamic_example_is_valid_and_includes_real_snapshot_handles() -> None:
     model = chat_output_for(_snapshot("P7", "P19"))
     sample = model.model_validate(model.model_json_schema()["example"])
 
+    assert sample.reply == "now"
+    assert len(sample.messages) == 1
+    assert sample.messages[0].text.endswith("？")
+    assert sample.new_details == []
     assert [(decision.handle, decision.asked) for decision in sample.due_promises] == [
         ("P7", True),
         ("P19", False),
