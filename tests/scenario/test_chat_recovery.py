@@ -258,3 +258,20 @@ async def test_startup_sends_pending_read_receipt_without_new_ingress(
         await _advance(life, 30)
         assert await _phone(life) == _RECEIVED
     assert await _rows(recovery_config, state) == [(1, 1)]
+
+
+async def test_clean_stop_persists_ordinary_clock_advances(recovery_config: Config) -> None:
+    runtime = recovery_config.runtime.model_copy(update={"sim_idle_seconds": 3 * 24 * 3600})
+    config = recovery_config.model_copy(update={"runtime": runtime})
+    async with _runtime(config) as life:
+        await _advance(life, 2 * 24 * 3600)
+        day_three = life.clock.now()
+        assert await _rows(
+            config,
+            "SELECT life_progress_at < %s FROM public.character_state",
+            (day_three,),
+        ) == [(True,)]
+
+    async with _runtime(config) as restarted:
+        assert restarted.clock.now() >= day_three
+        assert await _phone(restarted) == []
