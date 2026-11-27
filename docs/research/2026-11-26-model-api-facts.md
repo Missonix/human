@@ -53,8 +53,30 @@
 - **关思考用 `reasoning_effort: "none"`**，经 OpenDesign 透传有效。官方文档里的 `thinking: {type: "disabled"}` 经 OpenDesign 传过去**不起作用**（实测思考 token 照样产生）。
 - 思考过程的原文**不会返回**，只在 usage 里计入 `reasoning_tokens`。
 - `response_format: json_object` 在 DeepSeek 和 GLM 上都能用。
-- 用量字段包括 `prompt_tokens_details.cached_tokens` / `cached_read_tokens`，可以用来看缓存是否命中。这次的短提示词没有命中；长前缀的缓存效果在 M1 实测。
+- 用量字段包括 `prompt_tokens_details.cached_tokens` / `cached_read_tokens`，可以用来看缓存是否命中。这次的短提示词没有命中；长前缀的缓存效果见 1.3，M1 实测命中约 97%。
 - **OpenDesign 不提供向量模型**：`/v1/embeddings` 返回 `model_not_found`。
+
+### 1.3 M1 实测（2026-11-26，经 OpenDesign）
+
+**怎么测的**：用 `humanctl llm bench`，在排练库上跑。每个模型发 6 次请求，同时最多 3 个。每次请求的前面是同一段约 6000 字的人设长文（人物画像的开头部分），后面接一句不同的结尾。思考模式都关掉（`reasoning_effort: none`）。
+
+**长前缀和缓存**：
+
+| 模型 | 平均输入 token | 平均缓存命中 | 第 2 次起的命中比例 | 耗时 P50 / P95 | 6 次估算花费 |
+|---|---|---|---|---|---|
+| deepseek-v4.1-flash | 3791 | 3093 | 97.9% | 2.3 / 2.7 秒 | ¥0.0053 |
+| glm-5.3-flash | 4073 | 3307 | 97.4% | 2.8 / 5.2 秒 | ¥0.0093 |
+
+- **缓存命中**：经 OpenDesign 调用，长前缀的缓存是生效的。从第 2 次请求开始，约 97% 的输入命中缓存。所以把人设、说话规则这些不变的内容放在最前面，确实能省钱。
+- **花费**：按 6000 字前缀算，一次聊天回合约 ¥0.001（DeepSeek）到 ¥0.0015（GLM）。比原来的粗估（约 ¥0.005–0.007）低，主要因为缓存命中。花费按官方直连价估算，OpenDesign 的实际扣费以账户为准，回复里没有扣费字段。
+- **思考 token**：glm-5.3-flash 设了 `reasoning_effort: none` 仍然产生少量思考 token，6 次一共 141 个，和官方文档"不能关闭思考"一致。deepseek-v4.1-flash 关掉后没有思考 token。
+
+**其他实测发现**（来自 M1 的 live 测试和 `ping`）：
+
+- `deepseek-v4.1-flash` 和 `glm-5.3-flash` 都接受 `reasoning_effort` 取 `none` 和 `low`。
+- **截断信号不可靠**：这两个主力模型设 `max_tokens = 5` 时，回复里**没有 `finish_reason`**。`glm-5.2` 会返回 `length`，但报的输出 token 是 16，多于设定的 5。所以不能只靠 `finish_reason` 判断"被截断"。
+- 用量里 `prompt_tokens_details.cached_tokens` 和 `cached_read_tokens` 同时出现。思考 token 在 `completion_tokens_details.reasoning_tokens` 里，部分回复没有这一项。
+- 短提示词的单次 `ping` 耗时：deepseek-v4-flash 1.5 秒，deepseek-v4.1-flash 1.7 秒，glm-5.3-flash 3.3 秒，glm-5.2 2.3 秒。
 
 ## 2. 官方文档要点（DeepSeek、智谱）
 
@@ -73,7 +95,7 @@
 ### 2.2 智谱 GLM
 
 - **思考**：
-  - GLM-5.3、5.3-Flash、5.3-FlashX 按官方文档**不能关闭思考**，最低只能设 low。实测经 OpenDesign 调 glm-5.3-flash 时，"在干嘛"这类短问题几乎没有思考 token，长对话的情况到 M1 再测。
+  - GLM-5.3、5.3-Flash、5.3-FlashX 按官方文档**不能关闭思考**，最低只能设 low。实测经 OpenDesign 调 glm-5.3-flash 时，"在干嘛"这类短问题几乎没有思考 token。M1 用 6000 字长前缀、设 `reasoning_effort: none` 实测，6 次仍共产生 141 个思考 token（见 1.3），和官方文档一致。
   - GLM-5.2 可以关闭思考。
 - **结构化输出**：只有 `json_object`，没有 `json_schema` / strict；`tool_choice` 只支持 auto。
 - **采样参数**：`temperature` 范围 **0–1**，和 DeepSeek 不同，所以采样参数不能两家共用一套。

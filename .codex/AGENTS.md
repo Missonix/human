@@ -44,11 +44,25 @@ Claude 定期组织文档巡检。执行治理任务时，以当前代码为准�
   - 四个环境（沙盒、排练、QQ 验收、正式）各用 `human_<环境>` 库和同名账号；
   - `human_test_` 前缀留给测试，`__creating` 后缀留给临时库；
   - 建库流程见架构第 13 节。
-- **测试隔离**：测试只碰 `human_test_` 开头的库和账号；不连 QQ；不调用真模型（`live` 层除外）；不读 `.env`。
-- **高风险目录**：以下目录的改动要交 Astra 独立审查：
+- **调用模型一律走 `human.llm`**：
+  - 每个运行时只创建一个 `LLM`，所有路由共用；
+  - 同一个库同时只跑一个运行实例；
+  - 关闭时先排空在途调用，再关时钟；
+  - 业务输出不得要求模型回显图片引用；
+  - SimClock 下必须显式传入假模型或回放。
+  - 规则见架构 9.6。
+- **测试隔离**：
+  - 测试只碰 `human_test_` 开头的库和账号；
+  - 不连 QQ；
+  - 不调真模型（`live` 层除外）；
+  - 不读 `.env`。
+- **真实调用模型要花钱**：只在任务说明明确允许时跑 `make test-live`、`humanctl llm ping` 和 `bench`，并遵守其中的次数上限。
+- **高风险目录**：改动以下路径的代码，要交 Astra 独立审查：
   - `src/human/core/clock.py`
   - `src/human/store/provision.py`
   - `src/human/store/migrate.py`
   - `src/human/store/migrations/`
   - `src/human/startup.py`
+  - `src/human/llm/`
+  - `src/human/store/llm_ledger.py`
 - **迁移**：已执行的迁移文件不得修改；新迁移用更大的编号。
