@@ -9,6 +9,7 @@ from human.core.errors import ConfigError
 
 _ENVIRONMENT = Path("config/sandbox.toml")
 _LLM = Path("config/llm.toml")
+_RUNTIME = Path("config/runtime.toml")
 
 
 def test_environment_uses_local_default_or_relative_override(tmp_path: Path) -> None:
@@ -17,6 +18,7 @@ def test_environment_uses_local_default_or_relative_override(tmp_path: Path) -> 
     llm_content = _LLM.read_text(encoding="utf-8")
     environment.write_text(environment_content, encoding="utf-8")
     (tmp_path / "llm.toml").write_text(llm_content, encoding="utf-8")
+    (tmp_path / "runtime.toml").write_bytes(_RUNTIME.read_bytes())
     override_directory = tmp_path / "overrides"
     override_directory.mkdir()
     (override_directory / "llm.toml").write_text(

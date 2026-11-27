@@ -2,6 +2,7 @@
 
 import os
 import tomllib
+from datetime import time
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Literal
@@ -28,6 +29,7 @@ TEST_PREFIX = "human_test_"
 CREATING_SUFFIX = "__creating"
 _MAX_DATABASE_NAME_BYTES = 63 - len(CREATING_SUFFIX)
 _DEFAULT_LLM_FILE = Path("llm.toml")
+_DEFAULT_RUNTIME_FILE = Path("runtime.toml")
 _OPENDESIGN_KEY = "OPENDESIGN_API_KEY"
 
 
@@ -74,6 +76,47 @@ class ChannelsConfig(_ConfigModel):
 type Vendor = Literal["deepseek", "glm"]
 type Cost = Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
 type PositiveSeconds = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+type NonnegativeSeconds = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+
+
+class DurationRange(_ConfigModel):
+    minimum: NonnegativeSeconds
+    maximum: NonnegativeSeconds
+
+    def model_post_init(self, __context: object) -> None:
+        if self.maximum < self.minimum:
+            raise ValueError("时间范围的最大值不能小于最小值。")
+
+
+class ClassWindow(_ConfigModel):
+    weekdays: tuple[Annotated[int, Field(ge=0, le=6)], ...]
+    start: time
+    end: time
+
+    def model_post_init(self, __context: object) -> None:
+        if not self.weekdays or self.start.tzinfo or self.end.tzinfo or self.start >= self.end:
+            raise ValueError("课表需要星期和当天有效的北京时间区间。")
+
+
+class RuntimeConfig(_ConfigModel):
+    sleep_at: time = time(1, 30)
+    wake_at: time = time(8)
+    classes: tuple[ClassWindow, ...] = ()
+    class_glance_seconds: DurationRange = DurationRange(minimum=1200, maximum=1800)
+    free_glance_seconds: DurationRange = DurationRange(minimum=60, maximum=300)
+    read_quiet_seconds: NonnegativeSeconds = 60
+    thinking_seconds: DurationRange = DurationRange(minimum=10, maximum=60)
+    typing_jitter_seconds: NonnegativeSeconds = 0.5
+    rethink_seconds: PositiveSeconds = 600
+    read_receipt_retry_seconds: PositiveSeconds = 60
+    reconcile_seconds: PositiveSeconds = 60
+    send_timeout_seconds: PositiveSeconds = 10
+    real_idle_seconds: PositiveSeconds = 30
+    sim_idle_seconds: PositiveSeconds = 3600
+
+    def model_post_init(self, __context: object) -> None:
+        if self.sleep_at.tzinfo or self.wake_at.tzinfo or self.sleep_at == self.wake_at:
+            raise ValueError("睡眠区间需要两个不同的北京时间。")
 
 
 class ProviderConfig(_ConfigModel):
@@ -192,6 +235,7 @@ class _EnvironmentConfig(_ConfigModel):
     database: DatabaseConfig
     channels: ChannelsConfig = Field(default_factory=ChannelsConfig)
     llm_config: Path = _DEFAULT_LLM_FILE
+    runtime_config: Path = _DEFAULT_RUNTIME_FILE
 
     def model_post_init(self, __context: object) -> None:
         if self.clock.mode != self.environment.clock_mode:
@@ -212,6 +256,7 @@ class _EnvironmentConfig(_ConfigModel):
 
 class Config(_EnvironmentConfig):
     llm: LLMConfig
+    runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     _database_password: SecretStr | None = PrivateAttr(default=None)
     _read_dotenv: bool = PrivateAttr(default=False)
 
@@ -322,6 +367,14 @@ def _load_llm_config(path: Path) -> LLMConfig:
         raise ConfigError("LLM 配置有缺失字段或无效值，请参考 config/llm.toml。") from None
 
 
+def _load_runtime_config(path: Path) -> RuntimeConfig:
+    try:
+        with path.open("rb") as file:
+            return RuntimeConfig.model_validate(tomllib.load(file))
+    except (OSError, ValueError):
+        raise ConfigError("无法加载运行时配置，请检查 runtime_config 和 runtime.toml。") from None
+
+
 def load_config(
     path: Path | None = None, *, read_dotenv: bool = True, for_test: bool = False
 ) -> Config:
@@ -344,8 +397,10 @@ def load_config(
         raise ConfigError("配置有缺失字段或值的格式不正确，请参考 config 下的示例。") from None
 
     validate_database_names(environment, for_test=for_test)
-    llm = _load_llm_config(path.absolute().parent / environment.llm_config)
-    config = Config(**environment.model_dump(), llm=llm)
+    config_directory = path.absolute().parent
+    llm = _load_llm_config(config_directory / environment.llm_config)
+    runtime = _load_runtime_config(config_directory / environment.runtime_config)
+    config = Config(**environment.model_dump(), llm=llm, runtime=runtime)
     config._read_dotenv = read_dotenv
     directory = config.channels.qq.credential_dir
     if directory is not None and not directory.is_absolute():

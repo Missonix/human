@@ -43,6 +43,7 @@ from human.llm.provider import (
     Usage,
 )
 from human.llm.service import LLM
+from human.mind.chat import ChatLine, ChatOutput, build_chat_prompt
 from human.store.llm_ledger import CallOutcome, CallRequest, LedgerEvent, LLMLedger, Reservation
 
 
@@ -223,6 +224,41 @@ async def test_simclock_requires_injected_provider_before_opening_ledger(monkeyp
         with pytest.raises(ConfigError, match="显式传入"):
             await LLM.open(config, clock)
     finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+async def test_chat_output_options_and_detail_limit_reach_provider(settings: LLMConfig) -> None:
+    response = Response('{"reply":"seen_no_reply","inner_thought":"先不回啦"}', "stop")
+    clock, provider, _, service = rig(settings, response)
+    messages = build_chat_prompt(
+        START, "课间", "小陈", [ChatLine(START, "我到教室了", 1)], read_watermark_seq=1
+    )
+    await clock.advance(timedelta(0))
+    task = clock.spawn(
+        service.call(route="chat", messages=messages, output=ChatOutput), name="chat"
+    )
+    try:
+        await clock.advance(timedelta(0))
+        assert task.result().output.reply == "seen_no_reply"
+        (request,) = provider.requests
+        instructions, conversation = request.messages
+        assert instructions["role"] == "system"
+        assert isinstance(instructions["content"], str)
+        rules, sample = instructions["content"].split("请只输出一个 json 对象。样例：", 1)
+        assert all(choice in rules for choice in ("now", "later", "seen_no_reply"))
+        assert "later_minutes" in rules
+        assert "messages" in rules and "QQ 消息" in rules
+        assert "new_details 指向的那条消息不能超过 40 个字" in rules
+        assert rules.rstrip().endswith(
+            "聊得正起劲，或者朋友说了件你挺在意的事，你就顺手接两句。"
+            "手头走不开、困得眼皮打架，心里又惦记着回，那就等会儿。"
+            "话刚好聊完了，或者你今天实在没心思聊，看过也就算啦。"
+        )
+        assert json.loads(sample)["reply"] == "now"
+        assert conversation["role"] == "user" and "我到教室了" in conversation["content"]
+    finally:
+        await service.close()
         await clock.close()
 
 
