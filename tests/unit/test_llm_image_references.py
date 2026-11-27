@@ -267,7 +267,10 @@ def test_long_image_reference_exact_matching_checks_url_boundary(escaped: bool) 
     )
 
 
-@pytest.mark.parametrize("style", ["continuous", "folded", "slash-escaped"])
+@pytest.mark.parametrize(
+    "style",
+    ["continuous", "folded", "slash-escaped", "percent-encoded", "percent-encoded-lowercase"],
+)
 def test_large_sent_inline_image_storage_is_bounded(style: str, monkeypatch) -> None:
     tail = b"unique image tail"
     data = b"x" * (500 * 1024 - len(tail)) + tail
@@ -276,6 +279,10 @@ def test_large_sent_inline_image_storage_is_bounded(style: str, monkeypatch) -> 
         original = f"data:image/png;base64,{encodebytes(data).decode()}"
     elif style == "slash-escaped":
         original = reference.replace("/", r"\/", 1)
+    elif style in {"percent-encoded", "percent-encoded-lowercase"}:
+        original = quote(reference, safe="")
+        if style == "percent-encoded-lowercase":
+            original = re.sub(r"%[0-9A-F]{2}", lambda match: match.group().lower(), original)
     else:
         original = reference
 
@@ -288,12 +295,12 @@ def test_large_sent_inline_image_storage_is_bounded(style: str, monkeypatch) -> 
     stored = Response(original, "stop").stored_body(request)["choices"][0]["message"]["content"]
     elapsed = perf_counter() - started
     assert elapsed < 0.5, f"{style}: {elapsed:.3f} 秒"
-    if style == "folded":
+    assert len(stored.encode()) < 32 * 1024
+    if style in {"folded", "percent-encoded", "percent-encoded-lowercase"}:
         raw = original.encode()
         assert stored == f"[image field sha256={sha256(raw).hexdigest()} bytes={len(raw)}]"
     else:
         assert stored == f"[image sha256={sha256(data).hexdigest()[:12]} bytes={len(data)}]"
-    assert len(stored.encode()) < 32 * 1024
     assert original.splitlines()[-1][-16:] not in stored
 
 

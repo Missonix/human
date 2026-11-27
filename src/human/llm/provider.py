@@ -53,7 +53,7 @@ _inline_image = compile_pattern(
     IGNORECASE,
 )
 _escaped_slash = compile_pattern(r"\\+/")
-_inline_image_start = compile_pattern(r"data:image\\*/", IGNORECASE)
+_inline_image_start = compile_pattern(r"data(?::image\\*/|%3aimage%2f)", IGNORECASE)
 _image_field_limit = 32 * 1024
 _remote_reference_limit = 4096
 _image_entities = {"&": "amp;", "<": "lt;", ">": "gt;", '"': "quot;", "'": "#39;"}
@@ -242,8 +242,8 @@ def _without_image_text(value: str, references: Mapping[str, str]) -> str:
 
         value = compile_pattern(pattern).sub(redact, value)
 
-    # Bound fields containing inline data URLs even if a folded base64 run cannot
-    # be consumed by the inline syntax matcher. Hash the entire original field.
+    # Bound fields containing inline data URLs even when folded or percent-encoded
+    # content defeats the inline syntax matcher. Hash the entire original field.
     value = _inline_image.sub(
         lambda match: _image_summary(_escaped_slash.sub("/", match.group())), value
     )
