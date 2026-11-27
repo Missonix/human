@@ -1,3 +1,4 @@
+from asyncio import sleep, timeout
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -103,13 +104,25 @@ async def _phone(life: Life) -> list[tuple[str, str | int | None]]:
 
 
 async def _assert_db_connections_released(config: Config) -> None:
-    assert await _rows(
-        config,
-        """
-        SELECT count(*) FROM pg_catalog.pg_stat_activity
-        WHERE datname = current_database() AND pid <> pg_backend_pid()
-        """,
-    ) == [(0,)]
+    async with connect(config) as conn:
+        remaining: list[TupleRow] = []
+        try:
+            async with timeout(2):
+                while True:
+                    remaining = await (
+                        await conn.execute(
+                            """
+                            SELECT pid, state FROM pg_catalog.pg_stat_activity
+                            WHERE datname = current_database() AND pid <> pg_backend_pid()
+                            """
+                        )
+                    ).fetchall()
+                    if not remaining:
+                        return
+                    # Client close can return before PostgreSQL removes the backend.
+                    await sleep(0.02)
+        except TimeoutError:
+            pytest.fail(f"恢复前仍有 PostgreSQL 会话未释放：{remaining}", pytrace=False)
 
 
 _INBOUND = Inbound(peer_name="小周", content="刚到图书馆", channel_seq=1)
