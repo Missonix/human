@@ -51,7 +51,7 @@ from human.store.chat_outbox import (
 
 @dataclass(frozen=True, slots=True)
 class Stop:
-    pass
+    progress_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,10 +107,10 @@ class Life:
         self._inputs.append(item)
         self._wake.put(None)
 
-    async def stop(self) -> None:
+    async def stop(self, *, progress_at: datetime | None = None) -> None:
         try:
             if not self.handle.done():
-                self.submit(Stop())
+                self.submit(Stop(progress_at))
             if isinstance(self.clock, SimClock):
                 while not self.handle.done():
                     await self.clock.advance(timedelta(seconds=1))
@@ -213,7 +213,7 @@ class Life:
                 elif isinstance(item, TimeJump):
                     await tx.advance_progress(item.target)
                 else:
-                    await tx.advance_progress()
+                    await tx.advance_progress(item.progress_at)
                     return True
             if isinstance(item, Inbound) and inserted:
                 self._check("after_inbound")

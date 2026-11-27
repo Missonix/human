@@ -8,7 +8,10 @@ import pytest
 
 from human.channels.base import Conversation
 from human.channels.cli_sim import CliSim
+from human.cli import main as cli
+from human.config import Config, DurationRange
 from human.core.clock import TZ, SimClock
+from human.runtime.life import switch_mode
 from human.store.db import connect
 
 _MONDAY_START = datetime(2026, 11, 30, 10, tzinfo=TZ)
@@ -184,6 +187,60 @@ async def test_chat_reads_from_a_pipe_and_shuts_down_at_eof(database_factory):
     assert "姜海怡：你好呀" in output
     assert "姜海怡：我刚吃完早饭" in output
     print(output, end="")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_line", [None, "/quit"], ids=["eof", "quit"])
+async def test_chat_shutdown_saves_last_elapsed_time_without_starting_more_work(
+    sandbox_database: Config, monkeypatch: pytest.MonkeyPatch, exit_line: str | None
+) -> None:
+    config = sandbox_database.model_copy(
+        update={
+            "clock": sandbox_database.clock.model_copy(update={"start": _MONDAY_START}),
+            "runtime": sandbox_database.runtime.model_copy(
+                update={
+                    "free_glance_seconds": DurationRange(minimum=50, maximum=50),
+                    "read_quiet_seconds": 50,
+                }
+            ),
+        }
+    )
+    await switch_mode(config, "normal")
+    wall = 0.0
+    input_events = iter(((0.0, "在吗"), (0.25, ""), (0.25, ""), (0.25, ""), (0.24, exit_line)))
+
+    class TimedInput:
+        async def next_line(self, timeout: float) -> str | None:
+            nonlocal wall
+            elapsed, line = next(input_events)
+            wall += elapsed
+            if line == "":
+                raise TimeoutError
+            return line
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli, "TerminalInput", TimedInput)
+    monkeypatch.setattr(cli, "monotonic", lambda: wall)
+
+    await cli._chat(config, "小周", fake=True, speed=60)
+
+    assert wall == pytest.approx(0.99)
+    async with connect(config) as conn:
+        progress = await (
+            await conn.execute("SELECT life_progress_at FROM public.character_state")
+        ).fetchone()
+        assert progress is not None
+        assert 55 <= (progress[0] - _MONDAY_START).total_seconds() <= 65
+        assert await (
+            await conn.execute(
+                "SELECT status, due_world_time FROM public.mailbox WHERE kind = 'read'"
+            )
+        ).fetchall() == [("pending", _MONDAY_START + timedelta(seconds=50))]
+        assert await (await conn.execute("SELECT count(*) FROM public.llm_calls")).fetchone() == (
+            0,
+        )
 
 
 async def _simulated_deliveries(config):

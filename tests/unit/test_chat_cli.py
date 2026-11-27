@@ -122,6 +122,9 @@ async def test_terminal_speed_counts_advance_and_printing_time(
         nonlocal wall
         wall += 0.030
 
+    async def stop_fake_runtime(*, progress_at: datetime | None = None) -> None:
+        await clock.close()
+
     async def start_fake_runtime(config, *, channel_factory, provider_factory):
         channel = channel_factory(clock)
         monkeypatch.setattr(channel, "drain_activity", lambda: next(output, []))
@@ -130,7 +133,7 @@ async def test_terminal_speed_counts_advance_and_printing_time(
             handle=SimpleNamespace(done=lambda: False),
             store=SimpleNamespace(config=config),
             submit=lambda item: None,
-            stop=clock.close,
+            stop=stop_fake_runtime,
         )
 
     monkeypatch.setattr(cli, "TerminalInput", TimedInput)
