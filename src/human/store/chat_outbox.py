@@ -613,12 +613,16 @@ async def mark_reconcile_unmatched(tx: ChatTransaction, outbox_id: UUID) -> None
         await settle_outbox(tx, entry.fulfills_promise_id, entry.id, "uncertain")
 
 
-async def finish_reconcile(tx: ChatTransaction, outbox_id: UUID) -> None:
+async def finish_reconcile(
+    tx: ChatTransaction, outbox_id: UUID, *, lookup_at: datetime, confirmed: bool = False
+) -> None:
+    # An early startup lookup must leave the scheduled retry available on a miss.
     await tx.conn.execute(
         """
         UPDATE public.mailbox SET status = 'done'
         WHERE character_id = %s AND kind = 'reconcile' AND ref = %s AND status = 'pending'
+            AND (%s OR due_world_time <= %s)
         """,
-        (tx.character_id, str(outbox_id)),
+        (tx.character_id, str(outbox_id), confirmed, lookup_at),
     )
     await tx.advance_progress()

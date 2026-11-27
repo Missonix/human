@@ -341,9 +341,10 @@ class Life:
 
     async def _reconcile(self, entry_id: UUID) -> None:
         async with self.store.transaction(self.clock, "核对发件箱条目") as tx:
+            lookup_at = tx.now
             delivery = await prepare_reconcile(tx, entry_id)
             if delivery is None:
-                await finish_reconcile(tx, entry_id)
+                await finish_reconcile(tx, entry_id, lookup_at=lookup_at)
                 return
         try:
             async with self.clock.timeout_at(self._send_deadline()):
@@ -367,7 +368,9 @@ class Life:
                 await mark_reconcile_unmatched(tx, entry_id)
             else:
                 registered = confirmation.registered_promise
-            await finish_reconcile(tx, entry_id)
+            await finish_reconcile(
+                tx, entry_id, lookup_at=lookup_at, confirmed=confirmation is not None
+            )
         if registered:
             self._check("after_promise_registration")
 
