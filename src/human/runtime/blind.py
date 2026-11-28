@@ -80,7 +80,16 @@ class _Script(BaseModel):
     peer: NonEmptyText
     relation: NonEmptyText
     turns: Annotated[list[_ScriptTurn], Field(min_length=8, max_length=12)]
-    revisit: _Revisit | None = None
+    revisit: list[_Revisit] = Field(default_factory=list)
+
+    @field_validator("revisit", mode="before")
+    @classmethod
+    def _normalize_revisit(cls, value: object) -> object:
+        if value is None:
+            return []
+        if isinstance(value, dict):
+            return [value]
+        return value
 
     @property
     def groups(self) -> list[list[_ScriptTurn]]:
@@ -174,6 +183,34 @@ _SELF_REPORT = ("我在", "我刚", "我正在", "我现在", "我还在", "刚�
 _MENTOR_TONE = compile_pattern(
     r"随时(?:找我|来|戳|发|聊|说|奉陪|叫我)|别一个人|有我在|我陪你|说出来(?:会|就)|我听着"
 )
+# Collocations from the second blind review.
+_AI_PHRASES = [
+    "群里问一嘴最稳",
+    "问到了吱一声",
+    "比较门儿清",
+    "别跑空",
+    "帮我多吃两口",
+    "帮我多吃几口",
+    "你具体哪块最卡",
+    "现在最卡的是啥",
+]
+_TRAILING_QQ_EMOJI = compile_pattern(r"(?:\[[^\[\]\r\n]+\]\s*)+\Z")
+_REVISIT_ENDS = ("?", "？", "吗", "呢", "没")
+_REVISIT_MARKERS = (
+    "没啊",
+    "了没",
+    "咋样了",
+    "怎么样了",
+    "跟我说一声",
+    "跟我说结果",
+    "告诉我",
+    "记得说",
+)
+
+
+def _is_revisit_request(text: str) -> bool:
+    ending = _TRAILING_QQ_EMOJI.sub("", text).rstrip()
+    return ending.endswith(_REVISIT_ENDS) or any(marker in text for marker in _REVISIT_MARKERS)
 
 
 class _Metrics:
@@ -188,6 +225,7 @@ class _Metrics:
         self.questions: list[_Hit] = []
         self.self_reports: list[_Hit] = []
         self.mentor_tone: list[_Hit] = []
+        self.ai_phrases: list[_Hit] = []
         self.revisits: list[_Hit] = []
 
     def record(
@@ -196,7 +234,7 @@ class _Metrics:
         letter: str,
         group_no: int,
         inbound: Sequence[_ScriptTurn],
-        revisit: _Revisit | None,
+        revisit: Sequence[_Revisit],
         result: _Round,
         technical: TechnicalResult,
     ) -> None:
@@ -218,11 +256,13 @@ class _Metrics:
         # These coarse rule matches flag anomalies for review. They cannot replace human judgment.
         inbound_texts = [turn.text for turn in inbound]
         asked_activity = any(word in text for word in _ASKED_ACTIVITY for text in inbound_texts)
-        revisit_words = (
-            [word for word in revisit.keywords if not any(word in text for text in inbound_texts)]
-            if revisit is not None and inbound[-1].at > revisit.after
-            else []
-        )
+        revisit_words = {
+            word
+            for window in revisit
+            if inbound[-1].at >= window.after
+            for word in window.keywords
+            if not any(word in text for text in inbound_texts)
+        }
         for index, text in enumerate(result.replies, 1):
             hit: _Hit = {
                 "id": _message_id(script_id, letter, group_no, index),
@@ -236,7 +276,9 @@ class _Metrics:
                 self.self_reports.append(hit)
             if _MENTOR_TONE.search(text):
                 self.mentor_tone.append(hit)
-            if any(word in text for word in revisit_words):
+            if any(phrase in text for phrase in _AI_PHRASES):
+                self.ai_phrases.append(hit)
+            if any(word in text for word in revisit_words) and _is_revisit_request(text):
                 self.revisits.append(hit)
 
     @property
@@ -288,6 +330,7 @@ class _Metrics:
             },
             "self_reports": {"count": len(self.self_reports), "hits": self.self_reports},
             "mentor_tone": {"count": len(self.mentor_tone), "hits": self.mentor_tone},
+            "ai_phrases": {"count": len(self.ai_phrases), "hits": self.ai_phrases},
             "revisits": {"count": len(self.revisits), "hits": self.revisits},
             "technical_results": self.results,
         }
@@ -616,6 +659,7 @@ def _print_metrics(metrics: dict[str, _Metrics]) -> None:
         "问句组/发话组",
         "自报",
         "导师腔",
+        "AI 措辞",
         "回提",
         "成功/格式失败/网关失败/未派发",
     )
@@ -636,6 +680,7 @@ def _print_metrics(metrics: dict[str, _Metrics]) -> None:
                     f"{record.question_groups}/{record.spoken_groups}",
                     str(len(record.self_reports)),
                     str(len(record.mentor_tone)),
+                    str(len(record.ai_phrases)),
                     str(len(record.revisits)),
                     results,
                 )

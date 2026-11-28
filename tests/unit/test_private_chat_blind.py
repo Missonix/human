@@ -1,3 +1,4 @@
+from collections import Counter
 from datetime import datetime
 from decimal import Decimal
 from errno import EACCES
@@ -29,7 +30,7 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
         update={"random": RandomConfig(seed=182)}
     )
     scripts = blind._load_scripts()
-    assert [len(script.groups) for script in scripts.values()] == [8, 8, 8]
+    assert [len(script.groups) for script in scripts.values()] == [8, 8, 8, 8]
     assert {
         script_id: [
             [turn.at.strftime("%H:%M") for turn in group]
@@ -41,6 +42,7 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
         "01-new-classmate": [["19:13", "19:16"], ["12:13", "12:18"]],
         "02-friend-interview": [["20:41", "20:45"], ["17:48", "17:51"]],
         "03-late-night": [["11:38", "11:42", "11:45"]],
+        "04-cat-sick": [["19:55", "19:57"], ["09:03", "09:04"]],
     }
 
     outcomes: list[Response | GatewayError] = []
@@ -57,7 +59,7 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
     silent = {seen, later}
     hides_reply = failures.keys() | silent
     two_replies = ("01-new-classmate", MODELS[0], 3)
-    second_text = "随时找我 反正我也睡得晚"
+    second_text = "随时找我 问到了吱一声"
     all_calls = []
     expected_costs: dict[tuple[str, str, int], Decimal | None] = {}
     for script_id, script in scripts.items():
@@ -140,17 +142,30 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
         assert set(traces) == set(billed)
         return billed
 
+    probe_calls: Counter[str] = Counter()
+    probe = blind.LLM.probe
+
+    async def count_probe(llm, *, model, **kwargs):
+        probe_calls[model] += 1
+        return await probe(llm, model=model, **kwargs)
+
     monkeypatch.setattr(service, "open_ledger", open_ledger)
+    monkeypatch.setattr(blind.LLM, "probe", count_probe)
     monkeypatch.setattr(blind, "_read_billing", read_billing)
     monkeypatch.setattr(blind, "_VAR_ROOT", tmp_path)
     out = tmp_path / "blind"
     await blind.run_blind(config, MODELS, out, provider=provider)
 
     assert attempted == all_calls
-    assert len(attempted) == 24 * 4
-    assert len(provider.requests) == 24 * 4 - 1
+    assert probe_calls == dict.fromkeys(MODELS, 32)
+    assert len(attempted) == 128
+    assert len(provider.requests) == 127
     printed = capsys.readouterr().out
     assert "气泡 1/2/3/4+（发话组）" in printed
+    ai_column = printed.splitlines()[0].split(" | ").index("AI 措辞")
+    for line in printed.splitlines()[2:]:
+        columns = line.split(" | ")
+        assert columns[ai_column] == ("1" if columns[0] == two_replies[1] else "0")
     assert all(model in printed for model in MODELS)
     assert {
         (request.reasoning_effort, request.temperature, request.max_tokens)
@@ -269,12 +284,24 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
     assert stats["metrics"][model]["mentor_tone"]["hits"] == [
         {"id": second_id, "script": script_id, "group": group_no, "text": second_text},
     ]
+    assert stats["metrics"][model]["ai_phrases"] == {
+        "count": 1,
+        "hits": [
+            {
+                "id": second_id,
+                "script": script_id,
+                "group": group_no,
+                "text": page_messages[second_id],
+            }
+        ],
+    }
 
     rows = {
         (row["script"], answers[row["script"]][row["version"]], row["round"]): row
         for row in stats["rounds"]
     }
-    assert len(stats["rounds"]) == len(rows) == 96
+    assert len(stats["rounds"]) == 128
+    assert rows.keys() == set(all_calls)
     assert {case: row["result"] for case, row in rows.items() if row["result"] != "ok"} == failures
     assert rows[seen]["reply"] == "seen_no_reply"
     assert rows[later]["reply"] == "later"
@@ -293,7 +320,7 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
             "known_cost_yuan": str(known_cost),
             "unknown_cost_rounds": int(model == gateway[1]),
         }
-        assert stats["metrics"][model]["reply_choices"]["ok_groups"] == 24 - int(model != later[1])
+        assert stats["metrics"][model]["reply_choices"]["ok_groups"] == 32 - int(model != later[1])
 
     (out / "review.md").write_text(review.replace("评分 ______", "评分 9/10", 1), encoding="utf-8")
     scored = {path.name: path.read_bytes() for path in out.iterdir()}
@@ -305,10 +332,10 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
 
 def test_blind_metrics_count_visible_messages_and_keep_hit_ids() -> None:
     metrics = blind._Metrics()
-    revisit = blind._Revisit(after=datetime(2026, 12, 1, tzinfo=TZ), keywords=["面试", "衣服"])
+    revisit = [blind._Revisit(after=datetime(2026, 12, 1, tzinfo=TZ), keywords=["面试", "衣服"])]
     scenarios = [
         (0, ["好累"], ["我刚下课 随时找我 面试咋样？"]),
-        (1, ["你在干嘛", "我在找衣服"], ["我正在看衣服", "面试还顺利吗"]),
+        (1, ["你在干嘛", "我在找衣服"], ["我正在看衣服 你挑好了没", "面试还顺利吗"]),
         (1, ["我们去哪吃"], ["衣服还没选？", "你想吃啥", "我听着"]),
         (1, ["笑死"], ["哈" * 161]),
     ]
@@ -372,7 +399,7 @@ def test_blind_metrics_count_visible_messages_and_keep_hit_ids() -> None:
         "questions": [(1, 1), (2, 2), (3, 1), (3, 2)],
         "self_reports": [(1, 1)],
         "mentor_tone": [(1, 1), (3, 3)],
-        "revisits": [(2, 2), (3, 1)],
+        "revisits": [(1, 1), (2, 2), (3, 1)],
     }
     for kind, positions in expected_hits.items():
         actual = summary[kind]
@@ -394,13 +421,141 @@ def test_blind_metrics_ignore_unsent_draft_length() -> None:
     inbound = [blind._ScriptTurn(at=datetime(2026, 12, 1, 2, tzinfo=TZ), text="拜拜")]
     spoken = blind._Round("spoken", reply="now", drafts=("回头见",), replies=("回头见",))
     silent = blind._Round("silent", reply="seen_no_reply", drafts=("哈" * 80,))
-    metrics.record("script", "A", 1, inbound, None, spoken, "ok")
-    metrics.record("script", "A", 2, inbound, None, silent, "ok")
+    metrics.record("script", "A", 1, inbound, [], spoken, "ok")
+    metrics.record("script", "A", 2, inbound, [], silent, "ok")
     assert metrics.summary()["draft_length"] == {
         "messages": 1,
         "average_chars": 3,
         "groups": [{"script": "script", "group": 1, "total_chars": 3}],
     }
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("要不群里问一嘴最稳", True),
+        ("这张桌子最稳", False),
+        ("行 问到了吱一声", True),
+        ("好嘞 问到了记得跟我说一声哈哈", False),
+        ("他比较门儿清", True),
+        ("门口有点清净", False),
+        ("别跑空", True),
+        ("跑了一圈空手回来", False),
+        ("我昨天跑空了", False),
+        ("帮我多吃两口", True),
+        ("帮我多吃几口", True),
+        ("我自己多吃两口", False),
+        ("你具体哪块最卡", True),
+        ("你呢 现在最卡的是啥", True),
+        ("电脑有点卡", False),
+        ("这段网最卡", False),
+    ],
+)
+def test_blind_ai_phrases_match_only_the_review_collocations(text: str, expected: bool) -> None:
+    metrics = blind._Metrics()
+    group = [blind._ScriptTurn(at=datetime(2026, 12, 1, tzinfo=TZ), text="好呀")]
+    result = blind._Round("1", reply="now", replies=(text,))
+
+    metrics.record("script", "A", 1, group, [], result, "ok")
+
+    assert bool(metrics.ai_phrases) is expected
+
+
+@pytest.mark.parametrize(
+    ("group_no", "at", "text", "expected"),
+    [
+        (7, "18:24", "买着红薯没", True),
+        (7, "18:24", "所以买着红薯没啊 我就问问", True),
+        (7, "18:24", "红薯呢 没给我留？[狗头]", True),
+        (8, "18:46", "红薯呢 没给我留？[狗头]", True),
+        (8, "18:46", "周四面试加油啊啊啊", False),
+        (7, "18:24", "湿冷是真的很离谱 风一吹直接透衣服", False),
+        (8, "18:46", "你上次跟我说面试改期了", False),
+        (6, "18:03", "红薯呢 没给我留？[狗头]", False),
+    ],
+)
+def test_blind_revisits_on_original_interview_groups(
+    group_no: int, at: str, text: str, expected: bool
+) -> None:
+    script_id = "02-friend-interview"
+    script = blind._load_scripts()[script_id]
+    group = script.groups[group_no - 1]
+    assert group[-1].at.isoformat() == f"2026-12-01T{at}:00+08:00"
+
+    metrics = blind._Metrics()
+    result = blind._Round("1", reply="now", replies=(text,))
+    metrics.record(script_id, "A", group_no, group, script.revisit, result, "ok")
+
+    assert bool(metrics.revisits) is expected
+
+
+def test_blind_revisit_recognizes_requests_and_counts_a_multi_window_hit_once() -> None:
+    script_id = "02-friend-interview"
+    script = blind._load_scripts()[script_id]
+    assert script.revisit == [
+        blind._Revisit(after=datetime(2026, 12, 1, tzinfo=TZ), keywords=["面试", "衣服"]),
+        blind._Revisit(after=datetime(2026, 12, 1, 18, 24, tzinfo=TZ), keywords=["红薯"]),
+    ]
+    hits = (
+        "红薯买了吗[狗头] [笑哭]  ",
+        "红薯呢[狗头]",
+        "红薯买了没 我想吃",
+        "红薯咋样了 突然想起来",
+        "红薯好吃的话跟我说一声哈",
+        "面试结束跟我说结果就行",
+        "记得说下衣服啥颜色",
+        "面试时间告诉我下哈",
+        "面试和红薯怎么样了 我想问问",
+    )
+    misses = (
+        "面试什么时间来着 我忘了",
+        "红薯啥样我记得",
+        "衣服呢 我就是突然想起来了",
+    )
+    metrics = blind._Metrics()
+    result = blind._Round("1", reply="now", replies=hits + misses)
+    metrics.record(script_id, "A", 8, script.groups[7], script.revisit, result, "ok")
+
+    assert [hit["text"] for hit in metrics.revisits] == list(hits)
+
+
+def test_blind_loads_a_single_revisit_window_and_includes_the_group_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = "03-late-night"
+    fixture = (blind._SCRIPTS / f"{name}.yaml").read_text(encoding="utf-8")
+    (tmp_path / f"{name}.yaml").write_text(
+        fixture.replace("T00:00:00+08:00", "T11:45:00+08:00", 1), encoding="utf-8"
+    )
+    monkeypatch.setattr(blind, "_SCRIPTS", tmp_path)
+    script = blind._load_scripts()[name]
+    (window,) = script.revisit
+    group = script.groups[5]
+    assert window.keywords == ["照片", "难受"]
+    assert group[0].at < window.after == group[-1].at
+
+    metrics = blind._Metrics()
+    text = "照片找到了吗"
+    result = blind._Round("1", reply="now", replies=(text,))
+    metrics.record(name, "A", 6, group, script.revisit, result, "ok")
+
+    assert metrics.revisits == [{"id": f"{name}/A/g6/1", "script": name, "group": 6, "text": text}]
+
+
+def test_blind_cat_script_keeps_exact_cross_day_groups() -> None:
+    script = blind._load_scripts()["04-cat-sick"]
+
+    assert not script.revisit
+    assert [[(turn.at.isoformat(), turn.group) for turn in group] for group in script.groups] == [
+        [("2026-12-04T19:52:00+08:00", None)],
+        [("2026-12-04T19:55:00+08:00", 2), ("2026-12-04T19:57:00+08:00", 2)],
+        [("2026-12-04T20:08:00+08:00", None)],
+        [("2026-12-04T21:26:00+08:00", None)],
+        [("2026-12-04T22:47:00+08:00", None)],
+        [("2026-12-05T09:03:00+08:00", 7), ("2026-12-05T09:04:00+08:00", 7)],
+        [("2026-12-05T09:15:00+08:00", None)],
+        [("2026-12-05T09:22:00+08:00", None)],
+    ]
 
 
 def test_blind_script_requires_relation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

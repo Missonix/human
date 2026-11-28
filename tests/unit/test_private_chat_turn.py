@@ -11,6 +11,73 @@ from human.expression.chat import first_send_time, next_send_time, split_message
 from human.mind.chat import MAX_MESSAGE_LENGTH, ChatLine, ChatOutput, build_chat_prompt
 from human.persona.provisional import CORE_PERSONA
 
+_BLIND_TOPICS = ("作业", "面试", "衣服", "照片", "柿饼", "红薯", "饭团", "食堂", "奶茶", "橘子")
+
+
+def _convert_portrait_section(section: str) -> str:
+    normalized = "\n".join(line.rstrip() for line in section.splitlines()).strip("\n")
+    heading, body = normalized.split("\n", 1)
+    if any(quote in body for quote in "“”「」"):
+        raise ValueError("画像正文只使用英文双引号。")
+    title = heading.split("**", 2)[1].replace("她", "你", 1)
+    parts = body.strip("\n").split('"')
+    for index in range(0, len(parts), 2):
+        parts[index] = parts[index].replace("她", "你")
+    return title + "\n" + '"'.join(parts)
+
+
+def _portrait_reply_sections(portrait: str) -> tuple[str, str]:
+    habits = portrait.split("### 11.1", 1)[1].split("### 11.2", 1)[0]
+    reply_start = habits.index("**她平时怎么回消息**")
+    manner_start = habits.index("**她说话的分寸**")
+    return (
+        _convert_portrait_section(habits[reply_start:manner_start]),
+        _convert_portrait_section(habits[manner_start:]),
+    )
+
+
+def test_portrait_conversion_keeps_indents_and_english_quotes() -> None:
+    section = (
+        "  \n"
+        "**她平时怎么回消息**（说明）： \n"
+        " \n"
+        '- 她说"她来了"。  \n'
+        '  - 她也说"等她来""然后见她"，她说完就走。\t\n'
+        " \t\n"
+        "- 她回头了。\n"
+        "  \n"
+    )
+
+    assert _convert_portrait_section(section) == (
+        "你平时怎么回消息\n"
+        '- 你说"她来了"。\n'
+        '  - 你也说"等她来""然后见她"，你说完就走。\n'
+        "\n"
+        "- 你回头了。"
+    )
+
+
+@pytest.mark.parametrize("quote", ["“", "”", "「", "」"])
+def test_portrait_conversion_rejects_chinese_quotes(quote: str) -> None:
+    with pytest.raises(ValueError, match="只使用英文双引号"):
+        _convert_portrait_section(f"**她说话的分寸**（说明）：\n\n- 她说了句话{quote}")
+
+
+def test_persona_keeps_reply_sections_in_sync_with_portrait() -> None:
+    portrait = Path("docs/character/jiang-haiyi.md").read_text(encoding="utf-8")
+    expected_reply, expected_manner = _portrait_reply_sections(portrait)
+
+    start = CORE_PERSONA.index("你平时怎么回消息\n")
+    end = CORE_PERSONA.index("\n\n你有自己的身体", start)
+    assert CORE_PERSONA[start:end] == f"{expected_reply}\n\n{expected_manner}"
+    assert CORE_PERSONA.count("你平时怎么回消息\n") == 1
+    assert CORE_PERSONA.count("你说话的分寸\n") == 1
+    assert end < CORE_PERSONA.index("\n\n和刚认识的人（客气、简短）\n")
+
+    manner_start = CORE_PERSONA.index("你说话的分寸\n", start)
+    manner = CORE_PERSONA[manner_start:end]
+    assert not any(topic in manner for topic in (*_BLIND_TOPICS, "猫", "医院", "开题"))
+
 
 def test_persona_preserves_every_dialogue_example() -> None:
     portrait = Path("docs/character/jiang-haiyi.md").read_text(encoding="utf-8")
@@ -28,7 +95,9 @@ def test_persona_preserves_every_dialogue_example() -> None:
         if title == '被问"你是不是 AI"':
             title = "被问「你是不是 AI」（熟一点时的玩笑）"
         assert actual == f"{title}\n{dialogue}"
-    assert 1500 <= len(CORE_PERSONA) <= 3500
+        if title == "和琪琪（很亲，对方真的难受）":
+            assert actual.count("\n她：") == 3
+    assert 1500 <= len(CORE_PERSONA) <= 4000
     assert all(
         fact in CORE_PERSONA
         for fact in ("姜海怡", "杭州师范大学", "软件工程", "大四", "拱墅", "考过两次六级")
@@ -37,14 +106,13 @@ def test_persona_preserves_every_dialogue_example() -> None:
     assert "[微笑] 只用来表示阴阳怪气" in CORE_PERSONA
     assert '玩笑式的催问也算追问，比如"你还没说呢[微笑]"。' in CORE_PERSONA
 
-    topics = ("作业", "面试", "衣服", "照片", "柿饼", "红薯", "饭团", "食堂", "奶茶", "橘子")
     for example in persona_examples[7:]:
-        assert not any(topic in example for topic in topics)
+        assert not any(topic in example for topic in _BLIND_TOPICS)
 
 
 def test_persona_does_not_contain_blind_inbound_lines() -> None:
     fixtures = sorted(Path("tests/fixtures/blind").glob("*.yaml"))
-    assert fixtures
+    assert len(fixtures) == 4
     for fixture in fixtures:
         script = safe_load(fixture.read_text(encoding="utf-8"))
         for turn in script["turns"]:
@@ -210,13 +278,14 @@ def test_prompt_keeps_thirty_visible_messages_in_beijing_order() -> None:
 @pytest.mark.parametrize(
     ("activity", "phrase"), [("空闲", "没什么事"), ("上课", "在上课"), ("睡觉", "在睡觉")]
 )
-def test_prompt_describes_activity_only_for_reply_timing(activity: str, phrase: str) -> None:
+def test_prompt_describes_activity_in_context(activity: str, phrase: str) -> None:
     now = datetime(2026, 11, 30, 10, tzinfo=TZ)
     _, context = build_chat_prompt(now, activity, "小陈", [], read_watermark_seq=0)
 
     assert isinstance(context["content"], str)
     assert context["content"].splitlines()[1] == (
-        "（这是你此刻大概在做的事，影响你是现在回还是晚点回。对方问起才说，没人问不用主动提）"
+        "（这是你此刻大概在做的事，影响你是现在回还是晚点回。"
+        "没人问的时候一般不用提，跟眼下聊天有关时可以顺口说一句）"
         f"你此刻{phrase}。"
     )
 
@@ -243,6 +312,11 @@ def test_prompt_describes_the_expected_json_format() -> None:
     assert (
         '别写成一大段。messages 里的每一条都写成 {"key": "m1", "text": "…"} 这样的对象，'
         "key 依次用 m1、m2、m3，不要直接写成一串文字。" in system["content"]
+    )
+    assert (
+        "inner_thought 写你此刻心里冒出来的第一反应，一句就够。\n"
+        "这一轮你确实说出口了关于自己的、具体的新事情，比如「我宿舍在三楼」，才写进 new_details。"
+        in system["content"]
     )
     assert (
         '格式是 {"message_key": "m1", "text": "…"}，指向你说出这件事的那一条' in system["content"]

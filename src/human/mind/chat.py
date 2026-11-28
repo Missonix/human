@@ -38,6 +38,7 @@ _CHAT_OUTPUT_INSTRUCTIONS = (
     "有时一条就够，聊上头了或者对方真有事，就多说几句。每条是口语短句，一个意思说完整，别写成一大段。"
     'messages 里的每一条都写成 {"key": "m1", "text": "…"} 这样的对象，'
     "key 依次用 m1、m2、m3，不要直接写成一串文字。\n"
+    "inner_thought 写你此刻心里冒出来的第一反应，一句就够。\n"
     "这一轮你确实说出口了关于自己的、具体的新事情，比如「我宿舍在三楼」，才写进 new_details。"
     '格式是 {"message_key": "m1", "text": "…"}，指向你说出这件事的那一条，'
     f"那一条不超过 {MAX_MESSAGE_LENGTH} 字。大多数时候是空的。\n"
@@ -250,7 +251,8 @@ def build_chat_prompt(
     activity_phrase = "没什么事" if activity == "空闲" else f"在{activity}"
     context = [
         f"现在是北京时间 {local_now:%Y年%m月%d日} {_WEEKDAYS[local_now.weekday()]} {local_now:%H:%M}。",
-        "（这是你此刻大概在做的事，影响你是现在回还是晚点回。对方问起才说，没人问不用主动提）"
+        "（这是你此刻大概在做的事，影响你是现在回还是晚点回。"
+        "没人问的时候一般不用提，跟眼下聊天有关时可以顺口说一句）"
         f"你此刻{activity_phrase}。",
         f"对方叫 {dumps(peer_name, ensure_ascii=False)}。",
     ]
