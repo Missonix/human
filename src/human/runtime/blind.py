@@ -194,7 +194,11 @@ _AI_PHRASES = [
     "你具体哪块最卡",
     "现在最卡的是啥",
 ]
-_TRAILING_QQ_EMOJI = compile_pattern(r"(?:\[[^\[\]\r\n]+\]\s*)+\Z")
+# QQ yellow-face names seen in the persona and in blind replies. Other bracketed text stays.
+_QQ_EMOJI_NAMES = ("捂脸", "笑哭", "裂开", "微笑", "狗头", "哭", "流泪", "doge", "haha")
+_TRAILING_QQ_EMOJI = compile_pattern(
+    r"(?:\[(?:" + "|".join(escape(name) for name in _QQ_EMOJI_NAMES) + r")\]\s*)+\Z"
+)
 _REVISIT_ENDS = ("?", "？", "吗", "呢", "没")
 _REVISIT_MARKERS = (
     "没啊",

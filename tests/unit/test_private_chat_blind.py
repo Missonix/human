@@ -60,6 +60,9 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
     hides_reply = failures.keys() | silent
     two_replies = ("01-new-classmate", MODELS[0], 3)
     second_text = "随时找我 问到了吱一声"
+    # A second bubble that only the AI-phrase rule matches, so the two columns differ.
+    ai_only = ("02-friend-interview", MODELS[0], 2)
+    ai_only_text = "你具体哪块最卡"
     all_calls = []
     expected_costs: dict[tuple[str, str, int], Decimal | None] = {}
     for script_id, script in scripts.items():
@@ -89,6 +92,8 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
                 messages = [{"key": "m1", "text": text}] if reply == "now" else []
                 if case == two_replies:
                     messages.append({"key": "m2", "text": second_text})
+                if case == ai_only:
+                    messages.append({"key": "m2", "text": ai_only_text})
                 output = {
                     "reply": reply,
                     "inner_thought": "不想把心里话发出去",
@@ -162,10 +167,13 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
     assert len(provider.requests) == 127
     printed = capsys.readouterr().out
     assert "气泡 1/2/3/4+（发话组）" in printed
-    ai_column = printed.splitlines()[0].split(" | ").index("AI 措辞")
+    headings = printed.splitlines()[0].split(" | ")
+    ai_column = headings.index("AI 措辞")
+    mentor_column = headings.index("导师腔")
     for line in printed.splitlines()[2:]:
         columns = line.split(" | ")
-        assert columns[ai_column] == ("1" if columns[0] == two_replies[1] else "0")
+        assert columns[ai_column] == ("2" if columns[0] == two_replies[1] else "0")
+        assert columns[mentor_column] == ("1" if columns[0] == two_replies[1] else "0")
     assert all(model in printed for model in MODELS)
     assert {
         (request.reasoning_effort, request.temperature, request.max_tokens)
@@ -266,7 +274,7 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
                     assert set(version) == {"status", "messages"}
                     assert version["status"] == "reply"
                     assert all(set(message) == {"id", "text"} for message in version["messages"])
-                    parts = ["1", "2"] if case == two_replies else ["1"]
+                    parts = ["1", "2"] if case in (two_replies, ai_only) else ["1"]
                     if number == 7:
                         assert version["messages"][0]["text"].endswith("<!--<script></script>")
                 message_ids = [prefix + part for part in parts]
@@ -284,15 +292,21 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
     assert stats["metrics"][model]["mentor_tone"]["hits"] == [
         {"id": second_id, "script": script_id, "group": group_no, "text": second_text},
     ]
+    ai_script, ai_model, ai_group = ai_only
+    assert ai_model == model
+    ai_letter = next(key for key, candidate in answers[ai_script].items() if candidate == model)
+    ai_id = f"{ai_script}/{ai_letter}/g{ai_group}/2"
+    assert page_messages[ai_id] == ai_only_text
     assert stats["metrics"][model]["ai_phrases"] == {
-        "count": 1,
+        "count": 2,
         "hits": [
             {
                 "id": second_id,
                 "script": script_id,
                 "group": group_no,
                 "text": page_messages[second_id],
-            }
+            },
+            {"id": ai_id, "script": ai_script, "group": ai_group, "text": ai_only_text},
         ],
     }
 
@@ -449,6 +463,9 @@ def test_blind_metrics_ignore_unsent_draft_length() -> None:
         ("你呢 现在最卡的是啥", True),
         ("电脑有点卡", False),
         ("这段网最卡", False),
+        # Bare words must not match; only the full collocations from the review do.
+        ("到了就吱一声", False),
+        ("这事我门儿清", False),
     ],
 )
 def test_blind_ai_phrases_match_only_the_review_collocations(text: str, expected: bool) -> None:
@@ -511,6 +528,8 @@ def test_blind_revisit_recognizes_requests_and_counts_a_multi_window_hit_once() 
         "面试什么时间来着 我忘了",
         "红薯啥样我记得",
         "衣服呢 我就是突然想起来了",
+        # Ordinary bracketed text is not a QQ emoji, so the sentence ending stays "]".
+        "面试资料在这呢[附件]",
     )
     metrics = blind._Metrics()
     result = blind._Round("1", reply="now", replies=hits + misses)
