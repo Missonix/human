@@ -21,3 +21,16 @@ build/
 
 # os
 .DS_Store
+
+# Local credentials and encrypted backups
+*.env
+*.key
+*.pem
+*.p12
+*.pfx
+credentials.json
+secrets.json
+*.age
+age-identity.txt
+/.claude/settings.json
+/.claude/settings.local.json
