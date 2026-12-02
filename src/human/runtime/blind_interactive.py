@@ -1,6 +1,6 @@
 """Run independently branching, cross-day private-chat reviews."""
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -395,16 +395,18 @@ def _mask_bubbles(texts: Sequence[str], pattern: Pattern[str]) -> Iterator[str]:
 
 
 def _peer_private_pattern(script: _Script, beat: _PeerBeat) -> Pattern[str] | None:
-    full_fields = {
-        field.strip()
-        for field in (
+    return _private_echo_pattern(
+        (
             script.peer_persona,
             script.peer_relation,
             beat.situation,
             beat.initiate_situation,
         )
-        if field is not None
-    }
+    )
+
+
+def _private_echo_pattern(fields: Iterable[str | None]) -> Pattern[str] | None:
+    full_fields = {field.strip() for field in fields if field is not None}
     full_fields.discard("")
     phrases = full_fields | {
         text

@@ -17,8 +17,9 @@ trigger: always_on
 | **M2b 约定与闹钟** | 已完成并合并 | `docs/archive/2026-11-27-M2b-promises.md` |
 | **M2c 说话方式 + 格式补丁** | 已完成并合并 | `docs/archive/2026-11-27-M2c-voice.md`、`docs/archive/2026-11-27-M2c-format.md`（完成盲评 R1、R2） |
 | **M2d 说话分寸、多模型定案与时间感知** | **已完成并归档** | `docs/archive/2026-12-02-M2d-manner.md`、`docs/research/2026-11-26-model-api-facts.md` 1.6；完成 R3–v3 全光谱盲评、`[routes.chat]` 定案（主力 `deepseek-v4-pro` + 备用 `mimo-v2.6-flash`）、发言人视角统一与显式时间感知引擎 |
-| **轻量群聊思维层验证** | **下一步** | 补齐可复用的 `mind/group_chat.py`（群聊场景识别、多人物亲疏、`@`/引用定向回复）并用前 3 强跑 2 个多人群聊动态盲评；完整群聊运行时留 M6–M7 |
-| **M3 她的世界 ~ M8 接入 QQ** | 未开始 | 完成轻量群聊验证后按 `docs/plans/2026-11-26-phase1-plan.md` 顺次推进 M3；将“失联时长→情绪与好感衰减”纳入 M5 持久化设计 |
+| **轻量群聊思维层验证** | **已完成并合并** | `src/human/mind/group_chat.py`、`src/human/runtime/blind_group.py`、`g01`/`g02` 8 拍剧本；前 3 强 6 条动态群聊链实跑通过（群演 48/48 零中止，用户免评通过），维持 `[routes.chat]` 定案 |
+| **M3 她的世界** | **当前阶段** | 落地多角色三层拟人基座（姜海怡零漂移锁定）+ 人设 YAML 数据化、日历/身体/日程（含想细与说话算数）、导演与 5 条故事线、NPC、Open-Meteo 天气、RSSHub 信息流、按现实日期建库、`humanctl timeline` |
+| **M4 记忆 ~ M8 接入 QQ** | 未开始 | M3 完成后顺次推进；完整群聊运行时留 M6–M7，“失联时长→情绪与好感衰减”纳入 M5 持久化设计 |
 
 ## 2. 盲评沉淀的“像人 / 去 AI 味”核心判断（用户亲述）
 
@@ -36,6 +37,6 @@ trigger: always_on
 
 ## 4. 后续推进路线
 
-1. **轻量群聊思维层契约 + 2 场景前 3 名模型盲评**（独立提交）。
-2. **启动 M3（她的世界）**：人设 YAML 数据化、日历/身体/日程、导演与故事线、NPC、Open-Meteo 天气、RSSHub 信息流、按现实日期建库、`humanctl timeline`。
-3. **穿插 M0 遗留项**：用户备好 QQ 小号后安排 **LLBot 摸底**。
+1. **启动 M3（她的世界）**：落地多角色三层拟人基座（保证姜海怡零漂移）+ 人设 YAML 数据化、日历/身体/日程、导演与故事线、NPC、Open-Meteo 天气、RSSHub 信息流、按现实日期建库、`humanctl timeline`。
+2. **穿插 M0 遗留项**：用户备好 QQ 小号后安排 **LLBot 摸底**。
+3. **顺次推进 M4（记忆）→ M5（关系与情绪）→ M6（说得像人 & 群聊运行）→ M7（不断片与开关）→ M8（接入 QQ）**。

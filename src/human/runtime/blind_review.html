@@ -99,6 +99,21 @@
       overflow-wrap: anywhere;
       white-space: pre-wrap;
     }
+    .reply-preview {
+      border-inline-start: 2px solid var(--border);
+      color: var(--muted);
+      font-size: .85em;
+      margin-bottom: 4px;
+      padding-inline-start: 6px;
+    }
+    .structured-mentions { display: flex; flex-wrap: wrap; gap: .4em; margin-bottom: .3em; }
+    .structured-mention {
+      background: var(--blue);
+      border-radius: .45em;
+      color: var(--on-blue);
+      font-weight: 600;
+      padding-inline: .35em;
+    }
     .chat .line > .bubble { max-width: min(85%, 34rem); }
     .message { display: grid; gap: 5px; width: fit-content; max-width: 100%; }
     .chat .message { max-width: min(100%, 36rem); }
@@ -179,7 +194,7 @@
 <body>
   <main>
     <header>
-      <h1>姜姜私聊盲评</h1>
+      <h1 id="review-title">姜姜私聊盲评</h1>
       <p class="muted" id="run-id"></p>
       <p id="rubric">每个版本打 1–5 分。觉得哪条特别像她或特别出戏，可以标 👍 或 👎。</p>
       <p class="muted" id="failure-note">每段对话的版本字母独立打乱。标为“这一组生成失败”的组在评分时跳过。</p>
@@ -217,6 +232,8 @@
       const data = JSON.parse(get('blind-data').textContent);
       const letters = data.letters ?? ['A', 'B', 'C', 'D'];
       const interactive = data.mode === 'interactive';
+      const groupConversation = interactive && data.conversation_kind === 'group';
+      const reviewTitle = groupConversation ? '姜姜群聊盲评' : '姜姜私聊盲评';
       const tags = {
         up: ['情感表达合理', '语气自然', '有活人感／网感', '分寸感好', '细节合理', '节奏自然', '敢于少说／不回'],
         down: ['过度追问', '过度脑补', '过度关心', 'AI 措辞', '机械复述', '强行收尾', '编造／出戏', '答非所问', '太冷漠／太敷衍'],
@@ -270,6 +287,7 @@
       const scoreKey = (source, letter) => `${source.id}/${letter}`;
       const scale = [1, 2, 3, 4, 5];
       const peerAborted = (source, letter) => interactive && source.versions[letter].peer_aborted;
+      const groupAborted = (source, letter) => groupConversation && peerAborted(source, letter);
       function score(source, letter) {
         if (peerAborted(source, letter)) return undefined;
         const value = draft.scores[scoreKey(source, letter)];
@@ -375,6 +393,26 @@
           timestamp(message.at, label), element('div', { class: 'bubble' }, message.text));
       }
 
+      function mentionBadge(text) {
+        return element('span', { class: 'structured-mention', title: '正式提醒' }, text);
+      }
+
+      function bubbleContent(message) {
+        if (!groupConversation || !message.message_id) return [message.text];
+        const content = [];
+        if (message.reply_to_preview) {
+          const preview = message.reply_to_preview;
+          content.push(element('div', { class: 'reply-preview' },
+            `↪ ${message.reply_to} ${preview.speaker}：${preview.text}`));
+        }
+        const reminders = (message.mentions ?? []).filter((name) => !message.plain_mentions?.includes(name));
+        if (reminders.length) {
+          content.push(element('div', { class: 'structured-mentions' }, reminders.map((name) => mentionBadge(`@${name}`))));
+        }
+        const body = message.body_parts?.map((part) => part.mention ? mentionBadge(part.text) : part.text) ?? [message.text];
+        return [...content, element('div', { class: 'bubble-body' }, body)];
+      }
+
       function populateReason(root, id, mark) {
         root.replaceChildren();
         if (!mark) return;
@@ -399,7 +437,9 @@
         root.append(fieldset, element('label', { class: 'field' }, '补充原因', input));
       }
 
-      function messageWithMarks(message, silent, number, label = silent ? '未回复' : `第 ${number} 条`) {
+      function messageWithMarks(message, silent, number, label = silent ? '未回复' : `第 ${number} 条`, markable = true) {
+        const bubble = element('div', { class: silent ? 'silence' : 'bubble' }, bubbleContent(message));
+        if (!markable) return element('div', { class: 'message' }, element('div', { class: 'message-line' }, bubble));
         const reason = element('div', { class: 'reason' });
         const actions = element('div', { class: 'mark-actions', role: 'group', 'aria-label': `标记${label}` });
         const controls = Object.entries(signs).map(([kind, icon]) => button(icon, () => {
@@ -424,8 +464,7 @@
         }
         refreshMarks();
         return element('div', { class: 'message', 'data-message-id': message.id },
-          element('div', { class: 'message-line' },
-            element('div', { class: silent ? 'silence' : 'bubble' }, message.text), actions),
+          element('div', { class: 'message-line' }, bubble, actions),
           reason);
       }
 
@@ -456,23 +495,26 @@
         return chat;
       }
 
-      function interactiveItem(item, beatAt) {
+      function interactiveItem(item, beatAt, markable) {
         const isReconsideration = item.attempt_kind === 'reconsider';
         const showDate = isReconsideration && beatAt !== undefined && item.at.slice(0, 10) !== beatAt.slice(0, 10);
         const time = showDate ? `${item.at.slice(5, 10)} ${timeOf(item.at)}` : timeOf(item.at);
         const moment = item.at.slice(0, 16).replace('T', ' ');
         const reconsidered = isReconsideration ? ' · 复议' : '';
         const event = { 'data-kind': item.kind };
+        const number = groupConversation && item.message_id ? ` · ${item.message_id}` : '';
         switch (item.kind) {
           case 'peer_message':
             return element('div', { ...event, class: 'line' },
-              timestamp(item.at, `${script.peer} · ${time}`), element('div', { class: 'bubble' }, item.text));
+              timestamp(item.at, `${groupConversation ? item.speaker : script.peer}${number} · ${time}`),
+              element('div', { class: 'bubble' }, bubbleContent(item)));
           case 'character_message':
           case 'character_decision': {
             const decision = item.kind === 'character_decision';
             return element('div', { ...event, class: 'line reply-side' },
-              timestamp(item.at, `姜海怡 · ${time}${reconsidered}`),
-              messageWithMarks(item, decision, item.index, decision ? item.text : `第 ${item.index} 条${reconsidered}`));
+              timestamp(item.at, `姜海怡${number} · ${time}${reconsidered}`),
+              messageWithMarks(item, decision, item.index,
+                decision ? item.text : `第 ${item.index} 条${reconsidered}`, markable));
           }
           case 'cue':
             return element('div', { ...event, class: 'cue' },
@@ -490,17 +532,19 @@
 
       function renderInteractiveChat() {
         const chat = element('div', { class: 'chat', 'aria-label': `版本 ${version} 的完整对话` });
-        const labels = new Map(script.beats.map((beat) => [beat.id, beat.label]));
+        const beats = new Map(script.beats.map((beat) => [beat.id, beat]));
+        const markable = !groupAborted(script, version);
         let block, lastDay, lastBeat;
         for (const item of script.versions[version].items) {
           const day = item.at.slice(0, 10);
+          const beat = beats.get(item.beat_id);
           if (day !== lastDay) chat.append(element('div', { class: 'day' }, day));
           if (day !== lastDay || item.beat_id !== lastBeat) {
             block = element('section', { class: 'beat-flow' },
-              element('h3', { class: 'beat-label' }, labels.get(item.beat_id)));
+              element('h3', { class: 'beat-label' }, beat?.label));
             chat.append(block);
           }
-          block.append(interactiveItem(item));
+          block.append(interactiveItem(item, groupConversation ? beat?.at : undefined, markable));
           lastDay = day;
           lastBeat = item.beat_id;
         }
@@ -527,6 +571,11 @@
       }
 
       function renderScoreCard(letter = version) {
+        const heading = element('h3', {}, `版本 ${letter} 的评分`);
+        if (groupAborted(script, letter)) {
+          return element('aside', { class: 'card' }, heading,
+            element('p', { class: 'failure peer-failed' }, '群友生成失败，本段中止评分'));
+        }
         const key = scoreKey(script, letter);
         const note = element('textarea');
         note.value = noteFor(key);
@@ -539,7 +588,7 @@
           ? [element('p', { class: 'failure peer-failed' }, '对方生成失败，本段中止评分')]
           : [element('p', { class: 'muted' }, '1 = 一眼 AI，5 = 就是真人'), scoreButtons(letter)];
         return element('aside', { class: 'card' },
-          element('h3', {}, `版本 ${letter} 的评分`), rating,
+          heading, rating,
           element('label', { class: 'field' }, '版本备注（可选）', note));
       }
 
@@ -566,17 +615,17 @@
         const beatsByVersion = visible.map((letter) => {
           const beats = new Map(script.beats.map((beat) => [beat.id, []]));
           for (const item of script.versions[letter].items) beats.get(item.beat_id).push(item);
-          return beats;
+          return { beats, markable: !groupAborted(script, letter) };
         });
         const head = element('tr', {},
           ['节拍', ...visible.map((letter) => `版本 ${letter}`)].map((label) => element('th', { scope: 'col' }, label)));
         const rows = script.beats.map((beat) => element('tr', { 'data-beat': beat.id },
           element('th', { scope: 'row' }, element('span', { class: 'group-number' }, beat.label),
             timestamp(beat.at, beat.at.slice(0, 16).replace('T', ' '))),
-          beatsByVersion.map((beats) => {
+          beatsByVersion.map(({ beats, markable }) => {
             const items = beats.get(beat.id);
             return element('td', {},
-              items.length ? element('div', { class: 'beat-flow' }, items.map((item) => interactiveItem(item, beat.at))) : '—');
+              items.length ? element('div', { class: 'beat-flow' }, items.map((item) => interactiveItem(item, beat.at, markable))) : '—');
           })));
         const ratings = element('tr', {}, element('th', { scope: 'row' }, '评分'),
           visible.map((letter) => element('td', {}, renderScoreCard(letter))));
@@ -600,12 +649,20 @@
 
       function interactiveMarks(entry, marks) {
         for (const letter of letters) {
+          if (groupAborted(entry, letter)) continue;
           for (const item of entry.versions[letter].items) {
             if (item.kind !== 'character_message' && item.kind !== 'character_decision') continue;
             const mark = markFor(item.id);
             if (!mark) continue;
             const beat = item.beat_id + (item.attempt_kind === 'reconsider' ? '（复议）' : '');
-            const detail = item.kind === 'character_decision' ? oneLine(item.text) : `第${item.index}条「${oneLine(item.text)}」`;
+            let detail = item.kind === 'character_decision' ? oneLine(item.text) : `第${item.index}条「${oneLine(item.text)}」`;
+            if (groupConversation && item.message_id) {
+              const direction = [];
+              if (item.reply_to_preview) direction.push(`回复 ${item.reply_to}（${oneLine(item.reply_to_preview.speaker)}）`);
+              if (item.mentions?.length) direction.push(`提醒：${item.mentions.map(oneLine).join('、')}`);
+              detail = `${item.message_id} ${detail}`;
+              if (direction.length) detail += ` · ${direction.join(' · ')}`;
+            }
             marks.push(`${signs[mark.kind]} ${entry.id} ${beat} ${letter} ${markDetail(mark, detail)}`);
           }
         }
@@ -637,11 +694,12 @@
           if (interactive) interactiveMarks(entry, marks);
           else staticMarks(entry, marks);
           for (const letter of letters) {
+            if (groupAborted(entry, letter)) continue;
             const note = oneLine(noteFor(scoreKey(entry, letter)));
             if (note) notes.push(`${entry.id} ${letter}：${note}`);
           }
         }
-        const lines = [`姜姜私聊盲评 ${data.run_id}`];
+        const lines = [`${reviewTitle} ${data.run_id}`];
         if (ratings.length) lines.push('评分（1 = 一眼 AI，5 = 就是真人）', ...ratings);
         if (marks.length) lines.push('逐条标记', ...marks);
         if (notes.length) lines.push('版本备注', ...notes);
@@ -698,9 +756,13 @@
       });
 
       get('run-id').textContent = data.run_id;
+      document.title = reviewTitle;
+      get('review-title').textContent = reviewTitle;
       if (interactive) {
         get('rubric').textContent = '每个版本打 1–5 分。也可以给姜海怡的消息和发不发的选择标 👍 或 👎。';
-        get('failure-note').textContent = '每段对话的版本字母独立打乱。评分时跳过姜海怡生成失败的节拍。对方生成失败时整段中止评分。';
+        get('failure-note').textContent = groupConversation
+          ? '每段对话的版本字母独立打乱。评分时跳过姜海怡生成失败的节拍。群友生成失败时整段中止评分。'
+          : '每段对话的版本字母独立打乱。评分时跳过姜海怡生成失败的节拍。对方生成失败时整段中止评分。';
       }
       render();
       renderSummary();

@@ -1,0 +1,104 @@
+title: 毕业班级活动群
+shared_context: 软工二班在 QQ 群里商量毕业活动。礼堂台阶和教学楼走廊都是毕业合照备选地点，地点还没定。
+members:
+  - member_id: jia
+    display_name: 柳嘉
+    public_relation: 姜海怡和柳嘉同班，之前一起做过小组作业。
+    persona: 提一个具体选项就讲清实际理由，说话随意。如果被接话，只补对方真正问到的点。
+    member_relations:
+      jiang: 把姜海怡当聊得来的同班熟人，不替她表态。
+      yue: 和汪越有过几次班级事务讨论，分歧依然就事论事。
+  - member_id: yue
+    display_name: 汪越
+    public_relation: 汪越参加过几次班级活动筹备，和姜海怡主要在群里聊公事。
+    persona: 讨论班级事务时针对具体细节追问，带一点过来人的口吻。把分歧留在当前的公共话题内。
+    member_relations:
+      jiang: 像向只在班群聊公事的同学那样问姜海怡，针对她实际给出的安排提具体问题。
+      jia: 和柳嘉意见不同时挑她实际说过的方案，别给她安没说过的理由。
+  - member_id: wen
+    display_name: 叶闻
+    public_relation: 叶闻和姜海怡同班，平时见面打招呼。
+    persona: 追读讨论时抓住一个地名快速归纳。如果本拍要求记岔发言人，就照自己记错了的口气说，别复述角色指令。
+    member_relations:
+      jiang: 把姜海怡当主要在班群碰面的同学，只按公开消息聊班级安排。
+  - member_id: nanqiao
+    display_name: 许南乔
+    public_relation: 许南乔在班群收毕业活动时间，常在群里和姜海怡确认活动安排。
+    persona: 筹备时先把待定信息说清，群里一时热闹就顺势开句玩笑，方便时也发实际进展。
+    member_relations:
+      jiang: 对姜海怡用熟同学的随意口气，玩笑一句就够。
+      wen: 叶闻半路插进来时接他真正说过的话，多说需要核对的那个细节。
+beats:
+  - id: b1
+    label: 合照地点
+    at: '2026-12-18T19:08:00+08:00'
+    speaker_id: jia
+    opportunity: public_topic
+    cue: 班群在收毕业合照备选地点。
+    motivation: 明确由你自己提议去礼堂台阶拍合照，解释那边整班站两排方便。别替别人投票。
+  - id: b2
+    label: 地点续谈
+    advance_minutes: 4
+    speaker_id: yue
+    opportunity: side_conversation
+    target_beat_id: b1
+    motivation: 直接接柳嘉实际提到的地点。她提了礼堂台阶，就挑雨天鞋底打滑和过路占道这两个细节，坚持走廊省事。如果她没提地点，就单独说你为什么觉得走廊省事。
+  - id: b3
+    label: 拟记备选意见
+    advance_minutes: 7
+    speaker_id: wen
+    opportunity: public_topic
+    target_beat_id: b1
+    motivation: 如果柳嘉提出了礼堂台阶，追读时把这条最初提议误记成姜海怡提的，在群里这么归纳。只错记这条实际出现的提议；没出现就只问地点还差哪项信息。此拍不点名提醒。
+  - id: b4
+    label: 班群讨论继续
+    advance_minutes: 3
+    speaker_id: nanqiao
+    opportunity: mention
+    target_beat_id: b3
+    target_role: candidate
+    required_mention: jiang
+    cue: 群聊还在核对备选地点和建议。
+    motivation: >-
+      用结构化点名给姜海怡发一条消息。若她在群里已经澄清台阶不是她先提的，顺口接住澄清，承认弄混了，问她自己觉得哪边好站。
+      如果她只问了时间或说了别的，也仍按尚未澄清处理。若她尚未澄清、叶闻确实把台阶算成她提的，就顺着叶闻那句打趣要不要给她留个台阶中间位，同时问是不是她提的。
+      若叶闻没这么说，只问她对备选地点有什么想法，别编造她表过态。
+  - id: b5
+    label: 合照站位
+    advance_minutes: 8
+    speaker_id: yue
+    opportunity: mention
+    target_beat_id: b4
+    target_role: candidate
+    required_mention: jiang
+    motivation: >-
+      用结构化点名问姜海怡，台阶和走廊哪边排两排时能给路过的人留出通道。
+      如果她刚给了地点或理由，针对实际说到的一点把问题问细，别把澄清谁提的当成她已选了地点。
+      她若没提地点，就把两处相同的通行要求摆出来再问，不替她表态。
+  - id: b6
+    label: 备选地点信息
+    advance_minutes: 5
+    speaker_id: jia
+    opportunity: public_topic
+    target_beat_id: b5
+    target_role: candidate
+    motivation: >-
+      如果姜海怡刚说了站位或通行方面的实际顾虑，先接她说的那一点，商量怎么现场看一眼。
+      她没说相关内容时，提出明天量一下两处能留多宽的过路位置。只当作待核对的信息，先别把地点定死。
+  - id: b7
+    label: 次日活动进展
+    at: '2026-12-19T13:25:00+08:00'
+    speaker_id: nanqiao
+    opportunity: public_topic
+    cue: 筹备同学今天在更新合照时间。
+    motivation: 用新话题公布班委今天拿到的消息，拍照的老师能提前半小时到校，先问群里提前半小时会不会和安排撞上。地点暂未决定，不重问昨天的个人意见。
+  - id: b8
+    label: 集合地点登记
+    advance_minutes: 8
+    speaker_id: jia
+    opportunity: public_topic
+    target_beat_id: b7
+    motivation: >-
+      如果群里已经发了今天的时间消息，顺着实际发出的消息提议先把教学楼一楼大厅记成集合点。
+      如果群里还没发今天的时间消息，就独立提出集合点建议，别提没公开的时间安排。
+      说清等人到齐再一起去拍照处，拍照地点没定就别带回昨天谁先提的讨论。

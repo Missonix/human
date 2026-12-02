@@ -61,6 +61,19 @@ uv run humanctl blind-interactive --config config/rehearsal.toml \
 
 把 `review.html` 或 `review.md` 交给评委。HTML 支持整段读、按节拍并排和评分导出。`answers.json` 用于解盲，`statistics.json` 分别记录候选和对手的用量，并标记因对手故障中止的版本。
 
+## 群聊盲评
+
+`humanctl blind-group` 在排练环境运行熟人约饭群和毕业班活动群两份跨日脚本。候选模型扮演姜海怡，固定群演模型按节拍扮演指定群友。省略 `--scripts` 会运行两份脚本，`--out` 使用 `var/blind/` 下的新批次目录。
+
+```sh
+uv run humanctl blind-group --config config/rehearsal.toml \
+  --models deepseek-v4-pro,mimo-v2.6-flash,kimi-k2.7-code \
+  --member-model deepseek-v4-pro --seed 42 --concurrency 2 \
+  --out var/blind/group-example --allow-spend
+```
+
+公开的 `review.html` 和 `review.md` 显示群成员、引用和正式提醒，只有姜海怡参与评分。私有的 `statistics.json` 分别记录发言率和已读不回率。旁聊和公开话题按相应剧本节拍有群友发言统计，点名以实际结构化提醒为准。比例按实际出现且取得有效决策的机会计算，技术失败与待复议结果分列。候选和群演各记正式定向、格式归一化及费用。`answers.json` 用于解盲。
+
 ## 目录
 
 - `config/` 存放四个环境的配置。

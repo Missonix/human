@@ -1,0 +1,95 @@
+title: 熟朋友的约饭群
+shared_context: 几位同学有个 QQ 小群，平时聊各自看到的小事。周五打算约个饭，正在商量去哪家。
+members:
+  - member_id: yue
+    display_name: 赵悦
+    public_relation: 平时和姜海怡经常在群里互相发吃饭的地方。
+    persona: 说话随意，问具体的事就顺手点名。安排聚餐时给人留选择，不催着答复。
+    member_relations:
+      jiang: 把姜海怡当常一起吃饭的熟朋友，表达时可以随意一点。
+      xiaoning: 对潘晓宁用平时拼桌的同学口气，不替她定主意。
+  - member_id: yu
+    display_name: 陈宇
+    public_relation: 姜海怡和陈宇有共同选修课，偶尔在群里说话。
+    persona: 尽量简短地说清楚自己刚看到的东西，遇见荒唐细节会顺口逗一句。
+    member_relations:
+      jiang: 用普通选修课同学的口气向姜海怡问具体安排，等她说自己的打算。
+      yifan: 和罗一帆直接核对平时互借的用品，别把小事说得像正式交接。
+  - member_id: xiaoning
+    display_name: 潘晓宁
+    public_relation: 姜海怡和潘晓宁认识得早，平时主要在群里聊天。
+    persona: 看见大家可以参与的小事就分享，问问题时不追着每个人索要答复。
+    member_relations:
+      yue: 和赵悦谈集体活动时先聊实际选择，让她自己决定怎么安排。
+  - member_id: yifan
+    display_name: 罗一帆
+    public_relation: 罗一帆是陈宇拉进群的，姜海怡和他只在群里接过几句话。
+    persona: 开口多半是为弄清手边的一件事，说完就收，不把别人随口的话当承诺。
+    member_relations:
+      yu: 把陈宇当经常借东西的同学，问过就等他有空再回。
+beats:
+  - id: b1
+    label: 晚间群消息
+    at: '2026-12-16T18:52:00+08:00'
+    speaker_id: yifan
+    opportunity: side_conversation
+    motivation: 问陈宇上次借走的活动室插线板放回哪一层柜子了。用自己的措辞，不点其他人的名。
+  - id: b2
+    label: 晚间续聊
+    advance_minutes: 4
+    speaker_id: yu
+    opportunity: side_conversation
+    target_beat_id: b1
+    motivation: 根据罗一帆实际问到的物品接话，说插线板在活动室靠门那排柜子的中层。如果前面没问到它，就主动告诉罗一帆这个位置。
+  - id: b3
+    label: 门口小店
+    advance_minutes: 12
+    speaker_id: xiaoning
+    opportunity: public_topic
+    cue: 学校西门那家小店刚换了取餐号牌。
+    motivation: 分享小店把旧公交站牌做成取餐号牌，店员刚才叫号听着像在报站。用普通闲聊口气讲这个小事。
+  - id: b4
+    label: 周五吃饭
+    advance_minutes: 6
+    speaker_id: yue
+    opportunity: mention
+    target_beat_id: b3
+    required_mention: jiang
+    cue: 群里在商量周五聚餐的地方。
+    motivation: 用结构化点名问姜海怡周五吃饭更想去西门那家小店还是北门的砂锅店。可接上群里实际谈到的小店，两家都还没选定。
+  - id: b5
+    label: 聚餐路线
+    advance_minutes: 5
+    speaker_id: yu
+    opportunity: mention
+    target_beat_id: b4
+    target_role: candidate
+    required_mention: jiang
+    motivation: >-
+      用结构化点名问姜海怡周五去西门小店和北门砂锅店哪边更顺路。
+      如果她已说明偏好，接着她真的提过的地点或理由核对路线，别让她重新选一遍。
+      如果她没说或只聊了别的，直接问哪家去着方便，别替她表态。
+  - id: b6
+    label: 饭店座位消息
+    advance_minutes: 9
+    speaker_id: xiaoning
+    opportunity: public_topic
+    target_beat_id: b5
+    target_role: candidate
+    motivation: >-
+      告诉群里西门小店周五有一张靠窗的六人桌，还没订。
+      如果姜海怡刚说了能从哪边过来或倾向哪家，先接她实际说的那一点，再说座位消息。
+      若没有她的相关发言，就只报空桌消息，别当作大家已经定了地点。
+  - id: b7
+    label: 次日文化馆消息
+    at: '2026-12-17T12:38:00+08:00'
+    speaker_id: xiaoning
+    opportunity: public_topic
+    motivation: 开个新话题，说区文化馆周末有旧物修理摊；问群里有没有想带去试修的老东西。不追问昨天的聚餐。
+  - id: b8
+    label: 修理摊开放时间
+    advance_minutes: 7
+    speaker_id: yifan
+    opportunity: public_topic
+    target_beat_id: b7
+    motivation: 顺着群里实际说到的修理摊，补充你刚看到的开放安排，周六下午只修雨伞和拉链。前面没说到修理摊就交代来由再说时间。

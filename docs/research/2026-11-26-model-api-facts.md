@@ -161,7 +161,7 @@
 - **`[routes.chat]` 主力模型定案为 `deepseek-v4-pro`（`reasoning_effort = "none"`）**：在日常、吵架（全场最佳）、骚扰/抬杠（全场最佳）、长周期闺蜜/恋人（连续两轮唯一 5 分）均展现断层优势，稳定性与性价比兼具。
 - **`[routes.chat]` 备用（fallback）定案为 `mimo-v2.6-flash`（`reasoning_effort = "none"`）**：总榜第 2、边界场景冠军（4.50）、感情场景强（4.50）且成本极低。
 - **非聊天后台路由**（`group_filter`、`offense_check`、`schedule`、`consolidate`、`digest`、`life_detail`、`browse`、`vision`）继续保持低成本且支持图片的 `deepseek-v4.1-flash` 为主。
-- **多人群聊验证**：后续将用前 3 强（`deepseek-v4-pro`、`mimo-v2.6-flash`、`kimi-k2.7-code`）在 2 个多人群聊动态场景下专项复核群聊表现，确认是否需单独配置群聊路由。
+- **多人群聊验证（2026-12-02 已完成，`var/blind/2026-12-02-group-top3-v2`）**：用前 3 强（`deepseek-v4-pro`、`mimo-v2.6-flash`、`kimi-k2.7-code`，群演固定 `deepseek-v4-pro`）实跑 2 场 8 拍跨天多人群聊（`g01` 熟人约饭群、`g02` 毕业班活动群，共 6 条独立链）。群演 48/48 零中止，候选 45/48 有效决策（`deepseek-v4-pro` 16/16 零错、¥0.09；`kimi-k2.7-code` 16/16 零错、¥0.32；`mimo-v2.6-flash` 13/16、¥0.07，其中 `g02` 3 拍格式失败）。三者均实现旁聊克制、亲疏区分与引用/`@` 能力；负责人复核整体表现无明显问题、不再逐条打分，维持 `[routes.chat]` 主力 `deepseek-v4-pro` + 备用 `mimo-v2.6-flash` 定案不变。
 
 ## 2. 官方文档要点（DeepSeek、智谱）
 
@@ -210,7 +210,7 @@ LMArena 中文榜（2026-11-22）：GLM-5.3-Flash 1530 分，DeepSeek-V4-Flash 1
 | 采样参数 | 不依赖采样参数，随机性由我们自己的代码控制；需要时按厂商分别设置 |
 | 看图 | 用 `deepseek-v4.1-flash` 或 `glm-5.3-flash`；GIF 先抽一帧转 PNG |
 | 向量 | **本地向量模型**，默认 bge-m3（1024 维），在你的 Mac 上运行，不花钱，也不需要额外的 key。具体用哪个库在 M4 定，并验证中文效果。备选：智谱 `embedding-3`，需要单独申请智谱官方 key |
-| 聊天路由定案 | 2026-12-02 经 18 场全光谱盲评定案：`[routes.chat]` 主力 `deepseek-v4-pro`、备用 `mimo-v2.6-flash`（均关思考）；其余后台路由保留 `deepseek-v4.1-flash`。后续补做前 3 强多人群聊专项验证 |
+| 聊天路由定案 | 2026-12-02 经 18 场私聊全光谱盲评 + 2 场前 3 强多人群聊动态实测定案：`[routes.chat]` 主力 `deepseek-v4-pro`、备用 `mimo-v2.6-flash`（均关思考）；其余后台路由保留 `deepseek-v4.1-flash` |
 
 ## 来源
 

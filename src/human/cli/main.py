@@ -1,7 +1,7 @@
 """humanctl command-line entry point."""
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Coroutine, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from math import isfinite
@@ -27,6 +27,7 @@ from human.llm import diagnostics
 from human.llm.provider import Provider
 from human.llm.service import open_ledger
 from human.runtime.blind import run_blind
+from human.runtime.blind_group import DEFAULT_MEMBER_MODEL, run_blind_group
 from human.runtime.blind_interactive import DEFAULT_PEER_MODEL, run_blind_interactive
 from human.runtime.fake import TerminalFakeProvider
 from human.runtime.life import Life, TimeJump, start_runtime, switch_mode
@@ -472,7 +473,7 @@ def blind(
         if not allow_spend:
             raise ConfigError("此命令会产生模型费用，请显式提供 --allow-spend。")
         script_ids = None if scripts is None else [name.strip() for name in scripts.split(",")]
-        asyncio.run(
+        _run_blind_command(
             run_blind(
                 _config(ctx, config),
                 [name.strip() for name in models.split(",")],
@@ -500,7 +501,7 @@ def blind_interactive(
         if not allow_spend:
             raise ConfigError("此命令会产生模型费用，请显式提供 --allow-spend。")
         script_ids = None if scripts is None else [name.strip() for name in scripts.split(",")]
-        asyncio.run(
+        _run_blind_command(
             run_blind_interactive(
                 _config(ctx, config),
                 [name.strip() for name in models.split(",")],
@@ -510,3 +511,42 @@ def blind_interactive(
             )
         )
         typer.echo(f"已生成动态盲评材料：{out}")
+
+
+def _run_blind_command(operation: Coroutine[object, object, None]) -> None:
+    asyncio.run(operation)
+
+
+@app.command()
+def blind_group(
+    ctx: typer.Context,
+    models: Annotated[str, typer.Option(help="2–26 个候选模型，以逗号分隔")],
+    out: Annotated[Path, typer.Option(file_okay=False, help="var/blind/ 下的新批次目录")],
+    member_model: Annotated[
+        str, typer.Option(help="扮演所有群友的固定模型")
+    ] = DEFAULT_MEMBER_MODEL,
+    scripts: Annotated[
+        str | None, typer.Option(help="群聊脚本 ID，以逗号分隔，省略运行全部")
+    ] = None,
+    seed: Annotated[int | None, typer.Option(help="覆盖配置中的随机种子")] = None,
+    concurrency: Annotated[int | None, typer.Option(min=1, help="独立对话链的并发数")] = None,
+    allow_spend: Annotated[bool, typer.Option("--allow-spend")] = False,
+    config: ConfigOption = None,
+) -> None:
+    """按多人群聊时间线生成盲评稿、答案和统计。"""
+    with _command_errors():
+        if not allow_spend:
+            raise ConfigError("此命令会产生模型费用，请显式提供 --allow-spend。")
+        script_ids = None if scripts is None else [name.strip() for name in scripts.split(",")]
+        _run_blind_command(
+            run_blind_group(
+                _config(ctx, config),
+                [name.strip() for name in models.split(",")],
+                out,
+                member_model=member_model.strip(),
+                script_ids=script_ids,
+                seed=seed,
+                concurrency=concurrency,
+            )
+        )
+        typer.echo(f"已生成群聊盲评材料：{out}")
