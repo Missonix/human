@@ -226,16 +226,12 @@ class LLM:
             deadline = started + timedelta(seconds=settings.deadline_seconds)
             guided = _guided_messages(messages, output)
             model_name = model if model is not None else settings.model
-            effort = settings.reasoning_effort
             fallback = settings.fallback
-            if model is not None and fallback is not None and model == fallback.model:
-                effort = fallback.reasoning_effort
+            effort = settings.requested_reasoning_effort(model)
             primary = self._request(settings, model_name, effort, guided)
             soft = None
             if route != "chat" and settings.soft_limit_model is not None:
-                soft_effort = settings.reasoning_effort
-                if fallback is not None and settings.soft_limit_model == fallback.model:
-                    soft_effort = fallback.reasoning_effort
+                soft_effort = settings.requested_reasoning_effort(settings.soft_limit_model)
                 soft = self._request(settings, settings.soft_limit_model, soft_effort, guided)
             result = await self._try_model(call, primary, output, soft, single_attempt, deadline)
             if (
@@ -279,7 +275,7 @@ class LLM:
         return Request(
             model,
             messages,
-            effort,
+            spec.effective_reasoning_effort(effort),
             min(route.max_tokens, spec.max_output_tokens),
             route.temperature.get(spec.vendor),
         )

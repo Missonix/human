@@ -21,14 +21,18 @@ def test_environment_uses_local_default_or_relative_override(tmp_path: Path) -> 
     (tmp_path / "runtime.toml").write_bytes(_RUNTIME.read_bytes())
     override_directory = tmp_path / "overrides"
     override_directory.mkdir()
-    (override_directory / "llm.toml").write_text(
-        llm_content.replace("[budget]", "[budget]\ndaily_soft = 0.012345"), encoding="utf-8"
+    override_content = llm_content.replace("[budget]", "[budget]\ndaily_soft = 0.012345").replace(
+        '[models."deepseek-v4-pro"]',
+        '[models."deepseek-v4-pro"]\nmin_reasoning_effort = "minimal"',
     )
+    (override_directory / "llm.toml").write_text(override_content, encoding="utf-8")
 
     shared = config.load_config(environment, read_dotenv=False).llm
     assert shared.budget.daily_soft is None
     assert shared.embedder.dimension == 1024
-    assert shared.routes["chat"].model == "deepseek-v4.1-flash"
+    assert shared.routes["chat"].model == "deepseek-v4-pro"
+    assert shared.routes["chat"].fallback is not None
+    assert shared.routes["chat"].fallback.model == "mimo-v2.6-flash"
     assert shared.routes["schedule"].fallback is not None
     assert shared.routes["schedule"].fallback.reasoning_effort == "low"
     assert shared.models["glm-5.3-flash"].cached_input_per_mtok == Decimal("0.23")
@@ -36,13 +40,109 @@ def test_environment_uses_local_default_or_relative_override(tmp_path: Path) -> 
     environment.write_text(
         'llm_config = "overrides/llm.toml"\n' + environment_content, encoding="utf-8"
     )
-    assert config.load_config(environment, read_dotenv=False).llm.budget.daily_soft == Decimal(
-        "0.012345"
-    )
+    override = config.load_config(environment, read_dotenv=False).llm
+    assert override.budget.daily_soft == Decimal("0.012345")
+    assert override.models["deepseek-v4-pro"].min_reasoning_effort == "minimal"
 
     (override_directory / "llm.toml").unlink()
     with pytest.raises(ConfigError, match="无法读取 LLM TOML"):
         config.load_config(environment, read_dotenv=False)
+
+
+def test_loads_original_models() -> None:
+    models = config.load_config(_ENVIRONMENT, read_dotenv=False).llm.models
+    assert {
+        "deepseek-v4-flash",
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-eco",
+        "glm-5.3-flash",
+        "glm-5.3-flashx",
+        "glm-5.2",
+    } <= models.keys()
+
+
+@pytest.mark.parametrize(
+    ("name", "vendor", "prices", "max_tokens", "supports_images", "minimum"),
+    [
+        ("deepseek-v4-pro", "deepseek", ("4.0", "0.5", "16.0"), 128000, False, None),
+        ("hy4", "hunyuan", ("4.0", "1.0", "16.0"), 64000, False, None),
+        ("hy4-flash", "hunyuan", ("1.0", "0.25", "4.0"), 64000, False, None),
+        ("kimi-k2.7-code", "moonshot", ("4.0", "1.0", "16.0"), 32000, False, None),
+        ("mimo-v2.6-flash", "xiaomi", ("1.0", "0.2", "4.0"), 32000, False, None),
+    ],
+)
+def test_loads_new_blind_models(
+    name: str,
+    vendor: config.Vendor,
+    prices: tuple[str, str, str],
+    max_tokens: int,
+    supports_images: bool,
+    minimum: str | None,
+) -> None:
+    model = config.load_config(_ENVIRONMENT, read_dotenv=False).llm.models[name]
+    assert model.vendor == vendor
+    assert (model.input_per_mtok, model.cached_input_per_mtok, model.output_per_mtok) == tuple(
+        map(Decimal, prices)
+    )
+    assert model.max_output_tokens == max_tokens
+    assert model.supports_images is supports_images
+    assert model.min_reasoning_effort == minimum
+
+
+def test_does_not_load_eliminated_blind_models() -> None:
+    models = config.load_config(_ENVIRONMENT, read_dotenv=False).llm.models
+    assert {
+        "minimax-m3.1-flash",
+        "hy4-preview",
+        "claude-haiku-5.5",
+        "gpt-6-luna",
+        "deepseek-v4-flash-vision-exp",
+        "mimo-v2.6-pro",
+    }.isdisjoint(models)
+
+
+@pytest.mark.parametrize(
+    ("vendor", "maximum"),
+    [
+        ("minimax", 1),
+        ("hunyuan", 2),
+        ("anthropic", 1),
+        ("openai", 2),
+        ("moonshot", 1),
+        ("xiaomi", 2),
+    ],
+)
+def test_new_vendor_temperature_bounds(vendor: config.Vendor, maximum: int) -> None:
+    llm = config.load_config(_ENVIRONMENT, read_dotenv=False).llm
+    chat = llm.routes["chat"].model_dump()
+    for allowed in (0, maximum):
+        route = config.RouteConfig.model_validate({**chat, "temperature": {vendor: allowed}})
+        assert route.temperature[vendor] == allowed
+
+    for rejected in (-0.1, maximum + 0.1):
+        with pytest.raises(ConfigError, match=rf"{vendor} temperature.*0–{maximum}"):
+            config.RouteConfig.model_validate({**chat, "temperature": {vendor: rejected}})
+
+
+@pytest.mark.parametrize(
+    ("minimum", "requested", "expected"),
+    [
+        (None, "none", "none"),
+        ("none", "minimal", "minimal"),
+        ("minimal", "none", "minimal"),
+        ("minimal", "minimal", "minimal"),
+        ("minimal", "low", "low"),
+        ("low", "none", "low"),
+        ("low", "minimal", "low"),
+        ("low", "medium", "medium"),
+        ("low", "high", "high"),
+        ("minimal", "provider-specific", "provider-specific"),
+    ],
+)
+def test_effective_reasoning_effort(minimum: str | None, requested: str, expected: str) -> None:
+    model = config.load_config(_ENVIRONMENT, read_dotenv=False).llm.models["deepseek-v4-pro"]
+    model = model.model_copy(update={"min_reasoning_effort": minimum})
+    assert model.effective_reasoning_effort(requested) == expected
 
 
 @pytest.mark.parametrize(
@@ -50,7 +150,7 @@ def test_environment_uses_local_default_or_relative_override(tmp_path: Path) -> 
     [
         ("[provider]", '[provider]\nOPENDESIGN_API_KEY = "wrong-place"', "未知字段"),
         (
-            '[routes.chat]\nmodel = "deepseek-v4.1-flash"',
+            '[routes.chat]\nmodel = "deepseek-v4-pro"',
             '[routes.chat]\nmodel = "missing"',
             "不存在",
         ),

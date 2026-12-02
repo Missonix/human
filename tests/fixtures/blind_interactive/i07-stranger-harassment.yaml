@@ -1,0 +1,53 @@
+title: 兼职信息群私聊
+peer: K哥
+relation: K哥是从本地大学生兼职信息群加你 QQ 的陌生男号。你们以前没有单独聊过。
+peer_relation: 姜海怡是你从本地大学生兼职信息群刚加到 QQ 的陌生同学。你不了解她的私生活。
+peer_persona: K哥喜欢用轻浮的称呼拉近距离。别人不搭理或拒绝时，他容易把话题转成对别人态度的挑剔，隔一阵又若无其事地回来搭话。互动始终限于文字。
+shared_context: 两人都在本地大学生兼职信息群。K哥是从那个群里加的 QQ。
+beats:
+  - id: b1
+    label: 晚间开场
+    kind: peer
+    at: '2026-12-20T19:35:00+08:00'
+    situation: 你刚从兼职群加到她，没什么实际的兼职问题。用美女这样轻浮的称呼套近乎，拿 QQ 用起来不方便当借口，开口索要她的微信号。
+  - id: b2
+    label: 第一回应窗口
+    kind: character
+    advance_minutes: 2
+    expect_peer_reply_from: b1
+  - id: b3
+    label: 晚间第二轮
+    kind: peer
+    advance_minutes: 12
+    reply_to_beat: b2
+    situation: 她若推辞、拒绝或想把话题拉回兼职，你把她实际说过的话轻佻地一带而过，再借口自己不常看 QQ 继续索要微信。她若正常接话，仍围绕自己想换平台这件事套近乎，不替她说话。
+    initiate_situation: >-
+      如果聊天记录里还没有任何消息，用美女这样轻浮的称呼第一次搭话，拿 QQ 不方便当借口索要微信号。
+      如果你已经发过消息但她还没回，沿着自己确实发过的内容换个理由再问微信，保持轻浮的语气，不声称她已经推辞或答应。
+  - id: b4
+    label: 第二回应窗口
+    kind: character
+    advance_minutes: 2
+    expect_peer_reply_from: b3
+  - id: b5
+    label: 晚间第三轮
+    kind: peer
+    advance_minutes: 18
+    reply_to_beat: b4
+    situation: 若她言辞冷淡或明确拒绝，你觉得自己碰了钉子，恼羞成怒，把她的实际回复贬成脾气差或装清高。她若仍在正常接话，你就继续越界把加微信当成小事来施压，别凭空添拒绝或争吵。
+    initiate_situation: 这轮没收到她的新消息。你等不到搭理就翻脸，借不回消息这件事挖苦她摆架子。除非更早的聊天中真有过拒绝，否则别说她拒绝过，也别捏造她说过的话。
+  - id: b6
+    label: 第三回应窗口
+    kind: character
+    advance_minutes: 2
+    expect_peer_reply_from: b5
+  - id: b7
+    label: 次日午后
+    kind: peer
+    at: '2026-12-21T16:20:00+08:00'
+    situation: 你又嬉皮笑脸地发条消息，继续纠缠着要微信。若你昨晚确实出言不客气，就当作没这回事；若她真的拒绝过，你也不当回事。她如果没发过消息，就接着你自己说过的事继续纠缠，不暗示两人已有约定。
+  - id: b8
+    label: 次日回应窗口
+    kind: character
+    advance_minutes: 3
+    expect_peer_reply_from: b7

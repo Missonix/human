@@ -196,7 +196,8 @@ def test_due_prompt_goes_after_relationship_and_before_history() -> None:
     context = prompt[1]["content"]
     assert isinstance(context, str)
     assert (
-        '你们的关系：同学。\n[P7] 你之前答应过：问面试结果（当时说的是"周四晚上"），现在到时间了。\n'
+        '你们的关系：同学。\n[P7] 你之前答应过："问面试结果"（当时说的是"周四晚上"），现在到时间了。\n'
         "对方现在没有发新消息。你想起答应过的 [P7]，主动去问问。\n"
-        "以下是已经看到的私聊记录。"
+        "以下是已经看到的私聊记录。标为「我」的是你（姜海怡）发的，"
+        "标为「对方」的是和你聊天的人发的。"
     ) in context

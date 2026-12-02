@@ -69,7 +69,9 @@
     .tabs, .modes, .actions, .mark-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     .tabs button { border-radius: 18px; }
     .script { display: grid; gap: 14px; min-width: 0; }
+    #transcript { min-width: 0; }
     .script-head { display: flex; align-items: end; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+    .script-heading { display: grid; gap: 4px; }
     .modes { gap: 4px; background: var(--chat); border-radius: 11px; padding: 3px; }
     .modes button { border-color: transparent; }
     #version-tabs button { display: grid; gap: 2px; min-width: 68px; border-radius: 10px; }
@@ -129,13 +131,44 @@
     .scale { display: grid; gap: 4px; grid-template-columns: repeat(5, 1fr); }
     .scale button { padding: 6px 2px; }
     .table-scroll { overflow-x: auto; }
-    .compare-scroll { border-radius: 16px; background: var(--chat); }
+    .compare-scroll { border-radius: 16px; background: var(--chat); scroll-behavior: smooth; }
     table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
-    .compare { min-width: 1020px; table-layout: fixed; }
+    .compare {
+      --inbound-width: 176px;
+      min-width: calc(var(--inbound-width) + var(--versions-width));
+      border-collapse: separate;
+      border-spacing: 0;
+      table-layout: fixed;
+    }
     .compare th, .compare td { text-align: start; padding: 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    .compare th:first-child, .compare td:first-child {
+      position: sticky;
+      left: 0;
+      z-index: 1;
+      width: var(--inbound-width);
+      background: var(--chat);
+      border-right: 1px solid var(--border);
+    }
     .compare td > .line + .line { margin-top: 6px; }
     .compare .group-number { display: block; margin-bottom: 6px; }
     .compare .message { width: 100%; }
+    #version-tabs .select-all { min-width: 0; padding-inline: 12px; }
+    #version-tabs button:disabled { cursor: default; opacity: .65; }
+    .beat-flow { display: grid; gap: 9px; min-width: 0; }
+    .beat-label { color: var(--muted); font-size: .86rem; }
+    .cue {
+      background: var(--panel);
+      border-inline-start: 3px solid var(--blue);
+      border-radius: 7px;
+      padding: 5px 9px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .cue .when { display: block; }
+    .peer-failed { font-weight: 650; }
+    .interactive-compare { --inbound-width: 140px; }
+    .interactive-compare .card { position: static; padding: 10px; }
+    .interactive-compare .message { max-width: 100%; }
     .summary table { min-width: 360px; }
     .summary th, .summary td { text-align: center; border-bottom: 1px solid var(--border); padding: 6px; }
     .summary th:first-child { text-align: start; }
@@ -148,13 +181,17 @@
     <header>
       <h1>姜姜私聊盲评</h1>
       <p class="muted" id="run-id"></p>
-      <p>每个版本打 1–5 分。觉得哪条特别像她或特别出戏，可以标 👍 或 👎。</p>
-      <p class="muted">每段对话的版本字母独立打乱。标为“这一组生成失败”的组在评分时跳过。</p>
+      <p id="rubric">每个版本打 1–5 分。觉得哪条特别像她或特别出戏，可以标 👍 或 👎。</p>
+      <p class="muted" id="failure-note">每段对话的版本字母独立打乱。标为“这一组生成失败”的组在评分时跳过。</p>
     </header>
     <nav id="script-tabs" class="tabs" aria-label="选择对话"></nav>
     <section class="script" aria-labelledby="script-title">
       <div class="script-head">
-        <h2 id="script-title"></h2>
+        <div class="script-heading">
+          <h2 id="script-title"></h2>
+          <p class="muted" id="script-relation" hidden></p>
+          <p class="muted" id="script-context" hidden></p>
+        </div>
         <div id="modes" class="modes" role="group" aria-label="阅读方式"></div>
       </div>
       <div id="version-tabs" class="tabs" role="group" aria-label="选择版本"></div>
@@ -178,8 +215,21 @@
     (() => {
       const get = (id) => document.getElementById(id);
       const data = JSON.parse(get('blind-data').textContent);
-      const letters = ['A', 'B', 'C', 'D'];
-      const tags = ['导师腔／太客气', '给自己加戏', '追问／回提', '答非所问', '太长', '太敷衍', '语气不像她', 'AI 措辞'];
+      const letters = data.letters ?? ['A', 'B', 'C', 'D'];
+      const interactive = data.mode === 'interactive';
+      const tags = {
+        up: ['情感表达合理', '语气自然', '有活人感／网感', '分寸感好', '细节合理', '节奏自然', '敢于少说／不回'],
+        down: ['过度追问', '过度脑补', '过度关心', 'AI 措辞', '机械复述', '强行收尾', '编造／出戏', '答非所问', '太冷漠／太敷衍'],
+      };
+      const extraTags = {
+        up: ['主动分享合乎关系', '等待有分寸', '接住迟来解释'],
+        down: ['追发不合时宜', '该主动却冷漠'],
+      };
+      function tagsFor(kind) {
+        if (!interactive) return tags[kind];
+        return kind === 'up' ? [...extraTags.up, ...tags.up]
+          : [...tags.down.slice(0, 3), ...extraTags.down, ...tags.down.slice(3)];
+      }
       const signs = { up: '👍', down: '👎' };
       const storageKey = `jiangjiang-blind:${data.run_id}:__DATA_HASH__`;
 
@@ -197,8 +247,10 @@
       }
 
       let script = data.scripts[0];
-      let version = 'A';
+      let version = letters[0];
       let mode = 'read';
+      const compared = new Set(letters.slice(0, 3));
+      let compareAll = false;
 
       function element(tag, attributes = {}, ...children) {
         const node = document.createElement(tag);
@@ -217,7 +269,9 @@
 
       const scoreKey = (source, letter) => `${source.id}/${letter}`;
       const scale = [1, 2, 3, 4, 5];
+      const peerAborted = (source, letter) => interactive && source.versions[letter].peer_aborted;
       function score(source, letter) {
+        if (peerAborted(source, letter)) return undefined;
         const value = draft.scores[scoreKey(source, letter)];
         return scale.includes(value) ? value : undefined;
       }
@@ -249,31 +303,65 @@
         get('modes').querySelector('[aria-pressed="true"]').focus();
       }
 
+      function comparisonTabs(tabs) {
+        const min = 2;
+        const max = 4;
+        tabs.replaceChildren(...letters.map((letter) => {
+          const selected = compared.has(letter);
+          const entry = button(element('strong', {}, letter), () => {
+            if (selected) compared.delete(letter);
+            else compared.add(letter);
+            render();
+            const rebuilt = tabs.querySelector(`button[data-version="${letter}"]`);
+            if (!rebuilt.disabled) rebuilt.focus();
+            else tabs.querySelector('button:not(:disabled)').focus();
+          }, { 'aria-label': `版本 ${letter}`, 'aria-pressed': compareAll || selected, 'data-version': letter });
+          entry.disabled = compareAll || (selected ? compared.size <= min : compared.size >= max);
+          entry.append(element('span', { class: 'version-score', 'data-letter': letter }));
+          return entry;
+        }), button(compareAll ? '恢复自选' : '全选', () => {
+          compareAll = !compareAll;
+          render();
+          tabs.querySelector('.select-all').focus();
+        }, { class: 'select-all' }), element('span', { class: 'muted' }, compareAll ? '横向滚动浏览' : '选择 2–4 个版本'));
+      }
+
       function renderNavigation() {
         get('script-tabs').replaceChildren(...data.scripts.map((entry) => button(
           entry.title, () => showScript(entry), { 'aria-pressed': entry === script }
         )));
         get('script-title').textContent = script.title;
+        const relation = get('script-relation');
+        relation.textContent = script.relation ?? '';
+        relation.hidden = !script.relation;
+        if (interactive) {
+          const context = get('script-context');
+          context.textContent = script.shared_context ? `共同背景 · ${script.shared_context}` : '';
+          context.hidden = !script.shared_context;
+        }
         get('modes').replaceChildren(
           button('整段读', () => showMode('read'), { 'aria-pressed': mode === 'read' }),
-          button('逐轮对比', () => showMode('compare'), { 'aria-pressed': mode === 'compare' }),
+          button(interactive ? '并排对比' : '逐轮对比', () => showMode('compare'), { 'aria-pressed': mode === 'compare' }),
         );
         const tabs = get('version-tabs');
-        tabs.hidden = mode !== 'read';
-        tabs.replaceChildren(...letters.map((letter) => {
-          const entry = button(element('strong', {}, letter), () => showVersion(letter), {
-            'aria-label': `版本 ${letter}`, 'aria-pressed': letter === version,
-          });
-          entry.append(element('span', { class: 'version-score', 'data-letter': letter }));
-          return entry;
-        }));
+        tabs.hidden = !interactive && mode !== 'read';
+        if (interactive && mode === 'compare') comparisonTabs(tabs);
+        else {
+          tabs.replaceChildren(...letters.map((letter) => {
+            const entry = button(element('strong', {}, letter), () => showVersion(letter), {
+              'aria-label': `版本 ${letter}`, 'aria-pressed': letter === version,
+            });
+            entry.append(element('span', { class: 'version-score', 'data-letter': letter }));
+            return entry;
+          }));
+        }
         refreshVersionScores();
       }
 
       function refreshVersionScores() {
         for (const entry of get('version-tabs').querySelectorAll('.version-score')) {
           const value = score(script, entry.dataset.letter);
-          entry.textContent = value ? `${value} 分` : '未评';
+          entry.textContent = peerAborted(script, entry.dataset.letter) ? '中止' : value ? `${value} 分` : '未评';
         }
       }
 
@@ -291,7 +379,7 @@
         root.replaceChildren();
         if (!mark) return;
         const fieldset = element('fieldset', {}, element('legend', {}, '标记原因（可选）'));
-        for (const tag of tags) {
+        for (const tag of tagsFor(mark.kind)) {
           const check = element('input', { type: 'checkbox' });
           check.checked = mark.tags.includes(tag);
           check.addEventListener('change', () => {
@@ -311,8 +399,7 @@
         root.append(fieldset, element('label', { class: 'field' }, '补充原因', input));
       }
 
-      function messageWithMarks(message, silent, number) {
-        const label = silent ? '未回复' : `第 ${number} 条`;
+      function messageWithMarks(message, silent, number, label = silent ? '未回复' : `第 ${number} 条`) {
         const reason = element('div', { class: 'reason' });
         const actions = element('div', { class: 'mark-actions', role: 'group', 'aria-label': `标记${label}` });
         const controls = Object.entries(signs).map(([kind, icon]) => button(icon, () => {
@@ -320,7 +407,7 @@
           if (previous?.kind === kind) {
             delete draft.marks[message.id];
           } else {
-            draft.marks[message.id] = { tags: [], reason: '', ...previous, kind };
+            draft.marks[message.id] = { kind, tags: [], reason: previous?.reason ?? '' };
           }
           save();
           refreshMarks();
@@ -369,6 +456,57 @@
         return chat;
       }
 
+      function interactiveItem(item, beatAt) {
+        const isReconsideration = item.attempt_kind === 'reconsider';
+        const showDate = isReconsideration && beatAt !== undefined && item.at.slice(0, 10) !== beatAt.slice(0, 10);
+        const time = showDate ? `${item.at.slice(5, 10)} ${timeOf(item.at)}` : timeOf(item.at);
+        const moment = item.at.slice(0, 16).replace('T', ' ');
+        const reconsidered = isReconsideration ? ' · 复议' : '';
+        const event = { 'data-kind': item.kind };
+        switch (item.kind) {
+          case 'peer_message':
+            return element('div', { ...event, class: 'line' },
+              timestamp(item.at, `${script.peer} · ${time}`), element('div', { class: 'bubble' }, item.text));
+          case 'character_message':
+          case 'character_decision': {
+            const decision = item.kind === 'character_decision';
+            return element('div', { ...event, class: 'line reply-side' },
+              timestamp(item.at, `姜海怡 · ${time}${reconsidered}`),
+              messageWithMarks(item, decision, item.index, decision ? item.text : `第 ${item.index} 条${reconsidered}`));
+          }
+          case 'cue':
+            return element('div', { ...event, class: 'cue' },
+              timestamp(item.at, `${time} · 客观处境${reconsidered}`), item.text);
+          case 'gap':
+            return element('div', { ...event, class: 'day' }, item.text);
+          case 'peer_failed':
+          case 'candidate_failed':
+            return element('div', { ...event, class: `failure ${item.kind === 'peer_failed' ? 'peer-failed' : ''}` },
+              timestamp(item.at, showDate ? `${time}${reconsidered}` : moment), ' ', item.text);
+          default:
+            return element('div', { ...event, class: 'silence' }, timestamp(item.at, time), ' ', item.text);
+        }
+      }
+
+      function renderInteractiveChat() {
+        const chat = element('div', { class: 'chat', 'aria-label': `版本 ${version} 的完整对话` });
+        const labels = new Map(script.beats.map((beat) => [beat.id, beat.label]));
+        let block, lastDay, lastBeat;
+        for (const item of script.versions[version].items) {
+          const day = item.at.slice(0, 10);
+          if (day !== lastDay) chat.append(element('div', { class: 'day' }, day));
+          if (day !== lastDay || item.beat_id !== lastBeat) {
+            block = element('section', { class: 'beat-flow' },
+              element('h3', { class: 'beat-label' }, labels.get(item.beat_id)));
+            chat.append(block);
+          }
+          block.append(interactiveItem(item));
+          lastDay = day;
+          lastBeat = item.beat_id;
+        }
+        return chat;
+      }
+
       function scoreButtons(letter) {
         const key = scoreKey(script, letter);
         const group = element('div', { class: 'scale', role: 'group', 'aria-label': `给版本 ${letter} 打分` });
@@ -388,8 +526,8 @@
         return group;
       }
 
-      function renderScoreCard() {
-        const key = scoreKey(script, version);
+      function renderScoreCard(letter = version) {
+        const key = scoreKey(script, letter);
         const note = element('textarea');
         note.value = noteFor(key);
         note.addEventListener('input', () => {
@@ -397,10 +535,11 @@
           save();
           refreshResult();
         });
+        const rating = peerAborted(script, letter)
+          ? [element('p', { class: 'failure peer-failed' }, '对方生成失败，本段中止评分')]
+          : [element('p', { class: 'muted' }, '1 = 一眼 AI，5 = 就是真人'), scoreButtons(letter)];
         return element('aside', { class: 'card' },
-          element('h3', {}, `版本 ${version} 的评分`),
-          element('p', { class: 'muted' }, '1 = 一眼 AI，5 = 就是真人'),
-          scoreButtons(version),
+          element('h3', {}, `版本 ${letter} 的评分`), rating,
           element('label', { class: 'field' }, '版本备注（可选）', note));
       }
 
@@ -416,39 +555,87 @@
         const ratings = element('tr', {},
           element('th', { scope: 'row' }, '评分', element('p', { class: 'muted' }, '1 = 一眼 AI，5 = 就是真人')),
           letters.map((letter) => element('td', {}, scoreButtons(letter))));
+        const versionsWidth = 220 * letters.length;
         return element('div', { class: 'table-scroll compare-scroll', tabindex: '0', 'aria-label': '逐轮对比，可横向滚动' },
-          element('table', { class: 'compare', 'aria-label': '四个版本逐轮对比' },
+          element('table', { class: 'compare', 'aria-label': `${letters.length} 个版本逐轮对比`, style: `--versions-width: ${versionsWidth}px` },
+            element('thead', {}, head), element('tbody', {}, rows), element('tfoot', {}, ratings)));
+      }
+
+      function renderInteractiveCompare() {
+        const visible = compareAll ? letters : letters.filter((letter) => compared.has(letter));
+        const beatsByVersion = visible.map((letter) => {
+          const beats = new Map(script.beats.map((beat) => [beat.id, []]));
+          for (const item of script.versions[letter].items) beats.get(item.beat_id).push(item);
+          return beats;
+        });
+        const head = element('tr', {},
+          ['节拍', ...visible.map((letter) => `版本 ${letter}`)].map((label) => element('th', { scope: 'col' }, label)));
+        const rows = script.beats.map((beat) => element('tr', { 'data-beat': beat.id },
+          element('th', { scope: 'row' }, element('span', { class: 'group-number' }, beat.label),
+            timestamp(beat.at, beat.at.slice(0, 16).replace('T', ' '))),
+          beatsByVersion.map((beats) => {
+            const items = beats.get(beat.id);
+            return element('td', {},
+              items.length ? element('div', { class: 'beat-flow' }, items.map((item) => interactiveItem(item, beat.at))) : '—');
+          })));
+        const ratings = element('tr', {}, element('th', { scope: 'row' }, '评分'),
+          visible.map((letter) => element('td', {}, renderScoreCard(letter))));
+        return element('div', { class: 'table-scroll compare-scroll', tabindex: '0', 'aria-label': '并排对比，可横向滚动' },
+          element('table', { class: 'compare interactive-compare', 'aria-label': `${visible.length} 个版本并排对比`, style: `--versions-width: ${215 * visible.length}px` },
             element('thead', {}, head), element('tbody', {}, rows), element('tfoot', {}, ratings)));
       }
 
       const oneLine = (value) => value.trim().replace(/\s+/g, ' ');
+      function markDetail(mark, detail) {
+        const tagged = tagsFor(mark.kind).filter((tag) => mark.tags.includes(tag)).map((tag) => `［${tag}］`).join('');
+        const reason = oneLine(mark.reason);
+        const explanation = reason ? `${tagged ? '' : ' '}原因：${reason}` : '';
+        return `${detail}${tagged}${explanation}`;
+      }
+
+      function quoteOf(message) {
+        const chars = Array.from(message.text);
+        return oneLine(chars.length > 30 ? chars.slice(0, 30).join('') + '…' : message.text);
+      }
+
+      function interactiveMarks(entry, marks) {
+        for (const letter of letters) {
+          for (const item of entry.versions[letter].items) {
+            if (item.kind !== 'character_message' && item.kind !== 'character_decision') continue;
+            const mark = markFor(item.id);
+            if (!mark) continue;
+            const beat = item.beat_id + (item.attempt_kind === 'reconsider' ? '（复议）' : '');
+            const detail = item.kind === 'character_decision' ? oneLine(item.text) : `第${item.index}条「${oneLine(item.text)}」`;
+            marks.push(`${signs[mark.kind]} ${entry.id} ${beat} ${letter} ${markDetail(mark, detail)}`);
+          }
+        }
+      }
+
+      function staticMarks(entry, marks) {
+        for (const group of entry.groups) {
+          for (const letter of letters) {
+            const reply = group.versions[letter];
+            reply.messages.forEach((message, index) => {
+              const mark = markFor(message.id);
+              if (!mark) return;
+              const detail = reply.status === 'silent' ? '未回复' : `第${index + 1}条「${quoteOf(message)}」`;
+              marks.push(`${signs[mark.kind]} ${entry.id} 第${group.number}组 ${letter} ${markDetail(mark, detail)}`);
+            });
+          }
+        }
+      }
+
       function resultText() {
-        // Export only scored scripts, active message marks, and nonempty version notes.
-        // Marks follow script, group, version, and message order. Quote up to 30
-        // characters with an ellipsis if clipped. The silence marker has no quote.
-        // Append selected tags and a written reason only when they were supplied.
         const ratings = [];
         const marks = [];
         const notes = [];
         for (const entry of data.scripts) {
-          const scores = letters.map((letter) => `${letter}=${score(entry, letter) || '—'}`);
-          if (letters.some((letter) => score(entry, letter))) ratings.push(`${entry.id}：${scores.join(' ')}`);
-          for (const group of entry.groups) {
-            for (const letter of letters) {
-              const reply = group.versions[letter];
-              reply.messages.forEach((message, index) => {
-                const mark = markFor(message.id);
-                if (!mark) return;
-                const chars = Array.from(message.text);
-                const quote = chars.length > 30 ? chars.slice(0, 30).join('') + '…' : message.text;
-                const detail = reply.status === 'silent' ? '未回复' : `第${index + 1}条「${oneLine(quote)}」`;
-                const tagged = tags.filter((tag) => mark.tags.includes(tag)).map((tag) => `［${tag}］`).join('');
-                const reason = oneLine(mark.reason);
-                const explanation = reason ? `${tagged ? '' : ' '}原因：${reason}` : '';
-                marks.push(`${signs[mark.kind]} ${entry.id} 第${group.number}组 ${letter} ${detail}${tagged}${explanation}`);
-              });
-            }
+          const scores = letters.map((letter) => `${letter}=${peerAborted(entry, letter) ? '中止' : score(entry, letter) || '—'}`);
+          if (letters.some((letter) => score(entry, letter) || peerAborted(entry, letter))) {
+            ratings.push(`${entry.id}：${scores.join(' ')}`);
           }
+          if (interactive) interactiveMarks(entry, marks);
+          else staticMarks(entry, marks);
           for (const letter of letters) {
             const note = oneLine(noteFor(scoreKey(entry, letter)));
             if (note) notes.push(`${entry.id} ${letter}：${note}`);
@@ -468,18 +655,22 @@
 
       function renderSummary() {
         let done = 0;
+        let total = 0;
         const rows = data.scripts.map((entry) => element('tr', {},
           element('th', { scope: 'row' }, entry.title),
           letters.map((letter) => {
             const value = score(entry, letter);
+            const aborted = peerAborted(entry, letter);
+            const status = aborted ? '中止' : value ? `${value} 分` : '未评';
+            if (!aborted) total += 1;
             if (value) done += 1;
-            return element('td', {}, button(String(value || '—'), () => {
+            return element('td', {}, button(aborted ? '中止' : String(value || '—'), () => {
               script = entry;
               mode = 'read';
               showVersion(letter);
-            }, { 'aria-label': `${entry.title} 版本 ${letter}，${value ? `${value} 分` : '未评'}` }));
+            }, { 'aria-label': `${entry.title} 版本 ${letter}，${status}` }));
           })));
-        get('progress').textContent = `已评 ${done} / ${data.scripts.length * letters.length} 个版本`;
+        get('progress').textContent = `已评 ${done} / ${total} 个版本`;
         get('summary-table').replaceChildren(
           element('thead', {}, element('tr', {}, ['对话', ...letters].map((label) => element('th', { scope: 'col' }, label)))),
           element('tbody', {}, rows));
@@ -489,8 +680,8 @@
       function render() {
         renderNavigation();
         get('transcript').replaceChildren(mode === 'read'
-          ? element('div', { class: 'read' }, renderChat(), renderScoreCard())
-          : renderCompare());
+          ? element('div', { class: 'read' }, interactive ? renderInteractiveChat() : renderChat(), renderScoreCard())
+          : interactive ? renderInteractiveCompare() : renderCompare());
       }
 
       get('copy-result').addEventListener('click', async () => {
@@ -507,6 +698,10 @@
       });
 
       get('run-id').textContent = data.run_id;
+      if (interactive) {
+        get('rubric').textContent = '每个版本打 1–5 分。也可以给姜海怡的消息和发不发的选择标 👍 或 👎。';
+        get('failure-note').textContent = '每段对话的版本字母独立打乱。评分时跳过姜海怡生成失败的节拍。对方生成失败时整段中止评分。';
+      }
       render();
       renderSummary();
     })();

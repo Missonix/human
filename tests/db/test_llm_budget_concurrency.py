@@ -24,11 +24,15 @@ async def test_second_request_waits_for_first_reservation_to_commit(
     database_factory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db = await database_factory(Environment.REHEARSAL)
+    chat_route = db.config.llm.routes["chat"]
+    chat_model = db.config.llm.models[chat_route.model]
+    single_output_cap = (
+        Decimal(chat_route.max_tokens) * chat_model.output_per_mtok / Decimal(1_000_000)
+    )
+    daily_hard = (single_output_cap * Decimal("1.25")).quantize(Decimal("0.000001"))
     config = db.config.model_copy(
         update={
-            "llm": db.config.llm.model_copy(
-                update={"budget": BudgetConfig(daily_hard=Decimal(".005"))}
-            )
+            "llm": db.config.llm.model_copy(update={"budget": BudgetConfig(daily_hard=daily_hard)})
         }
     )
     transaction_held, allow_commit = asyncio.Event(), asyncio.Event()

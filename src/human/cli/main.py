@@ -27,6 +27,7 @@ from human.llm import diagnostics
 from human.llm.provider import Provider
 from human.llm.service import open_ledger
 from human.runtime.blind import run_blind
+from human.runtime.blind_interactive import DEFAULT_PEER_MODEL, run_blind_interactive
 from human.runtime.fake import TerminalFakeProvider
 from human.runtime.life import Life, TimeJump, start_runtime, switch_mode
 from human.store.chat import Inbound, Mode
@@ -460,8 +461,9 @@ def chat(
 @app.command()
 def blind(
     ctx: typer.Context,
-    models: Annotated[str, typer.Option(help="四个候选模型，以逗号分隔")],
+    models: Annotated[str, typer.Option(help="2–26 个候选模型，以逗号分隔")],
     out: Annotated[Path, typer.Option(file_okay=False)],
+    scripts: Annotated[str | None, typer.Option(help="脚本 ID，以逗号分隔，省略运行全部")] = None,
     allow_spend: Annotated[bool, typer.Option("--allow-spend")] = False,
     config: ConfigOption = None,
 ) -> None:
@@ -469,7 +471,42 @@ def blind(
     with _command_errors():
         if not allow_spend:
             raise ConfigError("此命令会产生模型费用，请显式提供 --allow-spend。")
+        script_ids = None if scripts is None else [name.strip() for name in scripts.split(",")]
         asyncio.run(
-            run_blind(_config(ctx, config), [name.strip() for name in models.split(",")], out)
+            run_blind(
+                _config(ctx, config),
+                [name.strip() for name in models.split(",")],
+                out,
+                script_ids=script_ids,
+            )
         )
         typer.echo(f"已生成盲评材料：{out}")
+
+
+@app.command()
+def blind_interactive(
+    ctx: typer.Context,
+    models: Annotated[str, typer.Option(help="2–26 个候选模型，以逗号分隔")],
+    out: Annotated[Path, typer.Option(file_okay=False, help="var/blind/ 下的新批次目录")],
+    peer_model: Annotated[str, typer.Option(help="扮演聊天对方的固定模型")] = DEFAULT_PEER_MODEL,
+    scripts: Annotated[
+        str | None, typer.Option(help="动态脚本 ID，以逗号分隔，省略运行全部")
+    ] = None,
+    allow_spend: Annotated[bool, typer.Option("--allow-spend")] = False,
+    config: ConfigOption = None,
+) -> None:
+    """按动态双向对话生成盲评稿、答案和统计。"""
+    with _command_errors():
+        if not allow_spend:
+            raise ConfigError("此命令会产生模型费用，请显式提供 --allow-spend。")
+        script_ids = None if scripts is None else [name.strip() for name in scripts.split(",")]
+        asyncio.run(
+            run_blind_interactive(
+                _config(ctx, config),
+                [name.strip() for name in models.split(",")],
+                out,
+                peer_model=peer_model.strip(),
+                script_ids=script_ids,
+            )
+        )
+        typer.echo(f"已生成动态盲评材料：{out}")

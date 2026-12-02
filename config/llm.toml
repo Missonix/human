@@ -76,10 +76,51 @@ output_per_mtok = 28
 max_output_tokens = 32768
 supports_images = false
 
+# 以下新增模型的单价为估算参考值，单位为人民币／百万 token。
+[models."deepseek-v4-pro"]
+vendor = "deepseek"
+input_per_mtok = 4.0
+cached_input_per_mtok = 0.5
+output_per_mtok = 16.0
+max_output_tokens = 128000
+supports_images = false
+
+[models."hy4"]
+vendor = "hunyuan"
+input_per_mtok = 4.0
+cached_input_per_mtok = 1.0
+output_per_mtok = 16.0
+max_output_tokens = 64000
+supports_images = false
+
+[models."hy4-flash"]
+vendor = "hunyuan"
+input_per_mtok = 1.0
+cached_input_per_mtok = 0.25
+output_per_mtok = 4.0
+max_output_tokens = 64000
+supports_images = false
+
+[models."kimi-k2.7-code"]
+vendor = "moonshot"
+input_per_mtok = 4.0
+cached_input_per_mtok = 1.0
+output_per_mtok = 16.0
+max_output_tokens = 32000
+supports_images = false
+
+[models."mimo-v2.6-flash"]
+vendor = "xiaomi"
+input_per_mtok = 1.0
+cached_input_per_mtok = 0.2
+output_per_mtok = 4.0
+max_output_tokens = 32000
+supports_images = false
+
 [routes.chat]
-model = "deepseek-v4.1-flash"
+model = "deepseek-v4-pro"
 reasoning_effort = "none"
-fallback = { model = "glm-5.3-flash", reasoning_effort = "none" }
+fallback = { model = "mimo-v2.6-flash", reasoning_effort = "none" }
 max_tokens = 1024
 deadline_seconds = 90
 

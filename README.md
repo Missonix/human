@@ -41,7 +41,25 @@ uv run humanctl chat --config config/sandbox.toml --as 小周
 
 `/time +30m`、`/time +3h`、`/time +2d` 和 `/time 2026-11-30 20:00` 可在沙盒快进。用 `/quit` 或 EOF 退出。排练库的 `humanctl run --config config/rehearsal.toml` 使用真实时钟和真模型。独立的 `humanctl mode normal|paused` 可切换对应环境的模式。
 
-排练库的 `humanctl blind` 需要四个候选模型、`var/` 下的输出目录，以及允许付费的 `--allow-spend`。它生成盲评稿、版本答案和用量统计。
+排练库的 `humanctl blind` 通过 `--models` 接收 2–26 个不同的候选模型，通过 `--out` 指定 `var/` 下的输出目录，并要求显式提供 `--allow-spend`。可用 `--scripts` 指定要跑的脚本 ID，省略时运行全部脚本。模型名和脚本 ID 均以逗号分隔。命令生成盲评稿、版本答案和用量统计。
+
+```sh
+uv run humanctl blind --config config/rehearsal.toml \
+  --models deepseek-v4-pro,kimi-k2.7-code,mimo-v2.6-flash,hy4-flash,deepseek-v4.1-flash,hy4 \
+  --scripts 05-online-order,08-group-slides \
+  --out var/blind/example --allow-spend
+```
+
+`humanctl blind-interactive` 在排练环境运行动态双向盲评。候选模型扮演姜海怡，固定对手模型跟随各版本实际发出的消息开场或回应。时间线记录主动发起、等待未回和晚点复议。`--peer-model` 默认 `deepseek-v4-pro`，省略 `--scripts` 会运行全部动态脚本。`--out` 必须是 `var/blind/` 下的直接子目录。
+
+```sh
+uv run humanctl blind-interactive --config config/rehearsal.toml \
+  --models deepseek-v4-pro,kimi-k2.7-code,mimo-v2.6-flash,hy4-flash,deepseek-v4.1-flash,hy4 \
+  --scripts i01-crush-distant,i04-lover-quarrel \
+  --out var/blind/interactive-example --allow-spend
+```
+
+把 `review.html` 或 `review.md` 交给评委。HTML 支持整段读、按节拍并排和评分导出。`answers.json` 用于解盲，`statistics.json` 分别记录候选和对手的用量，并标记因对手故障中止的版本。
 
 ## 目录
 

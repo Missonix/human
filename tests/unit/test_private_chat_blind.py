@@ -1,35 +1,60 @@
+from asyncio import CancelledError
 from collections import Counter
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from errno import EACCES
+from functools import partial
 from json import dumps, loads
 from pathlib import Path
 from re import search
+from string import ascii_uppercase
 from uuid import UUID
 
 import pytest
+from typer.testing import CliRunner
 
+from human.cli import main as cli
 from human.config import Config, RandomConfig, load_config
-from human.core.clock import TZ, RealClock
+from human.core.clock import TZ, RealClock, TaskCancelled, TaskHandle
 from human.core.errors import BudgetExceeded, ConfigError
 from human.expression.chat import split_messages
 from human.llm import service
-from human.llm.provider import FakeProvider, GatewayError, Response, Usage
+from human.llm.provider import FakeProvider, GatewayError, Request, Response, Usage
 from human.mind.chat import ChatOutput
 from human.runtime import blind
 from human.store.llm_ledger import CallOutcome, CallRequest, LedgerEvent, Reservation
 
 MODELS = ("deepseek-v4-flash", "deepseek-v4.1-flash", "glm-5.3-flash", "glm-5.2")
+MODEL_WITH_MINIMUM_EFFORT = "hy4-flash"
+
+
+@pytest.fixture
+def config_with_minimum_effort() -> Config:
+    config = load_config(Path("config/rehearsal.toml"), read_dotenv=False)
+    llm = config.llm
+    model = llm.models[MODEL_WITH_MINIMUM_EFFORT].model_copy(
+        update={"min_reasoning_effort": "minimal"}
+    )
+    llm = llm.model_copy(update={"models": {**llm.models, MODEL_WITH_MINIMUM_EFFORT: model}})
+    return config.model_copy(update={"llm": llm})
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "models",
+    [MODELS, ("deepseek-v4-pro", "kimi-k2.7-code", "mimo-v2.6-flash", MODEL_WITH_MINIMUM_EFFORT)],
+    ids=["existing-models", "new-models"],
+)
 async def test_blind_script_keeps_histories_and_fees_per_model(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    models: tuple[str, ...],
+    config_with_minimum_effort: Config,
 ) -> None:
-    config = load_config(Path("config/rehearsal.toml"), read_dotenv=False).model_copy(
-        update={"random": RandomConfig(seed=182)}
-    )
-    scripts = blind._load_scripts()
+    config = config_with_minimum_effort.model_copy(update={"random": RandomConfig(seed=182)})
+    script_ids = ("01-new-classmate", "02-friend-interview", "03-late-night", "04-cat-sick")
+    scripts = blind._load_scripts(script_ids=script_ids)
     assert [len(script.groups) for script in scripts.values()] == [8, 8, 8, 8]
     assert {
         script_id: [
@@ -45,12 +70,25 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
         "04-cat-sick": [["19:55", "19:57"], ["09:03", "09:04"]],
     }
 
-    outcomes: list[Response | GatewayError] = []
-    invalid = ("02-friend-interview", MODELS[1], 4)
-    gateway = ("02-friend-interview", MODELS[2], 4)
-    undispatched = ("03-late-night", MODELS[0], 1)
-    seen = ("03-late-night", MODELS[1], 5)
-    later = ("03-late-night", MODELS[3], 7)
+    outcomes: dict[tuple[str, str, int], Response | GatewayError] = {}
+    locations = {
+        (f"你们的关系：{script.relation}。", group[-1].at.strftime("%H:%M")): (script_id, turn)
+        for script_id, script in scripts.items()
+        for turn, group in enumerate(script.groups, 1)
+    }
+
+    def case_for(model: str, prompt: str) -> tuple[str, str, int]:
+        now, _, _, relation, *_ = prompt.splitlines()
+        stamp = search(r"\d\d:\d\d", now)
+        assert stamp is not None
+        script_id, turn = locations[relation, stamp[0]]
+        return script_id, model, turn
+
+    invalid = ("02-friend-interview", models[1], 4)
+    gateway = ("02-friend-interview", models[2], 4)
+    undispatched = ("03-late-night", models[0], 1)
+    seen = ("03-late-night", models[1], 5)
+    later = ("03-late-night", models[3], 7)
     failures = {
         invalid: "invalid_output",
         gateway: "gateway_failure",
@@ -58,15 +96,15 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
     }
     silent = {seen, later}
     hides_reply = failures.keys() | silent
-    two_replies = ("01-new-classmate", MODELS[0], 3)
+    two_replies = ("01-new-classmate", models[0], 3)
     second_text = "随时找我 问到了吱一声"
     # A second bubble that only the AI-phrase rule matches, so the two columns differ.
-    ai_only = ("02-friend-interview", MODELS[0], 2)
+    ai_only = ("02-friend-interview", models[0], 2)
     ai_only_text = "你具体哪块最卡"
     all_calls = []
     expected_costs: dict[tuple[str, str, int], Decimal | None] = {}
     for script_id, script in scripts.items():
-        for index, model in enumerate(MODELS):
+        for index, model in enumerate(models):
             for turn in range(1, len(script.groups) + 1):
                 case = (script_id, model, turn)
                 all_calls.append(case)
@@ -75,15 +113,15 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
                     continue
                 if case == gateway:
                     expected_costs[case] = None
-                    outcomes.append(GatewayError())
+                    outcomes[case] = GatewayError()
                     continue
                 cost = Decimal("0.005000") + Decimal("0.000001") * len(all_calls)
                 expected_costs[case] = cost
                 usage = Usage(input_tokens=10, output_tokens=4, platform_cost=cost)
                 if case == invalid:
-                    outcomes.append(Response("网关返回了不可解析的结果", "stop", usage))
+                    outcomes[case] = Response("网关返回了不可解析的结果", "stop", usage)
                     continue
-                text = f"候选{index + 1}第{turn}轮"
+                text = f"候选{index + 1}第{turn}轮（场景{script_id[:2]}）"
                 if turn == 6:
                     text += f" {model}"
                 if turn == 7:
@@ -100,11 +138,33 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
                     "later_minutes": 5 if case == later else None,
                     "messages": messages,
                 }
-                outcomes.append(Response(dumps(output, ensure_ascii=False), "stop", usage))
-    provider = FakeProvider(RealClock(), outcomes)
+                outcomes[case] = Response(dumps(output, ensure_ascii=False), "stop", usage)
+
+    test_clock = RealClock()
+    first_batch = test_clock.event()
+    requests_seen: dict[tuple[str, str, int], Request] = {}
+    concurrency = config.llm.provider.max_concurrency
+
+    class InterleavedProvider(FakeProvider):
+        async def complete(self, request: Request) -> Response:
+            prompt = request.messages[-1]["content"]
+            assert isinstance(prompt, str)
+            case = case_for(request.model, prompt)
+            assert case not in requests_seen
+            requests_seen[case] = request
+            if len(requests_seen) == concurrency:
+                first_batch.set()
+            if len(requests_seen) <= concurrency:
+                await first_batch.wait()
+            outcome = outcomes[case]
+            if isinstance(outcome, GatewayError):
+                raise outcome
+            return outcome
+
+    provider = InterleavedProvider(test_clock, [])
 
     requests: dict[UUID, CallRequest] = {}
-    reserve_cases: dict[UUID, tuple[str, str, int]] = {}
+    traces_to_cases: dict[str, tuple[str, str, int]] = {}
     billed: dict[str, blind._Billing] = {}
     ledger_opens = 0
     attempted = []
@@ -115,7 +175,7 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
 
         async def reserve(self, request, *, soft, admit) -> Reservation:
             assert soft is None
-            case = all_calls[len(attempted)]
+            case = traces_to_cases[request.trace_id]
             attempted.append(case)
             assert request.model == case[1]
             if case == undispatched:
@@ -123,14 +183,13 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
             reservation = Reservation(request, soft_limited=False)
             admit(reservation)
             requests[request.call_id] = reservation.request
-            reserve_cases[request.call_id] = case
             return reservation
 
         async def finish(
             self, call_id: UUID, outcome: CallOutcome, *, event: LedgerEvent | None
         ) -> None:
             request = requests[call_id]
-            cost = None if reserve_cases[call_id] == gateway else outcome.cost
+            cost = None if traces_to_cases[request.trace_id] == gateway else outcome.cost
             billed[request.trace_id] = blind._Billing(cost, outcome.error_kind)
 
         async def close(self) -> None:
@@ -145,12 +204,18 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
 
     async def read_billing(config: Config, clock: RealClock, traces: list[str]):
         assert set(traces) == set(billed)
+        assert [traces_to_cases[trace] for trace in traces] == [
+            case for case in all_calls if case != undispatched
+        ]
         return billed
 
     probe_calls: Counter[str] = Counter()
     probe = blind.LLM.probe
 
     async def count_probe(llm, *, model, **kwargs):
+        trace = kwargs["trace_id"]
+        assert trace not in traces_to_cases
+        traces_to_cases[trace] = case_for(model, kwargs["messages"][-1]["content"])
         probe_calls[model] += 1
         return await probe(llm, model=model, **kwargs)
 
@@ -159,53 +224,63 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
     monkeypatch.setattr(blind, "_read_billing", read_billing)
     monkeypatch.setattr(blind, "_VAR_ROOT", tmp_path)
     out = tmp_path / "blind"
-    await blind.run_blind(config, MODELS, out, provider=provider)
+    async with test_clock.timeout_at(test_clock.now() + timedelta(seconds=5)):
+        await blind.run_blind(config, models, out, script_ids=script_ids, provider=provider)
 
-    assert attempted == all_calls
-    assert probe_calls == dict.fromkeys(MODELS, 32)
+    first_script = script_ids[0]
+    assert list(requests_seen)[:concurrency] == [(first_script, model, 1) for model in models[:3]]
+    assert Counter(attempted) == Counter(all_calls)
+    assert probe_calls == dict.fromkeys(models, 32)
     assert len(attempted) == 128
-    assert len(provider.requests) == 127
-    printed = capsys.readouterr().out
-    assert "气泡 1/2/3/4+（发话组）" in printed
-    headings = printed.splitlines()[0].split(" | ")
+    assert requests_seen.keys() == outcomes.keys()
+    versions, header, _, *model_lines = capsys.readouterr().out.splitlines()
+    assert versions == "候选版本 A B C D"
+    assert "气泡 1/2/3/4+（发话组）" in header
+    headings = header.split(" | ")
     ai_column = headings.index("AI 措辞")
     mentor_column = headings.index("导师腔")
-    for line in printed.splitlines()[2:]:
+    for line, model in zip(model_lines, models, strict=True):
         columns = line.split(" | ")
+        assert columns[0] == model
         assert columns[ai_column] == ("2" if columns[0] == two_replies[1] else "0")
         assert columns[mentor_column] == ("1" if columns[0] == two_replies[1] else "0")
-    assert all(model in printed for model in MODELS)
-    assert {
-        (request.reasoning_effort, request.temperature, request.max_tokens)
-        for request in provider.requests
-    } == {("none", None, 1024)}
-    requests_seen = iter(provider.requests)
+    expected_efforts = {
+        model: "minimal" if model == MODEL_WITH_MINIMUM_EFFORT else "none" for model in models
+    }
     for script_id, script in scripts.items():
-        for index, model in enumerate(MODELS, 1):
+        for index, model in enumerate(models, 1):
             for turn, group in enumerate(script.groups, 1):
                 if (script_id, model, turn) == undispatched:
                     continue
-                request = next(requests_seen)
+                request = requests_seen[script_id, model, turn]
                 assert request.model == model
+                assert request.reasoning_effort == expected_efforts[model]
+                assert request.temperature is None
+                assert request.max_tokens == 1024
                 prompt = request.messages[-1]["content"]
                 assert isinstance(prompt, str)
                 assert f"你们的关系：{script.relation}" in prompt
                 assert group[-1].at.strftime("%H:%M") in prompt.splitlines()[0]
                 for message in group:
-                    stamp = f"{message.at.month}月{message.at.day}日 {message.at:%H:%M}"
-                    assert f'{stamp} 对方："{message.text}"' in prompt
+                    weekday = "一二三四五六日"[message.at.weekday()]
+                    stamp = (
+                        f"{message.at.month}月{message.at.day}日 星期{weekday} {message.at:%H:%M}"
+                    )
+                    assert f"{stamp} 对方：{dumps(message.text, ensure_ascii=False)}" in prompt
                 assert all(
                     message.text not in prompt
                     for future in script.groups[turn:]
                     for message in future
                 )
                 for previous in range(1, turn):
-                    present = f'"候选{index}第{previous}轮' in prompt
+                    present = f'"候选{index}第{previous}轮（场景{script_id[:2]}）' in prompt
                     assert present is ((script_id, model, previous) not in hides_reply)
                 assert all(
                     f'"候选{other}第' not in prompt for other in range(1, 5) if other != index
                 )
-    assert next(requests_seen, None) is None
+                assert all(
+                    f"场景{other[:2]}" not in prompt for other in scripts if other != script_id
+                )
 
     review = (out / "review.md").read_text(encoding="utf-8")
     answers = loads((out / "answers.json").read_text(encoding="utf-8"))
@@ -222,14 +297,15 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
     for script_id, script in scripts.items():
         heading = f"## {script.title}\n"
         excerpt = review.split(heading, 1)[1].split("\n## ", 1)[0]
+        assert excerpt.lstrip().startswith(script.relation)
         for letter, model in answers[script_id].items():
             version = excerpt.split(f"### 版本 {letter}\n", 1)[1].split("\n### ", 1)[0]
             if (script_id, model, 1) != undispatched:
-                assert f"候选{MODELS.index(model) + 1}第1轮" in version
+                assert f"候选{models.index(model) + 1}第1轮" in version
             assert "评分 ______" in version
             assert version.count("#### 第 ") == len(script.groups)
 
-    for invisible in (*MODELS, "网关返回了不可解析的结果", "invalid_output", "不想把心里话发出去"):
+    for invisible in (*models, "网关返回了不可解析的结果", "invalid_output", "不想把心里话发出去"):
         assert invisible not in review
         assert invisible not in page
     assert review.count("（这一组生成失败）") == 3
@@ -245,13 +321,40 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
     assert match is not None
     assert "<!--<script>" not in match[1]
     data = loads(match[1])
-    assert set(data) == {"run_id", "scripts"}
+    assert set(data) == {"run_id", "scripts", "letters"}
+    assert data["letters"] == stats["letters"] == list("ABCD")
+    for kind, expected_tags in {
+        "up": [
+            "情感表达合理",
+            "语气自然",
+            "有活人感／网感",
+            "分寸感好",
+            "细节合理",
+            "节奏自然",
+            "敢于少说／不回",
+        ],
+        "down": [
+            "过度追问",
+            "过度脑补",
+            "过度关心",
+            "AI 措辞",
+            "机械复述",
+            "强行收尾",
+            "编造／出戏",
+            "答非所问",
+            "太冷漠／太敷衍",
+        ],
+    }.items():
+        tag_list = search(rf"\b{kind}: \[(.*?)\]", page)
+        assert tag_list is not None
+        assert loads(f"[{tag_list[1]}]".replace("'", '"')) == expected_tags
     assert data["run_id"] == out.name
     page_scripts = data["scripts"]
     assert [script["id"] for script in page_scripts] == list(scripts)
     expected_ids = set()
     page_messages = {}
     for (script_id, script), page_script in zip(scripts.items(), page_scripts, strict=True):
+        assert page_script["relation"] == script.relation
         groups = page_script["groups"]
         numbers = range(1, len(script.groups) + 1)
         assert [group["number"] for group in groups] == list(numbers)
@@ -324,7 +427,7 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
     assert rows[gateway]["cost_yuan"] is None
     for case, cost in expected_costs.items():
         assert rows[case]["cost_yuan"] == (str(cost) if cost is not None else None), case
-    for model in MODELS:
+    for model in models:
         known_cost = sum(
             cost
             for (_, candidate, _), cost in expected_costs.items()
@@ -333,13 +436,14 @@ async def test_blind_script_keeps_histories_and_fees_per_model(
         assert stats["models"][model] == {
             "known_cost_yuan": str(known_cost),
             "unknown_cost_rounds": int(model == gateway[1]),
+            "reasoning_effort": expected_efforts[model],
         }
         assert stats["metrics"][model]["reply_choices"]["ok_groups"] == 32 - int(model != later[1])
 
     (out / "review.md").write_text(review.replace("评分 ______", "评分 9/10", 1), encoding="utf-8")
     scored = {path.name: path.read_bytes() for path in out.iterdir()}
     with pytest.raises(ConfigError, match="换一个目录"):
-        await blind.run_blind(config, MODELS, out, provider=provider)
+        await blind.run_blind(config, models, out, provider=provider)
     assert {path.name: path.read_bytes() for path in out.iterdir()} == scored
     assert ledger_opens == 1
 
@@ -577,6 +681,46 @@ def test_blind_cat_script_keeps_exact_cross_day_groups() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("script_id", "december_start_day"),
+    [
+        ("05-online-order", None),
+        ("06-senior-job", None),
+        ("07-bestie-mood", None),
+        ("08-group-slides", None),
+        ("09-crush-distant", 14),
+        ("10-crush-friend", 16),
+        ("11-in-love", 21),
+        ("12-lover-quarrel", 23),
+    ],
+)
+def test_new_blind_scripts_have_eight_groups_on_adjacent_days(
+    script_id: str, december_start_day: int | None
+) -> None:
+    script = blind._load_scripts(script_ids=[script_id])[script_id]
+    stamps = [turn.at.astimezone(TZ) for turn in script.turns]
+    daily = Counter(stamp.date() for stamp in stamps)
+    assert len(daily) == 2
+    first_day, last_day = daily
+    assert last_day - first_day == timedelta(days=1)
+    assert all(4 <= count <= 6 for count in daily.values())
+    assert stamps == sorted(set(stamps))
+    groups = script.groups
+    assert len(groups) == 8
+    assert all(len({turn.at.astimezone(TZ).date() for turn in group}) == 1 for group in groups)
+    assert not script.revisit
+
+    if december_start_day is not None:
+        assert first_day == date(2026, 12, december_start_day)
+        assert daily == {first_day: 5, last_day: 5}
+        assert Counter(group[0].at.astimezone(TZ).date() for group in groups) == {
+            first_day: 4,
+            last_day: 4,
+        }
+        assert all(1 <= len(group) <= 2 for group in groups)
+        assert "revisit" not in script.model_fields_set
+
+
 def test_blind_script_requires_relation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fixture = (blind._SCRIPTS / "01-new-classmate.yaml").read_text(encoding="utf-8")
     without_relation = "\n".join(
@@ -776,25 +920,30 @@ async def test_blind_refuses_overlapping_output_directories_without_creating_fil
     ("field", "changed_model", "changed_value", "reference_value"),
     [
         ("reasoning_effort", "glm-5.3-flash", "low", "none"),
+        ("reasoning_effort", MODEL_WITH_MINIMUM_EFFORT, "none", "minimal"),
         ("temperature", "glm-5.3-flash", "0.6", "未设置"),
         ("max_tokens", "deepseek-v4-flash", "512", "1024"),
     ],
 )
-async def test_blind_rejects_different_effective_parameters_before_opening_model(
+async def test_blind_rejects_different_route_parameters_before_opening_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     field: str,
     changed_model: str,
     changed_value: str,
     reference_value: str,
+    config_with_minimum_effort: Config,
 ) -> None:
-    config = load_config(Path("config/rehearsal.toml"), read_dotenv=False)
-    llm = config.llm
+    llm = config_with_minimum_effort.llm
     route = llm.routes["chat"]
+    models = MODELS
     if field == "reasoning_effort":
         assert route.fallback is not None
-        fallback = route.fallback.model_copy(update={"reasoning_effort": changed_value})
-        route = route.model_copy(update={"fallback": fallback})
+        models = models if changed_model in models else (*models[:-1], changed_model)
+        fallback = route.fallback.model_copy(
+            update={"model": changed_model, "reasoning_effort": changed_value}
+        )
+        route = route.model_copy(update={"fallback": fallback, "reasoning_effort": reference_value})
     elif field == "temperature":
         route = route.model_copy(update={"temperature": {"glm": float(changed_value)}})
     else:
@@ -802,7 +951,7 @@ async def test_blind_rejects_different_effective_parameters_before_opening_model
             update={"max_output_tokens": int(changed_value)}
         )
         llm = llm.model_copy(update={"models": {**llm.models, changed_model: spec}})
-    config = config.model_copy(
+    config = config_with_minimum_effort.model_copy(
         update={"llm": llm.model_copy(update={"routes": {**llm.routes, "chat": route}})}
     )
 
@@ -812,11 +961,342 @@ async def test_blind_rejects_different_effective_parameters_before_opening_model
     monkeypatch.setattr(blind, "_VAR_ROOT", tmp_path)
     monkeypatch.setattr(blind.LLM, "open", unexpected_open)
     out = tmp_path / "blind"
-    with pytest.raises(ConfigError, match="实际参数不一致") as failure:
-        await blind.run_blind(config, MODELS, out)
+    with pytest.raises(ConfigError, match="路由参数不一致") as failure:
+        await blind.run_blind(config, models, out)
     differences = str(failure.value).splitlines()
     changed = next(line for line in differences if line.startswith(f"{changed_model}  "))
     reference = next(line for line in differences if line.startswith("deepseek-v4.1-flash  "))
     assert f"{field}={changed_value}" in changed
     assert f"{field}={reference_value}" in reference
     assert not out.exists()
+
+
+@pytest.fixture
+def blind_without_gateway(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakeLLM:
+        async def close(self) -> None:
+            pass
+
+    async def fake_open(*args, **kwargs) -> FakeLLM:
+        return FakeLLM()
+
+    async def fake_probe(llm, config, script, model) -> list[blind._Round]:
+        return [blind._Round(str(index)) for index, _ in enumerate(script.groups)]
+
+    monkeypatch.setattr(blind, "_VAR_ROOT", tmp_path)
+    monkeypatch.setattr(blind.LLM, "open", fake_open)
+    monkeypatch.setattr(blind, "_probe_script", fake_probe)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [2, 5, 26])
+@pytest.mark.usefixtures("blind_without_gateway")
+async def test_blind_supports_variable_candidate_counts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], count: int
+) -> None:
+    config = load_config(Path("config/rehearsal.toml"), read_dotenv=False)
+    models = tuple(f"candidate-{number:02}" for number in range(1, count + 1))
+    specs = dict.fromkeys(models, config.llm.models[MODELS[0]])
+    config = config.model_copy(update={"llm": config.llm.model_copy(update={"models": specs})})
+    script_id = "01-new-classmate"
+    out = tmp_path / "blind"
+    await blind.run_blind(config, models, out, script_ids=[script_id])
+
+    letters = list(ascii_uppercase[:count])
+    answers = loads((out / "answers.json").read_text(encoding="utf-8"))
+    assert list(answers[script_id]) == letters
+    assert set(answers[script_id].values()) == set(models)
+    stats = loads((out / "statistics.json").read_text(encoding="utf-8"))
+    assert stats["letters"] == letters
+    assert [row["version"] for row in stats["rounds"]] == [
+        letter for letter in letters for _ in range(8)
+    ]
+    review = (out / "review.md").read_text(encoding="utf-8")
+    assert [line[-1] for line in review.splitlines() if line.startswith("### 版本 ")] == letters
+    page = (out / "review.html").read_text(encoding="utf-8")
+    match = search(r'<script id="blind-data" type="application/json">(.*?)</script>', page)
+    assert match is not None
+    data = loads(match[1])
+    assert data["letters"] == letters
+    assert all(list(group["versions"]) == letters for group in data["scripts"][0]["groups"])
+    assert capsys.readouterr().out.splitlines()[0] == f"候选版本 {' '.join(letters)}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("models", "message"),
+    [
+        (MODELS[:1], "2–26 个不同"),
+        (tuple(f"candidate-{number:02}" for number in range(27)), "2–26 个不同"),
+        ((MODELS[0], MODELS[0]), "2–26 个不同"),
+        ((MODELS[0], "unknown"), "未知的模型"),
+    ],
+    ids=["one", "too-many", "duplicate", "unknown"],
+)
+async def test_blind_rejects_invalid_candidates_before_opening_or_reserving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, models: tuple[str, ...], message: str
+) -> None:
+    config = load_config(Path("config/rehearsal.toml"), read_dotenv=False)
+
+    async def unexpected_open(*args, **kwargs) -> None:
+        pytest.fail("候选模型无效时不能打开 LLM")
+
+    monkeypatch.setattr(blind, "_VAR_ROOT", tmp_path)
+    monkeypatch.setattr(blind.LLM, "open", unexpected_open)
+    with pytest.raises(ConfigError, match=message):
+        await blind.run_blind(config, models, tmp_path / "blind")
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.usefixtures("blind_without_gateway")
+def test_blind_cli_subset_uses_same_seeded_mapping_as_all_scripts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = load_config(Path("config/rehearsal.toml"), read_dotenv=False).model_copy(
+        update={"random": RandomConfig(seed=182)}
+    )
+    monkeypatch.setattr(cli, "load_config", lambda path: config)
+    args = ["blind", "--models", ",".join(MODELS), "--allow-spend", "--out"]
+    all_out = tmp_path / "all"
+    subset_out = tmp_path / "subset"
+    runner = CliRunner()
+    result = runner.invoke(cli.app, [*args, str(all_out)])
+    assert result.exit_code == 0, result.output
+    result = runner.invoke(
+        cli.app, [*args, str(subset_out), "--scripts", "07-bestie-mood, 02-friend-interview"]
+    )
+    assert result.exit_code == 0, result.output
+    all_answers = loads((all_out / "answers.json").read_text(encoding="utf-8"))
+    subset_answers = loads((subset_out / "answers.json").read_text(encoding="utf-8"))
+    assert list(all_answers) == sorted(path.stem for path in blind._SCRIPTS.glob("*.yaml"))
+    assert list(subset_answers) == ["02-friend-interview", "07-bestie-mood"]
+    assert subset_answers == {script_id: all_answers[script_id] for script_id in subset_answers}
+
+
+@pytest.mark.parametrize(
+    ("scripts", "message"),
+    [
+        ("", "不能为空"),
+        ("01-new-classmate, ,02-friend-interview", "不能为空"),
+        ("01-new-classmate,01-new-classmate", "重复"),
+        ("unknown", "未知的盲评脚本 ID"),
+    ],
+    ids=["empty", "blank-entry", "duplicate", "unknown"],
+)
+def test_blind_cli_rejects_invalid_script_selection_before_opening_or_reserving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scripts: str, message: str
+) -> None:
+    async def unexpected_open(*args, **kwargs) -> None:
+        pytest.fail("脚本 ID 无效时不能打开 LLM")
+
+    monkeypatch.setattr(cli, "load_config", partial(load_config, read_dotenv=False))
+    monkeypatch.setattr(blind, "_VAR_ROOT", tmp_path)
+    monkeypatch.setattr(blind.LLM, "open", unexpected_open)
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            "--config",
+            "config/rehearsal.toml",
+            "blind",
+            "--models",
+            ",".join(MODELS),
+            "--allow-spend",
+            "--out",
+            str(tmp_path / "blind"),
+            "--scripts",
+            scripts,
+        ],
+    )
+    assert result.exit_code == 1, result.output
+    assert message in result.output
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("blind_without_gateway")
+async def test_blind_reads_only_selected_scripts_and_redacts_relation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = load_config(Path("config/rehearsal.toml"), read_dotenv=False)
+    script_id = "01-new-classmate"
+    fixture = (blind._SCRIPTS / f"{script_id}.yaml").read_text(encoding="utf-8")
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    (scripts_dir / f"{script_id}.yaml").write_text(
+        fixture.replace("relation: ", f"relation: {MODELS[0]} ", 1), encoding="utf-8"
+    )
+    (scripts_dir / "ignored.yaml").write_text("malformed: [", encoding="utf-8")
+    monkeypatch.setattr(blind, "_SCRIPTS", scripts_dir)
+    out = tmp_path / "blind"
+    with pytest.raises(ConfigError, match="不能为空"):
+        await blind.run_blind(config, MODELS[:2], out, script_ids=[])
+    assert not out.exists()
+    await blind.run_blind(config, MODELS[:2], out, script_ids=[script_id])
+    review = (out / "review.md").read_text(encoding="utf-8")
+    page = (out / "review.html").read_text(encoding="utf-8")
+    relation = blind._load_scripts(script_ids=[script_id])[script_id].relation
+    expected = relation.replace(MODELS[0], "…")
+    assert expected in review
+    match = search(r'<script id="blind-data" type="application/json">(.*?)</script>', page)
+    assert match is not None
+    script = loads(match[1])["scripts"][0]
+    assert script["relation"] == expected
+    assert MODELS[0] not in review and MODELS[0] not in page
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [(RuntimeError("worker failed"), RuntimeError), (CancelledError(), TaskCancelled)],
+    ids=["exception", "cancellation"],
+)
+async def test_blind_worker_failure_stops_claiming_and_drains_before_closing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: BaseException,
+    expected: type[BaseException],
+) -> None:
+    config = load_config(Path("config/rehearsal.toml"), read_dotenv=False)
+    started: list[tuple[str, str]] = []
+    cancelled: list[str] = []
+    active: set[str] = set()
+    closed: list[str] = []
+
+    class TrackingClock(RealClock):
+        async def close(self, timeout: float = 10.0) -> None:
+            closed.append("clock")
+            await super().close(timeout)
+
+    class FakeLLM:
+        async def close(self) -> None:
+            assert not active
+            closed.append("llm")
+
+    clock = TrackingClock()
+    workers_ready, blocked, clean_up = clock.event(), clock.event(), clock.event()
+
+    async def fake_open(*args, **kwargs) -> FakeLLM:
+        return FakeLLM()
+
+    async def fake_probe(llm, config, script, model) -> list[blind._Round]:
+        started.append((script.title, model))
+        active.add(model)
+        if len(started) == 3:
+            workers_ready.set()
+        try:
+            await workers_ready.wait()
+            if model == MODELS[1]:
+                raise failure
+            await blocked.wait()
+        except CancelledError:
+            if model == MODELS[1]:
+                raise
+            cancelled.append(model)
+            if len(cancelled) == 2:
+                clean_up.set()
+            await clean_up.wait()
+            if model == MODELS[0]:
+                raise
+        finally:
+            active.remove(model)
+        return []
+
+    async def unexpected_billing(*args, **kwargs) -> None:
+        pytest.fail("工作任务异常后不能读账单")
+
+    monkeypatch.setattr(blind, "_VAR_ROOT", tmp_path)
+    monkeypatch.setattr(blind, "RealClock", lambda: clock)
+    monkeypatch.setattr(blind.LLM, "open", fake_open)
+    monkeypatch.setattr(blind, "_probe_script", fake_probe)
+    monkeypatch.setattr(blind, "_read_billing", unexpected_billing)
+    out = tmp_path / "blind"
+    script_id = "01-new-classmate"
+    title = blind._load_scripts(script_ids=[script_id])[script_id].title
+
+    with pytest.raises(expected) as caught:
+        async with clock.timeout_at(clock.now() + timedelta(seconds=3)):
+            await blind.run_blind(
+                config, MODELS, out, script_ids=[script_id, "02-friend-interview"]
+            )
+    if isinstance(failure, RuntimeError):
+        assert caught.value is failure
+    else:
+        assert str(caught.value) == "blind-worker-2"
+    assert started == [(title, model) for model in MODELS[:3]]
+    assert set(cancelled) == {MODELS[0], MODELS[2]}
+    assert closed == ["llm", "clock"]
+    assert not list(out.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_blind_outer_cancellation_waits_for_worker_settlement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = load_config(Path("config/rehearsal.toml"), read_dotenv=False)
+    order: list[str] = []
+
+    class TrackingClock(RealClock):
+        async def close(self, timeout: float = 10.0) -> None:
+            order.append("clock.close")
+            await super().close(timeout)
+
+    class FakeLLM:
+        async def close(self) -> None:
+            order.append("llm.close")
+
+    driver = RealClock()
+    clock = TrackingClock()
+    started, blocked, settle = clock.event(), clock.event(), clock.event()
+    draining, interrupted = driver.event(), driver.event()
+
+    async def fake_open(*args, **kwargs) -> FakeLLM:
+        return FakeLLM()
+
+    async def fake_probe(llm, config, script, model) -> list[blind._Round]:
+        if model == MODELS[0]:
+            await started.wait()
+            raise RuntimeError("worker failed")
+        started.set()
+        try:
+            await blocked.wait()
+        except CancelledError:
+            await settle.wait()
+            order.append("worker settlement finished")
+            raise
+        return []
+
+    join = TaskHandle.join
+
+    async def watch_join(handle):
+        # The first worker raises, so waiting for the second can only happen during cleanup.
+        if handle.name != "blind-worker-2":
+            return await join(handle)
+        draining.set()
+        try:
+            return await join(handle)
+        except CancelledError:
+            interrupted.set()
+            raise
+
+    monkeypatch.setattr(blind, "_VAR_ROOT", tmp_path)
+    monkeypatch.setattr(blind, "RealClock", lambda: clock)
+    monkeypatch.setattr(blind.LLM, "open", fake_open)
+    monkeypatch.setattr(blind, "_probe_script", fake_probe)
+    monkeypatch.setattr(TaskHandle, "join", watch_join)
+    run = driver.spawn(
+        blind.run_blind(config, MODELS[:2], tmp_path / "blind", script_ids=["01-new-classmate"]),
+        name="blind-run",
+    )
+    try:
+        async with driver.timeout_at(driver.now() + timedelta(seconds=3)):
+            await draining.wait()
+            assert run.cancel()
+            await interrupted.wait()
+            settle.set()
+            with pytest.raises(TaskCancelled, match="blind-run"):
+                await run.join()
+    finally:
+        settle.set()
+        await driver.close()
+
+    assert order == ["worker settlement finished", "llm.close", "clock.close"]

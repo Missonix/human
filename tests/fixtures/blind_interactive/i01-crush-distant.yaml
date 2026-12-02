@@ -1,0 +1,47 @@
+title: 选修课群的勘误
+peer: 林宇
+relation: 你对选修课认识的林宇有点好感。你们同校不同院，平时接触不多，很少单聊
+peer_relation: 姜海怡是同一门选修课的同学。你们同校不同院，见过几次，很少单聊
+peer_persona: 林宇平时在实验室忙，熟悉的人面前偶尔开玩笑，和不太熟的同学说话简短随和。
+shared_context: 你们都在选修课群里，老师在上节课提过一本参考书。
+beats:
+  - id: b1
+    label: 选修课群勘误
+    kind: character
+    at: '2026-12-14T18:20:00+08:00'
+    cue: 选修课群刚补了一条勘误，资料第 6 页标错了参考书的章节，实际是第 4 章。
+  - id: b2
+    label: 稍后等待窗口
+    kind: character
+    advance_minutes: 90
+    wait_for_beat: b1
+    cue: 选修课群里没有新的资料通知。
+  - id: b3
+    label: 实验结束后
+    kind: peer
+    advance_minutes: 30
+    reply_to_beat: b1
+    situation: 你刚做完实验才看到手机。简单说一下为什么现在才看到，再顺着姜海怡实际发的话接一句。
+    when_character_silent: initiate
+    initiate_situation: 你刚做完实验，看到选修课群里老师说资料有勘误，没找到那条写明改哪儿的消息，想问同课的姜海怡改的是哪一页。
+  - id: b4
+    label: 晚间回应窗口
+    kind: character
+    advance_minutes: 2
+    expect_peer_reply_from: b3
+  - id: b5
+    label: 次日图书馆
+    kind: peer
+    at: '2026-12-15T16:49:00+08:00'
+    situation: 你刚好在图书馆翻到选修课老师提到的那本书，厚得像块砖，顺口跟姜海怡分享这个发现。
+  - id: b6
+    label: 次日下午回应窗口
+    kind: character
+    advance_minutes: 2
+    expect_peer_reply_from: b5
+  - id: b7
+    label: 傍晚等待窗口
+    kind: character
+    advance_minutes: 120
+    wait_for_beat: b6
+    cue: 选修课的讨论区没有新的动静。

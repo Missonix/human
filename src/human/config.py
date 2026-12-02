@@ -74,7 +74,9 @@ class ChannelsConfig(_ConfigModel):
     qq: QQConfig = Field(default_factory=QQConfig)
 
 
-type Vendor = Literal["deepseek", "glm"]
+type Vendor = Literal[
+    "deepseek", "glm", "minimax", "hunyuan", "anthropic", "openai", "moonshot", "xiaomi"
+]
 type Cost = Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
 type PositiveSeconds = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 type NonnegativeSeconds = Annotated[float, Field(ge=0, allow_inf_nan=False)]
@@ -182,6 +184,19 @@ class ModelConfig(_ConfigModel):
     output_per_mtok: Cost
     max_output_tokens: int = Field(ge=1)
     supports_images: bool
+    min_reasoning_effort: Literal["none", "minimal", "low"] | None = None
+
+    def effective_reasoning_effort(self, requested: str) -> str:
+        minimum = self.min_reasoning_effort
+        levels = ("none", "minimal", "low", "medium", "high")
+        if (
+            minimum is not None
+            and minimum in levels
+            and requested in levels
+            and levels.index(requested) < levels.index(minimum)
+        ):
+            return minimum
+        return requested
 
 
 class ModelChoice(_ConfigModel):
@@ -200,10 +215,27 @@ class RouteConfig(ModelChoice):
 
     def model_post_init(self, __context: object) -> None:
         _validate_budget_pair(self.daily_soft, self.daily_hard)
-        maximum: dict[Vendor, int] = {"deepseek": 2, "glm": 1}
+        maximum: dict[Vendor, int] = {
+            "deepseek": 2,
+            "glm": 1,
+            "minimax": 1,
+            "hunyuan": 2,
+            "anthropic": 1,
+            "openai": 2,
+            "moonshot": 1,
+            "xiaomi": 2,
+        }
         for vendor, temperature in self.temperature.items():
             if not 0 <= temperature <= maximum[vendor]:
-                raise ConfigError("LLM 路由 temperature 必须在 DeepSeek 0–2、GLM 0–1 范围内。")
+                raise ConfigError(
+                    f"LLM 路由的 {vendor} temperature 必须在 0–{maximum[vendor]} 范围内。"
+                )
+
+    def requested_reasoning_effort(self, model_override: str | None) -> str:
+        """Use the fallback effort when the fallback model is selected explicitly."""
+        if self.fallback is not None and model_override == self.fallback.model:
+            return self.fallback.reasoning_effort
+        return self.reasoning_effort
 
 
 class LLMConfig(_ConfigModel):

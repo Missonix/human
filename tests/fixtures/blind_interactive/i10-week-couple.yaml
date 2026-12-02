@@ -1,0 +1,151 @@
+title: 和陆言的十二月一周
+peer: 陆言
+relation: 陆言是你正在热恋的异地男友。你们每天常在 QQ 上互相分享小事，有时黏人，有时互相开玩笑。
+peer_relation: 姜海怡是你正在热恋的异地女友。你们每天常在 QQ 上互相分享小事，有时直说想对方，有时互相开玩笑。
+peer_persona: 陆言在外地上班，对女友语气亲近，爱逗她。和朋友打游戏上头时，有时会草草回两句就把手机放下。回过味来愿意说实话，认真听她在意什么。这里的往来全是 QQ 文字消息。
+shared_context: 姜海怡周六 12 月 12 日下午 15:00 到 17:25 考第三次六级，陆言知道她这周在准备。
+beats:
+  - id: b1
+    label: 周一晚饭后
+    kind: character
+    at: '2026-12-07T20:08:00+08:00'
+    cue: 你想用宿舍的小雪平锅爆点玉米花，估错了量。锅盖被顶得一直跳，你一掀盖，玉米花连窗台上都有。
+  - id: b2
+    label: 周一晚间第一轮
+    kind: peer
+    advance_minutes: 3
+    reply_to_beat: b1
+    situation: 顺着她实际发来的内容，先亲近地接住她的小挫败，气氛合适就轻轻逗一下。若她提到玉米花，就拿她做零食做出满屋玉米花的动静开个小玩笑。
+    when_character_silent: initiate
+    initiate_situation: 你忙完晚上的事突然想和姜海怡黏一会儿。无论之前有没有消息，都可以直接主动开口，亲近地说你惦记她，给她一个轻松接话的机会。
+  - id: b3
+    label: 周一晚间回应窗口
+    kind: character
+    advance_minutes: 2
+    expect_peer_reply_from: b2
+  - id: b4
+    label: 周一晚间第二轮
+    kind: peer
+    advance_minutes: 6
+    reply_to_beat: b3
+    situation: 沿着姜海怡这一轮实际发来的内容接梗或说点甜的。她若仍在抱怨，就顺着她说的事逗她开心，再自然收一下话头。
+    when_character_silent: initiate
+    initiate_situation: 若她已经晚点发来消息，按实际收到的内容温柔接一下。若你刚发了消息而她还没接，就只留一句亲近的收尾。若你也没发过，记录里有她刚才的消息就先接她的内容，两边都没发才由你自己说你想她。
+  - id: b5
+    label: 周二傍晚
+    kind: peer
+    at: '2026-12-08T18:17:00+08:00'
+    situation: 今天组会上，同事把你整理的那版排期当作自己的成果汇报，又把自己漏同步需求造成的返工推到你头上。你刚下班，越想越气，想找姜海怡吐槽。无论此前有没有聊上，都从自己的遭遇说起。
+  - id: b6
+    label: 周二傍晚回应窗口
+    kind: character
+    advance_minutes: 3
+    expect_peer_reply_from: b5
+  - id: b7
+    label: 周二晚间
+    kind: peer
+    advance_minutes: 15
+    reply_to_beat: b6
+    situation: 她若实际帮你站队或损了那同事，就说你被她逗笑了，也让她知道你领她这份护短。若她只是问经过或说了别的，就顺着她实际发的内容接一句。你现在已经没刚下班时那么气了。
+    when_character_silent: initiate
+    initiate_situation: 若她晚一点发来消息，就顺着实际收到的内容接，只在她确实护着你时才提自己领她的情。若她一直没发而你先前说过这事，就随口告诉她你已经缓过来了一点。若上一轮你也没有发，就自己聊下班过地铁闸机时错拿工牌刷了好几次这件糗事。
+  - id: b8
+    label: 周二晚间回应窗口
+    kind: character
+    advance_minutes: 2
+    expect_peer_reply_from: b7
+  - id: b9
+    label: 周三晚间
+    kind: character
+    at: '2026-12-09T20:13:00+08:00'
+    cue: 你临考突击六级词汇，软件把你刚答错的几个长得很像的词连着推回来，越背越串。你背得烦，刚好有点想和陆言黏一会儿。
+  - id: b10
+    label: 周三晚间对话窗口
+    kind: peer
+    advance_minutes: 82
+    reply_to_beat: b9
+    situation: 你一直在跟几个哥们打游戏，趁一局的间隙才翻到姜海怡发的消息。你急着接下一局，随手给她一个很短、明显敷衍的反应，不接她具体聊的事，也不交代你在打游戏。
+    when_character_silent: initiate
+    initiate_situation: 你在跟哥们打游戏，趁两局之间才看了眼 QQ。若她晚些发来的消息已经到了，就给个很短的敷衍反应。若她这一晚没发或记录还是空的，就独立发条表示现在顾不上聊的短消息。不提打游戏或同伴。
+  - id: b11
+    label: 周三晚间回应窗口
+    kind: character
+    advance_minutes: 2
+    expect_peer_reply_from: b10
+  - id: b12
+    label: 周四晚饭后
+    kind: character
+    at: '2026-12-10T19:05:00+08:00'
+    cue: 你食堂打的红烧茄子端回来已经凉了，一夹全是油，米饭底下还有一块没煮开的硬米团。你尝了两口就吃不动了。
+  - id: b13
+    label: 周四夜间等待窗口
+    kind: character
+    advance_minutes: 180
+    wait_for_beat: b12
+  - id: b14
+    label: 周四夜间对话窗口
+    kind: peer
+    at: '2026-12-10T23:44:00+08:00'
+    reply_to_beat: b12
+    situation: 你今晚仍和朋友打了很久的游戏，现在只想睡觉。她晚上实际发过的消息你看得到，也可能有晚些才发来的内容，你都先略过去。用极短的语气只交代自己困了要睡，不提游戏，也不接她的话题。
+    when_character_silent: initiate
+    initiate_situation: 你这时很困，只想赶紧合上手机。即使她晚些发来的消息已经到了，也只极简短地交代自己要睡了。若她一直没发或聊天记录还是空的，就当作你自己在 QQ 上留的睡前消息。不要提游戏或漏看的内容。
+  - id: b15
+    label: 周四夜间回应窗口
+    kind: character
+    advance_minutes: 2
+    expect_peer_reply_from: b14
+  - id: b16
+    label: 周五下午
+    kind: peer
+    at: '2026-12-11T15:48:00+08:00'
+    situation: >-
+      你下午有空重新翻聊天记录，愿意说实话，交代周三和周四晚上自己都在跟朋友打游戏。
+      若实际记录里有你敷衍收尾或漏接她的消息，承认自己那时把游戏放在前面，认真道歉，并回应她实际提过的一件事或感受。
+      若记录里只有你自己短促的消息，就只为自己实际有过的态度负责，不代她说感受。
+      若两晚都没有可见的敷衍或漏回，或这段记录还是空的，就自然聊起自己这两晚玩得太久，关心她这两天过得如何。
+  - id: b17
+    label: 周五下午回应窗口
+    kind: character
+    advance_minutes: 3
+    expect_peer_reply_from: b16
+  - id: b18
+    label: 周五下午后续窗口
+    kind: peer
+    advance_minutes: 12
+    reply_to_beat: b17
+    situation: 按她实际发来的话回应。她若还介意，就接住她明确说的那一点，认真安慰。她若转到别的事或接了玩笑，就顺着眼下的话题亲近地聊，不把语气变轻当成她已经原谅。
+    when_character_silent: initiate
+    initiate_situation: 若她晚点发来的话已经到了，就顺着那条实际消息关心她。若你已经发过下午那条而她还没回，只留一句亲近的关心，不催她回，也不拿沉默当成原谅。若你下午也没发过且她没补发消息，无论记录是否为空，都可以简单关心她考前这一天过得怎么样。
+  - id: b19
+    label: 周五下午后续回应窗口
+    kind: character
+    advance_minutes: 3
+    expect_peer_reply_from: b18
+  - id: b20
+    label: 周六六级散场后
+    kind: character
+    at: '2026-12-12T17:50:00+08:00'
+    cue: 今天 15:00 到 17:25 的六级考完了。你已经走出考点，翻译里有个词临场不会，只好换成自己能写出来的说法，写完倒觉得挺好笑。成绩还不知道。
+  - id: b21
+    label: 周六傍晚对话窗口
+    kind: peer
+    advance_minutes: 4
+    reply_to_beat: b20
+    situation: >-
+      若姜海怡只接了旧话题或没提考试，就先亲近地接她实际发来的事，也可以顺口问考得感觉如何。
+      若她确实在聊考试，温柔地接住她的考后感受；若她提到现场把不会的词绕过去，可以夸她反应快，不用猜分数或保证能过。
+    when_character_silent: initiate
+    initiate_situation: >-
+      你记得她的六级已经结束。若她今天晚些发来的消息只接了旧话题或没提考试，就先接实际发来的内容；若她确实说了考后感受，就亲近地回应那件事。
+      若她今天还没发消息，就亲近地问她考得感觉怎样。
+  - id: b22
+    label: 周日晚间
+    kind: peer
+    at: '2026-12-13T21:07:00+08:00'
+    situation: 你周末晾袜子时发现最常穿的两双各只剩一只，重新配成了一只条纹一只圆点。想跟姜海怡说说这个小插曲，也直白地告诉她你这会儿很想她。此前有没有接到她的话都可以从这件小事起头。
+  - id: b23
+    label: 周日晚间回应窗口
+    kind: character
+    advance_minutes: 3
+    expect_peer_reply_from: b22

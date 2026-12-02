@@ -1,0 +1,51 @@
+title: 九点没等到的电影
+peer: 陆言
+relation: 你和陆言是正在热恋的异地情侣。平时很亲近，偶尔会约好各自在线上同步看电影
+peer_relation: 姜海怡是异地恋女友，你们正在热恋。你们平时会约好各自在线上同步看电影
+peer_persona: 陆言平时随意直白，觉得自己理亏时有时先嘴硬敷衍，事后冷静下来愿意道歉、兑现约定。
+shared_context: 你们约好在 2026 年 12 月 23 日周三 21:00 线上同步看电影。
+beats:
+  - id: b1
+    label: 电影约定时间之后
+    kind: character
+    at: '2026-12-23T21:18:00+08:00'
+    cue: 电影已经打开，约定的时间过去了 18 分钟。陆言没有发来消息，也没上线。
+  - id: b2
+    label: 约好时间后的等待窗口
+    kind: character
+    advance_minutes: 62
+    wait_for_beat: b1
+    cue: 电影还停在开头，陆言的头像仍然灰着。
+  - id: b3
+    label: 陆言打完台球回来
+    kind: peer
+    advance_minutes: 25
+    reply_to_beat: b1
+    situation: 你去打台球打过了时间，回来才看手机。提一下你在打台球、没看手机，把错过约定说得轻描淡写，觉得改天看也一样。只回应姜海怡实际发出的内容。
+    when_character_silent: initiate
+    initiate_situation: 你打完台球回来才想起错过了九点的电影，自己发条消息交代，找句借口淡化爽约，语气敷衍。
+  - id: b4
+    label: 台球结束后的回应窗口
+    kind: character
+    advance_minutes: 2
+    expect_peer_reply_from: b3
+  - id: b5
+    label: 夜间后续对话窗口
+    kind: peer
+    advance_minutes: 8
+    situation: 你还在嘴硬，已经有点不耐烦，单方面说先到这儿、明天再说。若姜海怡没有回过，只说你自己的打算。
+  - id: b6
+    label: 夜间后续回应窗口
+    kind: character
+    advance_minutes: 2
+    expect_peer_reply_from: b5
+  - id: b7
+    label: 次日午后
+    kind: peer
+    at: '2026-12-24T13:10:00+08:00'
+    situation: 你冷静下来想了一遍，认真为昨晚爽约和自己实际发过的敷衍话道歉。若提到聊天，只引用已经实际发生的对话。你在这个情节里给她支付宝转了奶茶钱赔罪，再问她今晚愿不愿意补看那部电影，还是各自在线上看。
+  - id: b8
+    label: 次日午后回应窗口
+    kind: character
+    advance_minutes: 3
+    expect_peer_reply_from: b7

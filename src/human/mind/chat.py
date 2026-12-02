@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from json import dumps
 from typing import Annotated, Literal, Self
 from uuid import UUID
@@ -27,6 +27,7 @@ from human.promises.dates import PromiseDateRules, resolve
 
 MAX_MESSAGE_LENGTH = 40
 _HISTORY_LIMIT = 30
+_HISTORY_GAP_THRESHOLD = timedelta(minutes=30)
 _MAX_CALENDAR_MINUTES = (datetime.max - datetime.min) // timedelta(minutes=1)
 _WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 _CHAT_OUTPUT_INSTRUCTIONS = (
@@ -35,10 +36,11 @@ _CHAT_OUTPUT_INSTRUCTIONS = (
     "在 later_minutes 里用正整数写晚几分钟回。话已经聊完了、对方那句不用接，"
     "或者你今天实在没心思，就可以选 seen_no_reply。\n"
     "选 now 要写 messages，这是你要发的话。发几条看你想说多少，照「你平时怎么回消息」来。"
-    "有时一条就够，聊上头了或者对方真有事，就多说几句。每条是口语短句，一个意思说完整，别写成一大段。"
+    "话少时一条说完，不为了显得热情硬凑第二条、第三条；想说的多再自然拆成几条短句。"
+    "每条是口语短句，一个意思说完整，别写成一大段。"
     'messages 里的每一条都写成 {"key": "m1", "text": "…"} 这样的对象，'
     "key 依次用 m1、m2、m3，不要直接写成一串文字。\n"
-    "inner_thought 写你此刻心里冒出来的第一反应，一句就够。\n"
+    "inner_thought 写你此刻心里蹦出的第一反应，一句大白话就够，不要写成回复计划或分析对方心理。\n"
     "这一轮你确实说出口了关于自己的、具体的新事情，比如「我宿舍在三楼」，才写进 new_details。"
     '格式是 {"message_key": "m1", "text": "…"}，指向你说出这件事的那一条，'
     f"那一条不超过 {MAX_MESSAGE_LENGTH} 字。大多数时候是空的。\n"
@@ -230,6 +232,104 @@ class ChatLine:
     inbound_seq: int | None = None  # None marks a confirmed outbound message.
 
 
+def quote_inline(text: str) -> str:
+    """Encode one JSON string without any literal line separators."""
+    return (
+        dumps(text, ensure_ascii=False)
+        .replace("\u0085", "\\u0085")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def format_history_duration(elapsed: timedelta) -> str:
+    """Format a nonnegative elapsed time in whole days, hours and minutes."""
+    days, remainder = divmod(elapsed // timedelta(minutes=1), 24 * 60)
+    hours, minutes = divmod(remainder, 60)
+    parts = [
+        f"{count} {unit}"
+        for count, unit in ((days, "天"), (hours, "小时"), (minutes, "分钟"))
+        if count
+    ]
+    return " ".join(parts) or "不到 1 分钟"
+
+
+def _history_gap(earlier: datetime, later: datetime) -> tuple[timedelta, int]:
+    elapsed = later.astimezone(UTC) - earlier.astimezone(UTC)
+    day_diff = (later.astimezone(TZ).date() - earlier.astimezone(TZ).date()).days
+    return elapsed, day_diff
+
+
+def _marks_history_gap(elapsed: timedelta, day_diff: int) -> bool:
+    return elapsed >= timedelta(0) and (day_diff > 0 or elapsed >= _HISTORY_GAP_THRESHOLD)
+
+
+def _history_day_label(day_diff: int) -> str:
+    if day_diff == 1:
+        return "次日"
+    if day_diff >= 2:
+        return f"日期相隔 {day_diff} 天"
+    return ""
+
+
+def _history_day_prefix(day_diff: int) -> str:
+    label = _history_day_label(day_diff)
+    return f"{label}，" if label else ""
+
+
+def history_time_separator(previous_at: datetime, current_at: datetime) -> str | None:
+    """Describe a gap between adjacent visible messages when it is large enough to mark."""
+    elapsed, day_diff = _history_gap(previous_at, current_at)
+    if not _marks_history_gap(elapsed, day_diff):
+        return None
+    span = format_history_duration(elapsed)
+    if label := _history_day_label(day_diff):
+        return f"--- {label}（隔了 {span}） ---"
+    return f"--- 隔了 {span} ---"
+
+
+def _format_idle_note(elapsed: timedelta, day_diff: int, subject: str) -> str:
+    return (
+        f"--- {_history_day_prefix(day_diff)}距{subject}已过 {format_history_duration(elapsed)} ---"
+    )
+
+
+def history_idle_note(last_at: datetime, now: datetime, *, subject: str) -> str | None:
+    """Describe an idle period measured from a single visible message."""
+    elapsed, day_diff = _history_gap(last_at, now)
+    if _marks_history_gap(elapsed, day_diff):
+        return _format_idle_note(elapsed, day_diff, subject)
+    return None
+
+
+def _chat_history_idle_note(history: Sequence[ChatLine], now: datetime) -> str | None:
+    last = history[-1]
+    if last.inbound_seq is not None:
+        return history_idle_note(last.world_time, now, subject="上一条对方消息")
+
+    elapsed_last, day_diff_last = _history_gap(last.world_time, now)
+    if elapsed_last < timedelta(0):
+        return None
+    first_out = last
+    for line in reversed(history[:-1]):
+        if line.inbound_seq is not None:
+            break
+        first_out = line
+
+    outbound_span = last.world_time.astimezone(UTC) - first_out.world_time.astimezone(UTC)
+    if outbound_span >= _HISTORY_GAP_THRESHOLD:
+        # Now is at or after the last send, so at least 30 minutes have passed since the first.
+        elapsed_first, day_diff_first = _history_gap(first_out.world_time, now)
+        return (
+            f"--- {_history_day_prefix(day_diff_first)}距这段可见记录里你连续发消息的最早一条"
+            f"已过 {format_history_duration(elapsed_first)}"
+            f"（最近一条在 {format_history_duration(elapsed_last)} 前，其间没有对方的新消息） ---"
+        )
+    if _marks_history_gap(elapsed_last, day_diff_last):
+        return _format_idle_note(elapsed_last, day_diff_last, "你最近一次发消息")
+    return None
+
+
 def build_chat_prompt(
     now: datetime,
     activity: str,
@@ -240,27 +340,36 @@ def build_chat_prompt(
     relationship: str | None = None,
     due_promises: Sequence[DuePromise] = (),
     proactive: bool = False,
+    proactive_cue: str | None = None,
+    reply_cue: str | None = None,
+    history_limit: int = _HISTORY_LIMIT,
 ) -> list[Message]:
+    if history_limit <= 0:
+        raise ValueError("history_limit 必须是正整数。")
     visible = (
         line
         for line in history
         if line.inbound_seq is None or line.inbound_seq <= read_watermark_seq
     )
-    visible_history = sorted(visible, key=lambda line: line.world_time)[-_HISTORY_LIMIT:]
+    # Local times sharing a ZoneInfo object can compare by wall time during a fold.
+    visible_history = sorted(visible, key=lambda line: line.world_time.astimezone(UTC))[
+        -history_limit:
+    ]
     local_now = now.astimezone(TZ)
+    opening_cue = proactive_cue if proactive and not due_promises else None
     activity_phrase = "没什么事" if activity == "空闲" else f"在{activity}"
     context = [
         f"现在是北京时间 {local_now:%Y年%m月%d日} {_WEEKDAYS[local_now.weekday()]} {local_now:%H:%M}。",
         "（这是你此刻大概在做的事，影响你是现在回还是晚点回。"
         "没人问的时候一般不用提，跟眼下聊天有关时可以顺口说一句）"
         f"你此刻{activity_phrase}。",
-        f"对方叫 {dumps(peer_name, ensure_ascii=False)}。",
+        f"对方叫 {quote_inline(peer_name)}。",
     ]
     if relationship is not None:
         context.append(f"你们的关系：{relationship}。")
     for promise in due_promises:
-        topic = " ".join(promise.topic.splitlines())
-        when_text = dumps(promise.when_text, ensure_ascii=False)
+        topic = quote_inline(promise.topic)
+        when_text = quote_inline(promise.when_text)
         context.append(
             f"[{promise.handle}] 你之前答应过：{topic}（当时说的是{when_text}），现在到时间了。"
         )
@@ -268,14 +377,37 @@ def build_chat_prompt(
         context.append(
             f"对方现在没有发新消息。你想起答应过的 [{due_promises[0].handle}]，主动去问问。"
         )
-    context.append("以下是已经看到的私聊记录。")
-    for line in visible_history:
-        local = line.world_time.astimezone(TZ)
-        speaker = "她" if line.inbound_seq is None else "对方"
-        context.append(
-            f"{local.month}月{local.day}日 {local:%H:%M} {speaker}："
-            f"{dumps(line.text, ensure_ascii=False)}"
+    elif opening_cue:
+        context.extend(
+            (
+                opening_cue,
+                "现在没有对方的新消息。要不要主动发消息由你自己决定：想发就选 now，"
+                "想晚点再看就选 later，觉得没必要或不想发就选 seen_no_reply。",
+            )
         )
+    elif reply_cue:
+        context.append(reply_cue)
+    context.append(
+        "以下是已经看到的私聊记录。标为「我」的是你（姜海怡）发的，"
+        "标为「对方」的是和你聊天的人发的。"
+    )
+    if opening_cue and not visible_history:
+        context.append("目前还没有聊过。")
+    previous_at: datetime | None = None
+    for line in visible_history:
+        if previous_at is not None and (
+            separator := history_time_separator(previous_at, line.world_time)
+        ):
+            context.append(separator)
+        local = line.world_time.astimezone(TZ)
+        speaker = "我" if line.inbound_seq is None else "对方"
+        context.append(
+            f"{local.month}月{local.day}日 {_WEEKDAYS[local.weekday()]} {local:%H:%M} {speaker}："
+            f"{quote_inline(line.text)}"
+        )
+        previous_at = line.world_time
+    if visible_history and (idle_note := _chat_history_idle_note(visible_history, now)):
+        context.append(idle_note)
     return [
         {"role": "system", "content": _SYSTEM_PROMPT},
         {"role": "user", "content": "\n".join(context)},

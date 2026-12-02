@@ -83,8 +83,15 @@ async def test_bookkeeping_survives_business_rollback_and_keeps_full_body(
                 (result.call_ids[0],),
             )
         ).fetchone()
+    chat_model_name = sandbox_database.llm.routes["chat"].model
+    chat_model = sandbox_database.llm.models[chat_model_name]
+    expected_cost = (
+        Decimal(80) * chat_model.input_per_mtok
+        + Decimal(20) * chat_model.cached_input_per_mtok
+        + Decimal(25) * chat_model.output_per_mtok
+    ) / Decimal(1_000_000)
     assert row is not None
-    assert row[:8] == ("ok", "deepseek-v4.1-flash", 100, 20, 25, 10, Decimal(".000180"), "estimate")
+    assert row[:8] == ("ok", chat_model_name, 100, 20, 25, 10, expected_cost, "estimate")
     assert row[8] >= 0
     assert row[9:12] == ("stop", True, timedelta(days=30))
     assert row[12] == fake.requests[0].stored_body()

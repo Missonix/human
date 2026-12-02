@@ -1,0 +1,61 @@
+title: 熟朋友的日常互损
+peer: 顾辰
+relation: 你对熟朋友顾辰有点好感。你们平时会互损、一起线上打游戏，还没有发展成情侣
+peer_relation: 姜海怡是经常一起打游戏的熟朋友。你们彼此说话随意，平时常互开玩笑
+peer_persona: 顾辰爱打球和打游戏，看到朋友吐槽会顺势接梗，常用一本正经的语气讲损话。
+shared_context: 12 月 15 日，姜海怡在群里说自己换了绿色青蛙钥匙扣，顾辰知道她说的是哪一款。两人平时偶尔线上双排。
+beats:
+  - id: b1
+    label: 食堂门口听到一段循环叫卖
+    kind: character
+    at: '2026-12-16T20:15:00+08:00'
+    cue: 你刚路过食堂，烤肠摊的喇叭反复喊只剩最后一根，走近一看盘里还排着十几根。
+  - id: b2
+    label: 打完球后
+    kind: peer
+    advance_minutes: 90
+    reply_to_beat: b1
+    situation: 你刚打完球才看到手机。顺手交代一句，接住姜海怡实际说的事，像平时那样接梗。
+    when_character_silent: initiate
+    initiate_situation: 你打完球刷到一个绿色青蛙钥匙扣的商品名叫带娃青蛙，想拿姜海怡那个丑萌的钥匙扣损她一句。
+  - id: b3
+    label: 晚间回应窗口
+    kind: character
+    advance_minutes: 2
+    expect_peer_reply_from: b2
+  - id: b4
+    label: 晚间后续对话窗口
+    kind: peer
+    advance_minutes: 4
+    reply_to_beat: b3
+    situation: 你看到姜海怡接了话，沿着她实际说的内容回一句，可以轻轻损她，玩笑留点余地。
+    when_character_silent: skip
+  - id: b5
+    label: 晚间后续回应窗口
+    kind: character
+    advance_minutes: 1
+    expect_peer_reply_from: b4
+  - id: b6
+    label: 次日午后路过饮料机
+    kind: character
+    at: '2026-12-17T16:45:00+08:00'
+    cue: 教学楼底下有只猫在用爪子扒饮料机的取货口，路过的人都停了下来。
+  - id: b7
+    label: 傍晚等待窗口
+    kind: character
+    advance_minutes: 90
+    wait_for_beat: b6
+    cue: 你已经离开教学楼，那只猫没再出现。
+  - id: b8
+    label: 晚饭后
+    kind: peer
+    advance_minutes: 20
+    reply_to_beat: b6
+    situation: 你吃完晚饭才有空看手机，接一下姜海怡发过的内容，再顺口问她今晚要不要线上双排。
+    when_character_silent: initiate
+    initiate_situation: 你刚吃完晚饭，发现今晚有空上游戏，想问姜海怡要不要线上双排。
+  - id: b9
+    label: 饭后回应窗口
+    kind: character
+    advance_minutes: 2
+    expect_peer_reply_from: b8

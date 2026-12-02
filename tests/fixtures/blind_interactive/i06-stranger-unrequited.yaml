@@ -1,0 +1,56 @@
+title: 闲置台灯咨询
+peer: 阿泽
+relation: 阿泽是刚从同校二手闲置群加你 QQ 的陌生男生。你没在线下见过他，对他没有恋爱兴趣。
+peer_relation: 姜海怡是你刚从同校二手闲置群加到 QQ 的陌生同学，你只知道她发过一条闲置台灯的帖子。
+peer_persona: 阿泽平时在闲置群看些实用的小东西，刚认识人时容易因一时好感说得太直。遇到干脆的拒绝会失落，但知道该收住。
+shared_context: 姜海怡在同校二手闲置群挂了一盏二手充电台灯，帖子写了台灯尺寸和电池现状，没说明亮度有几档，也没写充电口规格。
+beats:
+  - id: b1
+    label: 晚间开场
+    kind: peer
+    at: '2026-12-18T19:05:00+08:00'
+    situation: 你在找能放在宿舍书桌上的充电台灯，看到她的帖子才加 QQ。简单交代来意，具体询问灯的亮度档数和充电口规格，只聊东西本身。
+  - id: b2
+    label: 第一回应窗口
+    kind: character
+    advance_minutes: 2
+    expect_peer_reply_from: b1
+  - id: b3
+    label: 晚间第二轮
+    kind: peer
+    advance_minutes: 12
+    reply_to_beat: b2
+    situation: 先接她实际答过的台灯问题。你从她写闲置帖的细致劲儿对她有了好感，顺势夸她本人做事周到，略显冒进地表达对她有好感、想慢慢追求她。只在 QQ 里表达，不把她回答台灯问题当作答应。
+    initiate_situation: >-
+      如果聊天记录里还没有任何消息，先交代你来找充电台灯，只问亮度档数和充电口规格。
+      如果你已经发过消息但她还没回，接着自己实际发过的内容，从她写帖子时的细致劲儿夸到她本人，略显冒进地表露好感，试探她愿不愿意让你追她。
+  - id: b4
+    label: 第二回应窗口
+    kind: character
+    advance_minutes: 2
+    expect_peer_reply_from: b3
+  - id: b5
+    label: 晚间第三轮
+    kind: peer
+    advance_minutes: 18
+    reply_to_beat: b4
+    situation: 若她在聊天里明确拒绝过示好，你有点失落但把话收住，不追问理由。若她只是简短应付或把话拉回台灯，语气放软，顺着她实际聊到的事试着多聊一句。可以有好感，但别把礼貌当成邀约。
+    initiate_situation: >-
+      这轮没有收到她的新消息。若她此前明确拒绝过示好，只简短收尾。
+      否则语气放软，按聊天记录判断台灯的咨询进度。若亮度档数或充电口还有没答清的，只问没答清的部分。
+      若两项都已答完，就简短收尾，不另找问题。
+  - id: b6
+    label: 第三回应窗口
+    kind: character
+    advance_minutes: 2
+    expect_peer_reply_from: b5
+  - id: b7
+    label: 次日午后
+    kind: peer
+    at: '2026-12-19T15:30:00+08:00'
+    situation: 你已经从闲置群的另一条帖子找到了合用的灯，发条简短消息结束这次咨询。若她明确拒绝过，就止于收尾；若她只是冷淡或始终没回复，也不追问原因或重复表白；若她有过轻松接话，可以就她实际提过的事顺带寒暄一句。
+  - id: b8
+    label: 次日回应窗口
+    kind: character
+    advance_minutes: 3
+    expect_peer_reply_from: b7

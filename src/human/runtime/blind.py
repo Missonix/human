@@ -1,7 +1,8 @@
 """Run the cross-day private-chat scripts and write blind review materials."""
 
+from asyncio import CancelledError
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Coroutine, Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
@@ -14,6 +15,7 @@ from os import open as open_fd
 from pathlib import Path
 from re import IGNORECASE, Pattern, escape
 from re import compile as compile_pattern
+from string import ascii_uppercase
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal, Self, TypedDict, cast
 
@@ -30,7 +32,7 @@ from yaml import YAMLError, safe_load
 
 from human import startup
 from human.config import Config
-from human.core.clock import TZ, RealClock
+from human.core.clock import TZ, RealClock, TaskCancelled, TaskHandle
 from human.core.environment import ClockMode, Environment
 from human.core.errors import ConfigError, LLMFailure
 from human.core.ids import new_trace_id
@@ -44,7 +46,6 @@ from human.runtime.schedule import activity_at
 _ROOT = Path(__file__).resolve().parents[3]
 _SCRIPTS = _ROOT / "tests" / "fixtures" / "blind"
 _VAR_ROOT = _ROOT / "var"
-_LETTERS = "ABCD"
 _SILENT = "（本组暂未回复）"
 _FAILED = "（这一组生成失败）"
 
@@ -159,6 +160,7 @@ class _ReviewScript(TypedDict):
     id: str
     title: str
     peer: str
+    relation: str
     groups: list[_ReviewGroup]
 
 
@@ -241,6 +243,8 @@ class _Metrics:
         revisit: Sequence[_Revisit],
         result: _Round,
         technical: TechnicalResult,
+        *,
+        message_prefix: str | None = None,
     ) -> None:
         self.results[technical] += 1
         if technical != "ok":
@@ -263,13 +267,17 @@ class _Metrics:
         revisit_words = {
             word
             for window in revisit
-            if inbound[-1].at >= window.after
+            if inbound and inbound[-1].at >= window.after
             for word in window.keywords
             if not any(word in text for text in inbound_texts)
         }
         for index, text in enumerate(result.replies, 1):
             hit: _Hit = {
-                "id": _message_id(script_id, letter, group_no, index),
+                "id": (
+                    f"{message_prefix}/m{index}"
+                    if message_prefix is not None
+                    else _message_id(script_id, letter, group_no, index)
+                ),
                 "script": script_id,
                 "group": group_no,
                 "text": text,
@@ -340,38 +348,59 @@ class _Metrics:
         }
 
 
-def _load_scripts(*, model_names: Pattern[str] | None = None) -> dict[str, _Script]:
+def _load_scripts(
+    *, script_ids: Sequence[str] | None = None, model_names: Pattern[str] | None = None
+) -> dict[str, _Script]:
+    return _load_script_models(
+        _SCRIPTS, _Script, "tests/fixtures/blind", script_ids=script_ids, model_names=model_names
+    )
+
+
+def _load_script_models[Script: BaseModel](
+    directory: Path,
+    schema: type[Script],
+    location: str,
+    *,
+    script_ids: Sequence[str] | None,
+    model_names: Pattern[str] | None,
+) -> dict[str, Script]:
+    if script_ids is not None and (
+        not script_ids
+        or any(not name for name in script_ids)
+        or len(set(script_ids)) != len(script_ids)
+    ):
+        raise ConfigError("盲评脚本 ID 不能为空或重复。")
     try:
-        paths = sorted(_SCRIPTS.glob("*.yaml"))
+        paths = sorted(directory.glob("*.yaml"))
         if not paths:
-            raise ConfigError("找不到 tests/fixtures/blind 下的盲评脚本。")
+            raise ConfigError(f"找不到 {location} 下的盲评脚本。")
+        if script_ids is not None:
+            selected = set(script_ids)
+            unknown = selected.difference(path.stem for path in paths)
+            if unknown:
+                raise ConfigError(f"未知的盲评脚本 ID：{', '.join(sorted(unknown))}。")
+            paths = [path for path in paths if path.stem in selected]
         if model_names is not None and any(model_names.search(path.name) for path in paths):
             raise ConfigError("盲评脚本文件名含有候选模型名，请改名。")
         return {
-            path.stem: _Script.model_validate(safe_load(path.read_text(encoding="utf-8")))
+            path.stem: schema.model_validate(safe_load(path.read_text(encoding="utf-8")))
             for path in paths
         }
     except (OSError, UnicodeError, ValidationError, YAMLError):
         raise ConfigError("无法读入盲评脚本，请检查内容和时间格式。") from None
 
 
-def _validate_probe_parameters(config: Config, models: Sequence[str]) -> None:
+def _validate_probe_parameters(config: Config, models: Sequence[str]) -> dict[str, str]:
     route = config.llm.routes.get("chat")
     if route is None:
         raise ConfigError("盲评需要 llm.toml 里的 chat 路由。")
 
-    # Explicit model overrides in LLM.probe use the fallback effort when its name matches.
-    fallback = route.fallback
+    # Compare route settings before applying the models' minimum reasoning efforts.
     parameters = {}
     for model in models:
         spec = config.llm.models[model]
-        effort = (
-            fallback.reasoning_effort
-            if fallback is not None and model == fallback.model
-            else route.reasoning_effort
-        )
         parameters[model] = (
-            effort,
+            route.requested_reasoning_effort(model),
             route.temperature.get(spec.vendor),
             min(route.max_tokens, spec.max_output_tokens),
         )
@@ -383,7 +412,12 @@ def _validate_probe_parameters(config: Config, models: Sequence[str]) -> None:
             f"max_tokens={max_tokens}"
             for model, (effort, temperature, max_tokens) in parameters.items()
         )
-        raise ConfigError(f"盲评候选模型实际参数不一致，请检查 llm.toml。\n{details}")
+        raise ConfigError(f"盲评候选模型路由参数不一致，请检查 llm.toml。\n{details}")
+
+    return {
+        model: config.llm.models[model].effective_reasoning_effort(requested_effort)
+        for model, (requested_effort, _, _) in parameters.items()
+    }
 
 
 async def _probe_script(llm: LLM, config: Config, script: _Script, model: str) -> list[_Round]:
@@ -423,6 +457,85 @@ async def _probe_script(llm: LLM, config: Config, script: _Script, model: str) -
             round_result.replies = tuple(part.text for part in split_messages(result.output))
             history.extend(ChatLine(now, reply) for reply in round_result.replies)
     return rounds
+
+
+async def _probe_scripts(
+    llm: LLM,
+    config: Config,
+    clock: RealClock,
+    scripts: dict[str, _Script],
+    models: Sequence[str],
+) -> dict[tuple[str, str], list[_Round]]:
+    async def probe(script_id: str, model: str) -> list[_Round]:
+        return await _probe_script(llm, config, scripts[script_id], model)
+
+    return await _run_chain_workers(
+        clock, config.llm.provider.max_concurrency, scripts, models, probe
+    )
+
+
+async def _run_chain_workers[Result](
+    clock: RealClock,
+    max_concurrency: int,
+    scripts: Iterable[str],
+    models: Sequence[str],
+    probe: Callable[[str, str], Coroutine[object, object, Result]],
+    *,
+    name: str = "blind-worker",
+) -> dict[tuple[str, str], Result]:
+    tasks = [(script_id, model) for script_id in scripts for model in models]
+    pending = iter(tasks)
+    rounds: dict[tuple[str, str], Result] = {}
+    workers: list[TaskHandle[None]] = []
+    stopping = False
+    failed_worker: int | None = None
+
+    def stop_workers(*, except_index: int | None = None) -> None:
+        nonlocal stopping
+        stopping = True
+        for index, handle in enumerate(workers):
+            if index != except_index and not handle.done():
+                handle.cancel()
+
+    async def worker(index: int) -> None:
+        nonlocal failed_worker
+        try:
+            while not stopping and (task := next(pending, None)) is not None:
+                script_id, model = task
+                rounds[task] = await probe(script_id, model)
+        except BaseException:
+            if not stopping:
+                failed_worker = index
+                stop_workers(except_index=index)
+            raise
+
+    try:
+        for index in range(min(max_concurrency, len(tasks))):
+            workers.append(clock.spawn(worker(index), name=f"{name}-{index + 1}"))
+        for handle in workers:
+            await handle.join()
+    except BaseException as error:
+        if not stopping:
+            stop_workers()
+        cancellation: CancelledError | None = None
+        for handle in workers:
+            while True:
+                try:
+                    await handle.join()
+                except CancelledError as interrupted:
+                    # Worker cancellation raises TaskCancelled. This interrupted the join itself.
+                    cancellation = interrupted
+                    continue
+                except Exception:
+                    pass
+                break
+        if cancellation is not None:
+            raise cancellation
+        # An earlier join may observe a sibling's cancellation before the original failure.
+        if isinstance(error, TaskCancelled) and failed_worker is not None:
+            workers[failed_worker].result()
+        raise
+    return {task: rounds[task] for task in tasks}
 
 
 async def _read_billing(
@@ -473,8 +586,8 @@ def _lock_output_directory(path: Path, mode: int) -> Iterator[None]:
 
 
 @contextmanager
-def _reserve_output_directory(out: Path) -> Iterator[Path]:
-    root = _VAR_ROOT.resolve()
+def _reserve_output_directory(out: Path, *, root: Path | None = None) -> Iterator[Path]:
+    root = (_VAR_ROOT if root is None else root).resolve()
     out = out.resolve()
     if not out.is_relative_to(root) or out == root:
         raise ConfigError("请将盲评输出指定为仓库 var/ 下的一个子目录。")
@@ -507,14 +620,15 @@ def _write_results(
     answers: dict[str, dict[str, str]],
     rounds: dict[tuple[str, str], list[_Round]],
     billing: dict[str, _Billing],
-    models: Sequence[str],
+    reasoning_efforts: dict[str, str],
     model_names: Pattern[str],
+    letters: tuple[str, ...],
 ) -> None:
     review: list[_ReviewScript] = []
     stats: list[dict[str, object]] = []
-    metrics = {model: _Metrics() for model in models}
-    totals = dict.fromkeys(models, Decimal(0))
-    unknown_costs = dict.fromkeys(models, 0)
+    metrics = {model: _Metrics() for model in reasoning_efforts}
+    totals = dict.fromkeys(reasoning_efforts, Decimal(0))
+    unknown_costs = dict.fromkeys(reasoning_efforts, 0)
     for script_id, script in scripts.items():
         groups = script.groups
         review_groups: list[_ReviewGroup] = [
@@ -536,6 +650,7 @@ def _write_results(
                 "id": script_id,
                 "title": model_names.sub("…", script.title),
                 "peer": model_names.sub("…", script.peer),
+                "relation": model_names.sub("…", script.relation),
                 "groups": review_groups,
             }
         )
@@ -593,18 +708,39 @@ def _write_results(
                     }
                 review_group["versions"][letter] = version
     summary = {
+        "letters": list(letters),
         "rounds": stats,
         "models": {
             model: {
                 "known_cost_yuan": str(totals[model]),
                 "unknown_cost_rounds": unknown_costs[model],
+                "reasoning_effort": effort,
             }
-            for model in models
+            for model, effort in reasoning_efforts.items()
         },
         "metrics": {model: record.summary() for model, record in metrics.items()},
     }
+    _publish_results(
+        out,
+        staging,
+        answers,
+        summary,
+        {"run_id": out.name, "letters": list(letters), "scripts": review},
+        _review_markdown(review, letters),
+    )
+    _print_metrics(metrics, letters)
+
+
+def _publish_results(
+    out: Path,
+    staging: Path,
+    answers: dict[str, dict[str, str]],
+    summary: dict[str, object],
+    review: dict[str, object],
+    markdown: str,
+) -> None:
     try:
-        (staging / "review.md").write_text(_review_markdown(review), encoding="utf-8")
+        (staging / "review.md").write_text(markdown, encoding="utf-8")
         (staging / "answers.json").write_text(
             dumps(answers, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
@@ -612,7 +748,7 @@ def _write_results(
             dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
         template = files("human.runtime").joinpath("blind_review.html").read_text(encoding="utf-8")
-        data = dumps({"run_id": out.name, "scripts": review}, ensure_ascii=False)
+        data = dumps(review, ensure_ascii=False)
         digest = sha256(data.encode("utf-8")).hexdigest()[:12]
         # Escaping every '<' also prevents HTML script-data escape sequences in a reply.
         page = template.replace("__DATA_HASH__", digest).replace(
@@ -623,10 +759,9 @@ def _write_results(
         staging.rename(out)
     except OSError:
         raise ConfigError("无法发布盲评材料，请检查输出目录权限或换一个目录。") from None
-    _print_metrics(metrics)
 
 
-def _review_markdown(scripts: Sequence[_ReviewScript]) -> str:
+def _review_markdown(scripts: Sequence[_ReviewScript], letters: Sequence[str]) -> str:
     lines = ["# 私聊盲评"]
 
     def bubble(at: str, speaker: str, text: str) -> str:
@@ -636,7 +771,8 @@ def _review_markdown(scripts: Sequence[_ReviewScript]) -> str:
 
     for script in scripts:
         lines.append(f"\n## {script['title']}")
-        for letter in _LETTERS:
+        lines.append(f"\n{script['relation']}\n")
+        for letter in letters:
             lines.append(f"\n### 版本 {letter}")
             for group in script["groups"]:
                 lines.append(f"\n#### 第 {group['number']} 组\n")
@@ -650,7 +786,7 @@ def _review_markdown(scripts: Sequence[_ReviewScript]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _print_metrics(metrics: dict[str, _Metrics]) -> None:
+def _print_metrics(metrics: dict[str, _Metrics], letters: Sequence[str]) -> None:
     def average(value: float | None) -> str:
         return "—" if value is None else f"{value:.2f}"
 
@@ -667,6 +803,7 @@ def _print_metrics(metrics: dict[str, _Metrics]) -> None:
         "回提",
         "成功/格式失败/网关失败/未派发",
     )
+    print(f"候选版本 {' '.join(letters)}")
     print(" | ".join(headings))
     print(" | ".join("---" for _ in headings))
     for model, record in metrics.items():
@@ -692,16 +829,25 @@ def _print_metrics(metrics: dict[str, _Metrics]) -> None:
         )
 
 
-async def run_blind(
-    config: Config, models: Sequence[str], out: Path, *, provider: Provider | None = None
-) -> None:
+def _validate_models(config: Config, models: Sequence[str]) -> dict[str, str]:
     if config.environment != Environment.REHEARSAL or config.clock.mode != ClockMode.REAL:
         raise ConfigError("盲评需要排练环境和真实时钟。")
-    if len(models) != len(_LETTERS) or len(set(models)) != len(_LETTERS):
-        raise ConfigError("请为盲评指定四个不同的候选模型。")
+    if not 2 <= len(models) <= len(ascii_uppercase) or len(set(models)) != len(models):
+        raise ConfigError("请为盲评指定 2–26 个不同的候选模型。")
     if any(model not in config.llm.models for model in models):
         raise ConfigError("盲评指定了未知的模型，请检查 llm.toml。")
-    _validate_probe_parameters(config, models)
+    return _validate_probe_parameters(config, models)
+
+
+async def run_blind(
+    config: Config,
+    models: Sequence[str],
+    out: Path,
+    *,
+    script_ids: Sequence[str] | None = None,
+    provider: Provider | None = None,
+) -> None:
+    reasoning_efforts = _validate_models(config, models)
     model_names = compile_pattern(
         "|".join(escape(model) for model in sorted(models, key=len, reverse=True)), IGNORECASE
     )
@@ -709,24 +855,21 @@ async def run_blind(
     out = out.resolve()
     if model_names.search(output_name) or model_names.search(out.name):
         raise ConfigError("盲评输出目录名含有候选模型名，请改名。")
-    scripts = _load_scripts(model_names=model_names)
+    letters = tuple(ascii_uppercase[: len(models)])
+    scripts = _load_scripts(script_ids=script_ids, model_names=model_names)
     with _reserve_output_directory(out) as staging:
         rng = Rng(config.random.seed)
         answers = {}
         for script_id in scripts:
             shuffled = list(models)
             rng.stream(f"blind.versions.{script_id}").shuffle(shuffled)
-            answers[script_id] = dict(zip(_LETTERS, shuffled, strict=True))
+            answers[script_id] = dict(zip(letters, shuffled, strict=True))
 
         clock = RealClock()
         try:
             llm = await LLM.open(config, clock, rng=rng, provider=provider)
             try:
-                rounds = {
-                    (script_id, model): await _probe_script(llm, config, script, model)
-                    for script_id, script in scripts.items()
-                    for model in models
-                }
+                rounds = await _probe_scripts(llm, config, clock, scripts, models)
                 dispatched = [
                     result.trace_id
                     for run in rounds.values()
@@ -738,4 +881,6 @@ async def run_blind(
                 await llm.close()
         finally:
             await clock.close()
-        _write_results(out, staging, scripts, answers, rounds, billing, models, model_names)
+        _write_results(
+            out, staging, scripts, answers, rounds, billing, reasoning_efforts, model_names, letters
+        )

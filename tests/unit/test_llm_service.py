@@ -13,7 +13,7 @@ from psycopg.errors import QueryCanceled
 from psycopg_pool import AsyncConnectionPool
 from pydantic import BaseModel, ConfigDict, HttpUrl
 
-from human.config import LLMConfig, load_config
+from human.config import LLMConfig, ModelChoice, load_config
 from human.core.clock import RealClock, SimClock
 from human.core.errors import (
     BudgetExceeded,
@@ -103,6 +103,19 @@ class MemoryLedger:
 @pytest.fixture
 def settings() -> LLMConfig:
     return load_config(Path("config/sandbox.toml"), read_dotenv=False).llm
+
+
+MODEL_WITH_MINIMUM_EFFORT = "hy4-flash"
+
+
+@pytest.fixture
+def settings_with_minimum_effort(settings: LLMConfig) -> LLMConfig:
+    model = settings.models[MODEL_WITH_MINIMUM_EFFORT].model_copy(
+        update={"min_reasoning_effort": "minimal"}
+    )
+    return settings.model_copy(
+        update={"models": {**settings.models, MODEL_WITH_MINIMUM_EFFORT: model}}
+    )
 
 
 START = datetime.fromisoformat("2026-11-26T08:00:00+08:00")
@@ -248,7 +261,7 @@ async def test_chat_output_options_and_detail_limit_reach_provider(settings: LLM
         rules, sample = instructions["content"].split("请只输出一个 json 对象。样例：", 1)
         assert all(choice in rules for choice in ("now", "later", "seen_no_reply"))
         assert "later_minutes" in rules
-        assert "选 now 要写 messages" in rules and "有时一条就够" in rules
+        assert "选 now 要写 messages" in rules and "话少时一条说完" in rules
         assert (
             '格式是 {"message_key": "m1", "text": "…"}，'
             "指向你说出这件事的那一条，那一条不超过 40 字" in rules
@@ -260,6 +273,75 @@ async def test_chat_output_options_and_detail_limit_reach_provider(settings: LLM
         assert conversation["role"] == "user"
         assert "你此刻在上课。" in conversation["content"]
         assert "我到教室了" in conversation["content"]
+    finally:
+        await service.close()
+        await clock.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("probe", [False, True], ids=["call", "probe"])
+@pytest.mark.parametrize(
+    ("model", "expected_effort"),
+    [(MODEL_WITH_MINIMUM_EFFORT, "minimal"), ("hy4", "none")],
+)
+async def test_call_and_probe_send_effective_reasoning_effort(
+    settings_with_minimum_effort: LLMConfig, probe: bool, model: str, expected_effort: str
+) -> None:
+    settings = settings_with_minimum_effort
+    changed = settings if probe else tuned(settings, model=model)
+    clock, provider, ledger, service = rig(changed, OK)
+    await clock.advance(timedelta(0))
+    call = (
+        service.probe(route="chat", messages=MESSAGES, output=Output, model=model)
+        if probe
+        else service.call(route="chat", messages=MESSAGES, output=Output)
+    )
+    task = clock.spawn(call, name="chat")
+    try:
+        await clock.advance(timedelta(0))
+        assert task.result().model == model
+        (request,) = provider.requests
+        (row,) = ledger.requests
+        assert request.reasoning_effort == row.reasoning_effort == expected_effort
+    finally:
+        await service.close()
+        await clock.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("primary_model", "fallback_effort", "expected_efforts"),
+    [
+        ("deepseek-v4.1-flash", "none", ["none", "minimal"]),
+        (MODEL_WITH_MINIMUM_EFFORT, "minimal", ["minimal"]),
+        (MODEL_WITH_MINIMUM_EFFORT, "low", ["minimal", "low"]),
+    ],
+)
+async def test_fallback_deduplicates_by_effective_reasoning_effort(
+    settings_with_minimum_effort: LLMConfig,
+    primary_model: str,
+    fallback_effort: str,
+    expected_efforts: list[str],
+) -> None:
+    fallback = ModelChoice(model=MODEL_WITH_MINIMUM_EFFORT, reasoning_effort=fallback_effort)
+    changed = tuned(settings_with_minimum_effort, model=primary_model, fallback=fallback)
+    clock, provider, ledger, service = rig(changed, RequestRejected(), OK)
+    await clock.advance(timedelta(0))
+    task = clock.spawn(service.call(route="chat", messages=MESSAGES, output=Output), name="chat")
+    try:
+        await clock.advance(timedelta(0))
+        expected_models = [primary_model]
+        if len(expected_efforts) == 1:
+            with pytest.raises(LLMUnavailable):
+                task.result()
+        else:
+            assert task.result().model == fallback.model
+            expected_models.append(fallback.model)
+        expected = list(zip(expected_models, expected_efforts, strict=True))
+        assert [
+            (request.model, request.reasoning_effort) for request in provider.requests
+        ] == expected
+        assert [(row.model, row.reasoning_effort) for row in ledger.requests] == expected
     finally:
         await service.close()
         await clock.close()
@@ -357,9 +439,14 @@ async def test_recording_failure_happens_after_charging_and_does_not_discard_rep
     recorder = RecordingProvider(fake, tmp_path / "cassette.json")
     attempted = []
 
+    chat_model = settings.models[settings.routes["chat"].model]
+    expected_cost = (
+        Decimal(100) * chat_model.input_per_mtok + Decimal(10) * chat_model.output_per_mtok
+    ) / Decimal(1_000_000)
+
     def fail_to_record(request, response):
         (outcome,) = ledger.outcomes.values()
-        assert outcome.cost == Decimal(".000140") and outcome.output_tokens == 10
+        assert outcome.cost == expected_cost and outcome.output_tokens == 10
         assert request == fake.requests[0] and response is reply
         attempted.append(True)
         raise OSError("private file path")
@@ -455,8 +542,9 @@ async def test_all_invalid_raises_and_missing_example_never_requests(settings) -
 
 
 @pytest.mark.asyncio
-async def test_soft_limit_only_switches_non_chat(settings) -> None:
-    cheap = "deepseek-v4.1-flash-eco"
+async def test_soft_limit_only_switches_non_chat(settings_with_minimum_effort: LLMConfig) -> None:
+    settings = settings_with_minimum_effort
+    cheap = MODEL_WITH_MINIMUM_EFFORT
     changed = tuned(tuned(settings, soft_limit_model=cheap), route="digest", soft_limit_model=cheap)
     clock, provider, _, service = rig(changed, OK, OK, soft_limit=True)
     await clock.advance(timedelta(0))
@@ -469,16 +557,20 @@ async def test_soft_limit_only_switches_non_chat(settings) -> None:
         assert chat.result().model == settings.routes["chat"].model
         assert digest.result().model == cheap
         assert chat.result().soft_limited and digest.result().soft_limited
-        assert {req.model for req in provider.requests} == {cheap, settings.routes["chat"].model}
+        assert {req.model: req.reasoning_effort for req in provider.requests} == {
+            cheap: "minimal",
+            settings.routes["chat"].model: "none",
+        }
     finally:
         await clock.close()
 
 
 @pytest.mark.asyncio
 async def test_soft_limit_does_not_try_expensive_fallback_after_cheap_model_rejection(
-    settings,
+    settings_with_minimum_effort: LLMConfig,
 ) -> None:
-    cheap = "deepseek-v4.1-flash-eco"
+    settings = settings_with_minimum_effort
+    cheap = MODEL_WITH_MINIMUM_EFFORT
     fallback = settings.routes["digest"].fallback.model_copy(update={"model": "glm-5.2"})
     changed = tuned(settings, route="digest", soft_limit_model=cheap, fallback=fallback)
     clock, provider, ledger, service = rig(changed, RequestRejected(), OK, soft_limit=True)
@@ -490,9 +582,42 @@ async def test_soft_limit_does_not_try_expensive_fallback_after_cheap_model_reje
         await clock.advance(timedelta(0))
         with pytest.raises(LLMUnavailable):
             task.result()
-        assert [request.model for request in provider.requests] == [cheap]
-        assert [row.model for row in ledger.requests] == [cheap]
+        assert [(request.model, request.reasoning_effort) for request in provider.requests] == [
+            (cheap, "minimal")
+        ]
+        assert [(row.model, row.reasoning_effort) for row in ledger.requests] == [
+            (cheap, "minimal")
+        ]
     finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+async def test_soft_limit_model_reuses_same_fallback_effort_and_is_attempted_once(
+    settings_with_minimum_effort: LLMConfig,
+) -> None:
+    fallback = ModelChoice(model=MODEL_WITH_MINIMUM_EFFORT, reasoning_effort="low")
+    changed = tuned(
+        settings_with_minimum_effort,
+        route="digest",
+        soft_limit_model=fallback.model,
+        fallback=fallback,
+    )
+    clock, provider, ledger, service = rig(changed, RequestRejected(), OK, soft_limit=True)
+    await clock.advance(timedelta(0))
+    task = clock.spawn(
+        service.call(route="digest", messages=MESSAGES, output=Output), name="digest"
+    )
+    try:
+        await clock.advance(timedelta(0))
+        with pytest.raises(LLMUnavailable):
+            task.result()
+        (request,) = provider.requests
+        (row,) = ledger.requests
+        assert (request.model, request.reasoning_effort) == (fallback.model, "low")
+        assert (row.model, row.reasoning_effort) == (fallback.model, "low")
+    finally:
+        await service.close()
         await clock.close()
 
 

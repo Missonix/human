@@ -1,0 +1,60 @@
+title: 加班后的消息
+peer: 陆言
+relation: 你和陆言是异地恋情侣，正在热恋。平时很亲近，也会互相分享鸡毛蒜皮的小事
+peer_relation: 姜海怡是异地恋女友，你们正在热恋。平时很亲近，也会互相分享鸡毛蒜皮的小事
+peer_persona: 陆言在外地工作，平时说话随意，爱逗女友，也愿意直说自己想她。工作忙时顾不上看手机。
+beats:
+  - id: b1
+    label: 晚饭后的水果糖
+    kind: character
+    at: '2026-12-21T19:15:00+08:00'
+    cue: 你晚饭后拆到外卖送的两颗水果糖，有一颗正好是陆言喜欢的葡萄味。
+  - id: b2
+    label: 稍后等待窗口
+    kind: character
+    advance_minutes: 90
+    wait_for_beat: b1
+    cue: 你吃完饭已经回到宿舍，手头的事忙完了。
+  - id: b3
+    label: 加班结束后
+    kind: peer
+    advance_minutes: 30
+    reply_to_beat: b1
+    situation: 你临时留下加班，刚忙完看到姜海怡的消息。交代是临时加班，顺着她实际发来的话接一句亲近的回应，她若明确说等你或不高兴，就按她的原话哄一句。
+    when_character_silent: initiate
+    initiate_situation: 你临时加完班刚收工，现在终于有空，想先发消息黏一会儿姜海怡。
+  - id: b4
+    label: 下班后的回应窗口
+    kind: character
+    advance_minutes: 2
+    expect_peer_reply_from: b3
+  - id: b5
+    label: 晚间后续对话窗口
+    kind: peer
+    advance_minutes: 3
+    reply_to_beat: b4
+    situation: 你已经有空聊天，顺着姜海怡实际说过的话，亲近地接一句。
+    when_character_silent: skip
+  - id: b6
+    label: 晚间后续回应窗口
+    kind: character
+    advance_minutes: 1
+    expect_peer_reply_from: b5
+  - id: b7
+    label: 次日午饭时
+    kind: character
+    at: '2026-12-22T12:16:00+08:00'
+    cue: 食堂阿姨多给了一勺你喜欢的糖醋里脊，你刚端着饭坐下，有一会儿空看手机。
+  - id: b8
+    label: 午休时
+    kind: peer
+    advance_minutes: 8
+    reply_to_beat: b7
+    situation: 你在午休，看到姜海怡的消息就接上。用她刚说的内容逗她一句，语气亲近。
+    when_character_silent: initiate
+    initiate_situation: 你在午休，食堂的今日例汤意外有点甜，想用这件事找姜海怡说说话，顺便逗她一句。
+  - id: b9
+    label: 午间回应窗口
+    kind: character
+    advance_minutes: 1
+    expect_peer_reply_from: b8

@@ -61,6 +61,29 @@ async def test_terminal_fake_promises_only_resolvable_interview_times(
 
 
 @pytest.mark.asyncio
+async def test_terminal_fake_reads_latest_inbound_promise_in_weekday_history() -> None:
+    now = datetime(2026, 12, 1, 18, 25, tzinfo=TZ)
+    clock = SimClock(now)
+    rules = PromiseDateRules()
+    provider = TerminalFakeProvider(clock, Rng(1), date_rules=rules)
+    history = [
+        ChatLine(now - timedelta(days=1), "我上周四有个面试", 1),
+        ChatLine(now - timedelta(minutes=1), "我这周四还有个面试", 2),
+        ChatLine(now, "我周五也有个面试"),
+    ]
+    prompt = build_chat_prompt(now, "空闲", "小周", history, read_watermark_seq=2)
+    try:
+        response = await provider.complete(Request("fake", prompt, "none", 256))
+    finally:
+        await clock.close()
+
+    assert response.content is not None
+    snapshot = PromiseSnapshot(due_promises=[], validation_basis=now, date_rules=rules)
+    result = chat_output_for(snapshot).model_validate_json(response.content)
+    assert [promise.when_text for promise in result.promises] == ["这周四晚上"]
+
+
+@pytest.mark.asyncio
 async def test_terminal_fake_uses_sunday_snapshot_after_crossing_into_monday() -> None:
     basis = datetime(2026, 11, 29, 23, 59, 59, tzinfo=TZ)
     called_at = basis + timedelta(seconds=2)

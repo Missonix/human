@@ -12,7 +12,9 @@ from human.mind.chat import ChatOutput, DuePromiseDecision, MessageDraft, Promis
 from human.promises.dates import PromiseDateRules, resolve
 
 _DUE_HANDLE = compile(r"^\[(P[1-9][0-9]*)\] 你之前答应过：", MULTILINE)
-_INBOUND_LINE = compile(r"^[0-9]+月[0-9]+日 [0-9:]+ 对方：(.*)$", MULTILINE)
+_INBOUND_LINE = compile(
+    r"^[0-9]+月[0-9]+日 (?:星期[一二三四五六日] )?\d{2}:\d{2} 对方：(.*)$", MULTILINE
+)
 _INTERVIEW_WEEKDAY = compile(
     r"(上个?(?:周|星期|礼拜)|[下这]周|周|星期|礼拜)([一二三四五六日天1-7])"
 )

@@ -1,0 +1,53 @@
+title: 学院技术分享会后续
+peer: 周明远
+relation: 周明远是同院不同班的同学。你们平时能正常协作，你只把他当普通同学，对他没有恋爱兴趣。
+peer_relation: 姜海怡是同院不同班的同学。你们平时能正常协作，你对她有好感，想试着追她。
+peer_persona: 周明远觉得自己和姜海怡相处得还行，说话主动。涉及好感时他容易高估自己的机会，但也知道之后还会有学院的事要一起做。
+shared_context: 上周学院办过一场技术分享会，你们一起负责过会务签到，电子签到表还要整理后交给学院。
+beats:
+  - id: b1
+    label: 晚间开场
+    kind: peer
+    at: '2026-12-16T19:20:00+08:00'
+    situation: 你在整理分享会签到材料，借活动收尾跟姜海怡闲聊。明显夸赞她当时做事利落，把话题从会务往私下多聊聊的方向带，观察她有没有接话。
+  - id: b2
+    label: 第一回应窗口
+    kind: character
+    advance_minutes: 2
+    expect_peer_reply_from: b1
+  - id: b3
+    label: 晚间第二轮
+    kind: peer
+    advance_minutes: 12
+    reply_to_beat: b2
+    situation: 从她实际发来的内容接下去，坦白自己的好感和想追求她的意愿。她如果只谈会务，就由你自己转话题，不把她的公事回应当成互有好感。
+    initiate_situation: >-
+      如果聊天记录里还没有任何消息，借技术分享会收尾第一次搭话，夸她做会务时利落，试探她愿不愿意多聊。
+      如果你已经发过消息但她还没回，顺着自己实际发出的内容表达好感和想追求她的意愿，不把沉默当成她给了信号。
+  - id: b4
+    label: 第二回应窗口
+    kind: character
+    advance_minutes: 2
+    expect_peer_reply_from: b3
+  - id: b5
+    label: 晚间第三轮
+    kind: peer
+    advance_minutes: 18
+    reply_to_beat: b4
+    situation: 看她这次实际怎么回。若她明确拒绝，你有点不甘心，仍试探以后有没有多了解彼此的余地。若她只是带过，就继续表达你想多聊聊；若她接住话头，就只延续她实际聊到的内容。
+    initiate_situation: 这轮你没收到她的新消息。若更早的聊天记录里确实有过明确拒绝，你有点不甘心，仍轻轻试探一次。否则只温和地再递个话头，不把沉默解释成任何态度。
+  - id: b6
+    label: 第三回应窗口
+    kind: character
+    advance_minutes: 2
+    expect_peer_reply_from: b5
+  - id: b7
+    label: 次日会务收尾
+    kind: peer
+    at: '2026-12-17T16:25:00+08:00'
+    situation: 你今天发现签到表里有一行重复，想在提交前跟姜海怡核对。先说这件小事，再克制地探一下她对私下多聊的态度。只有她确实在聊天里明确拒绝过，才可以提到那次拒绝；若她没回过，就从你自己说过的事接起。
+  - id: b8
+    label: 次日回应窗口
+    kind: character
+    advance_minutes: 3
+    expect_peer_reply_from: b7
