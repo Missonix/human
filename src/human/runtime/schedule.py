@@ -6,6 +6,8 @@ from typing import Literal
 
 from human.config import RuntimeConfig
 from human.core.clock import TZ
+from human.persona import CharacterPack
+from human.world.calendar import day_context, scheduled_wake
 
 type Activity = Literal["睡觉", "上课", "空闲"]
 
@@ -25,6 +27,21 @@ def activity_at(now: datetime, settings: RuntimeConfig) -> Activity:
     ):
         return "上课"
     return "空闲"
+
+
+def character_activity_at(now: datetime, pack: CharacterPack) -> str:
+    """Resolve the 0005 prompt activity from the role's own hours and obligations."""
+    local = now.astimezone(TZ)
+    for event in day_context(pack.calendar, local).fixed_events:
+        if event.start_at <= local < event.end_at:
+            return "上课" if event.kind == "class" else event.title
+    day = local.date()
+    wake, _ = scheduled_wake(pack.calendar, day, first=day == pack.origin_at.astimezone(TZ).date())
+    wall_time = local.time()
+    sleep = pack.calendar.sleep_at
+    if sleep < wake.time():
+        return "睡觉" if sleep <= wall_time < wake.time() else "空闲"
+    return "睡觉" if wall_time >= sleep or local < wake else "空闲"
 
 
 def awake_at_or_after(at: datetime, settings: RuntimeConfig) -> datetime:

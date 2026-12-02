@@ -1,0 +1,15 @@
+initial:
+- subject: self
+  fact_key: residence
+  value_type: str
+  value: home
+  statement: 你住在南京家里。
+  effective_from: '2026-11-26T00:00:00+08:00'
+  source_event_key: origin
+- subject: self
+  fact_key: work
+  value_type: str
+  value: bookshop
+  statement: 你最近轮白班，下班后会整理家里的旧书。
+  effective_from: '2026-11-26T00:00:00+08:00'
+  source_event_key: origin

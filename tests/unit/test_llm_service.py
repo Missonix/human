@@ -43,8 +43,18 @@ from human.llm.provider import (
     Usage,
 )
 from human.llm.service import LLM
-from human.mind.chat import ChatLine, ChatOutput, build_chat_prompt
+from human.mind.chat import (
+    ChatLine,
+    ChatOutput,
+    DuePromise,
+    PromiseSnapshot,
+    build_chat_prompt,
+    chat_output_for,
+)
+from human.persona import load_character
+from human.promises.dates import PromiseDateRules
 from human.store.llm_ledger import CallOutcome, CallRequest, LedgerEvent, LLMLedger, Reservation
+from human.world.fast_forward import advance_world, initial_world_state
 
 
 class Output(BaseModel):
@@ -420,6 +430,76 @@ async def test_missing_usage_is_charged_without_overwriting_platform_cost(
         assert outcome.input_tokens == (None if missing else 0)
         assert outcome.payload.get("usage_missing", False) is missing
     finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+async def test_world_context_keeps_provider_prefix_stable_across_dates_and_promises(settings):
+    pack = load_character()
+    initial = initial_world_state(pack, world_seed=7, rules_version="m3-v1")
+    cases = [
+        ("2026-11-26T08:00:00+08:00", 0, "考过两次六级"),
+        ("2026-12-13T08:00:00+08:00", 0, "考过三次六级"),
+        ("2027-02-21T08:00:00+08:00", 0, "大四下学期"),
+        ("2026-12-13T08:00:00+08:00", 1, "考过三次六级"),
+        ("2026-12-13T08:00:00+08:00", 2, "考过三次六级"),
+    ]
+    turns = []
+    for stamp, count, expected in cases:
+        now = datetime.fromisoformat(stamp)
+        state = advance_world(initial, now).state
+        due = [
+            DuePromise(
+                handle=f"P{index}",
+                promise_id=UUID(int=index),
+                run_seq=index,
+                topic=f"第 {index} 件事",
+                when_text="今天",
+            )
+            for index in range(1, count + 1)
+        ]
+        output = chat_output_for(
+            PromiseSnapshot(due_promises=due, validation_basis=now, date_rules=PromiseDateRules())
+        )
+        prompt = build_chat_prompt(
+            now,
+            "空闲",
+            "小陈",
+            [],
+            read_watermark_seq=0,
+            due_promises=due,
+            voice=pack.voice,
+            world_context=state,
+        )
+        turns.append((prompt, output, expected, [entry.handle for entry in due]))
+    responses = [
+        Response(json.dumps(output.model_json_schema()["example"], ensure_ascii=False), "stop")
+        for _, output, _, _ in turns
+    ]
+    clock, provider, _, service = rig(settings, *responses)
+    try:
+        await clock.advance(timedelta(0))
+        for prompt, output, _, _ in turns:
+            task = clock.spawn(
+                service.call(route="chat", messages=prompt, output=output), name="chat"
+            )
+            await clock.advance(timedelta(0))
+            task.result()
+        systems = []
+        prefixes = []
+        for request, (_, _, expected, handles) in zip(provider.requests, turns, strict=True):
+            system, turn = (message["content"] for message in request.messages)
+            assert isinstance(system, str) and isinstance(turn, str)
+            assert expected in turn
+            prefix, example = system.split("请只输出一个 json 对象。样例：", 1)
+            assert [row["handle"] for row in json.loads(example)["due_promises"]] == handles
+            systems.append(system.encode("utf-8"))
+            prefixes.append(prefix.encode("utf-8"))
+        assert len(set(systems[:3])) == 1
+        assert len(set(prefixes)) == 1
+        assert prefixes[0].startswith(pack.voice.fixed_system_prefix.encode("utf-8"))
+    finally:
+        await service.close()
         await clock.close()
 
 

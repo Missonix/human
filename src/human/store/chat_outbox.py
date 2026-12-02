@@ -185,7 +185,7 @@ async def _record_decision(tx: ChatTransaction, thought: Thought, output: ChatOu
             thought.conversation_id,
             Jsonb(thought.input_snapshot),
             Jsonb(output.model_dump(mode="json")),
-            "m2a-provisional",
+            thought.result.get("persona_version", "m2a-provisional"),
             "m2a-chat",
             "m2a-runtime",
             thought.result["model"],

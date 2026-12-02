@@ -1,0 +1,90 @@
+wake_at: '10:00'
+sleep_at: 01:30
+school_wake_at: 07:40
+first_wake_at: 08:00
+normal_sleep_at: 01:30
+weekend_home:
+  anchor: 2026-11-28
+  every_weeks: 2
+  arrive_at: '11:30'
+  leave_at: '19:00'
+terms:
+- start_at: '2026-09-07T00:00:00+08:00'
+  phase: fall_term
+  semester: 大四上学期
+  residence: dorm
+  end_at: '2027-01-04T00:00:00+08:00'
+- start_at: '2027-01-04T00:00:00+08:00'
+  phase: finals
+  semester: 大四上学期
+  residence: dorm
+  end_at: '2027-01-16T00:00:00+08:00'
+- start_at: '2027-01-16T00:00:00+08:00'
+  phase: end_of_term
+  semester: 大四上学期
+  residence: dorm
+  end_at: '2027-01-18T00:00:00+08:00'
+- start_at: '2027-01-18T00:00:00+08:00'
+  phase: winter_break
+  semester: 寒假
+  residence: home
+  end_at: '2027-02-21T00:00:00+08:00'
+- start_at: '2027-02-21T00:00:00+08:00'
+  phase: spring_term
+  semester: 大四下学期
+  residence: dorm
+events:
+- key: cet6_exam
+  title: 英语六级考试
+  start_at: '2026-12-12T15:00:00+08:00'
+  end_at: '2026-12-12T17:25:00+08:00'
+  hard: true
+  location: 考场
+- key: xiaoyu_kaoyan
+  title: 小雨考研初试
+  start_at: '2026-12-19T08:30:00+08:00'
+  end_at: '2026-12-20T17:00:00+08:00'
+  hard: false
+- key: finals
+  title: 期末周
+  start_at: '2027-01-04T00:00:00+08:00'
+  end_at: '2027-01-16T00:00:00+08:00'
+  hard: false
+- key: winter_home
+  title: 寒假开始，在家住
+  start_at: '2027-01-18T00:00:00+08:00'
+  end_at: '2027-01-19T00:00:00+08:00'
+  hard: false
+- key: new_years_eve
+  title: 除夕，在外婆家过年
+  start_at: '2027-02-05T00:00:00+08:00'
+  end_at: '2027-02-06T00:00:00+08:00'
+  hard: false
+- key: spring_festival
+  title: 春节，在外婆家过年
+  start_at: '2027-02-06T00:00:00+08:00'
+  end_at: '2027-02-07T00:00:00+08:00'
+  hard: false
+- key: lantern_festival
+  title: 元宵
+  start_at: '2027-02-20T00:00:00+08:00'
+  end_at: '2027-02-21T00:00:00+08:00'
+  hard: false
+- key: return_to_campus
+  title: 返校报到，大四下学期开始
+  start_at: '2027-02-21T00:00:00+08:00'
+  end_at: '2027-02-22T00:00:00+08:00'
+  hard: false
+classes:
+- key: major_elective
+  title: 专业选修课
+  weekday: 1
+  start_at: 08:05
+  end_at: 09:40
+  location: 教室
+- key: general_elective
+  title: 通识选修课
+  weekday: 3
+  start_at: '13:30'
+  end_at: '15:05'
+  location: 教室

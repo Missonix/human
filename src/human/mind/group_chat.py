@@ -25,14 +25,15 @@ from human.mind.chat import (
     LiteralText,
     NonEmptyText,
     ReplyChoice,
+    describe_world_context,
     history_idle_note,
     history_time_separator,
     quote_inline,
 )
-from human.persona.provisional import CORE_PERSONA
+from human.persona import CharacterVoice, load_character
+from human.world.fast_forward import WorldState
 
-JIANG_NAME = "姜海怡"
-JIANG_MEMBER_ID = "jiang"
+_GROUP_MEMBER_ID = "jiang"
 _MESSAGE_ID = re.compile(r"#[1-9][0-9]*")
 _DISPLAY_NAME_LINE_BREAK = re.compile(r"[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 _DISPLAY_NAME_MENTION_PREFIX = re.compile(r"^(?:@\s*)+")
@@ -44,8 +45,7 @@ _DRAFT_INSTRUCTIONS = (
     "普通群发保持 reply_to 为 null、mentions 为 []。"
     "要正式提醒对方就用 mentions，正文写 @称呼 只是台词。"
 )
-_GROUP_SYSTEM_PROMPT = (
-    f"{CORE_PERSONA}\n\n"
+_GROUP_INSTRUCTIONS = (
     "你正在看 QQ 群聊。别人正聊得来、你没什么想接时，通常继续看（seen_no_reply）。"
     "有兴趣、被点名、被误会，或者确实有自己的话想说时，就自然接一句。"
     "按你和各个群友的亲疏调整语气和接话意愿。只用群里公开的事实和群聊记录。"
@@ -88,14 +88,28 @@ class GroupMember:
         object.__setattr__(self, "display_name", _normalize_display_name(self.display_name))
 
 
-def validate_group_members(members: Sequence[GroupMember]) -> None:
-    member_ids = {JIANG_MEMBER_ID}
-    names = {JIANG_NAME, "我"}
+def legacy_group_voice() -> CharacterVoice:
+    voice = load_character().voice
+    if _GROUP_MEMBER_ID not in voice.group_member_aliases:
+        raise ValueError("历史群聊脚本需要角色包声明 jiang 群成员别名。")
+    return voice.model_copy(update={"self_member_id": _GROUP_MEMBER_ID})
+
+
+def _self_ids(voice: CharacterVoice) -> set[str]:
+    return {voice.slug, voice.self_member_id, *voice.group_member_aliases}
+
+
+def validate_group_members(
+    members: Sequence[GroupMember], *, voice: CharacterVoice | None = None
+) -> None:
+    voice = voice if voice is not None else legacy_group_voice()
+    member_ids = _self_ids(voice)
+    names = {voice.display_name, "我"}
     for member in members:
         if not member.member_id or member.member_id in member_ids:
-            raise ValueError("群成员 ID 不能为空、重复或使用姜海怡的保留 ID。")
+            raise ValueError(f"群成员 ID 不能为空、重复或使用{voice.display_name}的保留 ID。")
         if not member.display_name or member.display_name in names:
-            raise ValueError("群成员称呼不能为空、重复或使用「姜海怡」「我」。")
+            raise ValueError(f"群成员称呼不能为空、重复或使用「{voice.display_name}」「我」。")
         member_ids.add(member.member_id)
         names.add(member.display_name)
     if any(name.startswith("@") and name[1:].strip() in names for name in names):
@@ -104,7 +118,7 @@ def validate_group_members(members: Sequence[GroupMember]) -> None:
 
 @dataclass(frozen=True, slots=True)
 class GroupLine:
-    """A sent bubble. Only a confirmed Jiang send has two absent inbound fields."""
+    """A sent bubble. Only the character's confirmed send has two absent inbound fields."""
 
     message_id: str
     world_time: datetime
@@ -112,7 +126,7 @@ class GroupLine:
     speaker_id: str | None
     inbound_seq: int | None
     reply_to: str | None = None
-    mentions: tuple[str, ...] = ()  # Resolved member IDs, including JIANG_MEMBER_ID.
+    mentions: tuple[str, ...] = ()  # Resolved member IDs, including character aliases.
     group_public: bool = True
 
 
@@ -121,13 +135,15 @@ class GroupTurnSnapshot:
     members: tuple[GroupMember, ...]
     history: tuple[GroupLine, ...]
     historical_display_names: Mapping[str, str] = field(default_factory=dict, repr=False)
+    voice: CharacterVoice = field(default_factory=legacy_group_voice)
     valid_message_ids: frozenset[str] = field(init=False)
     _display_names: Mapping[str, str] = field(init=False, repr=False, compare=False)
     _member_ids: Mapping[str, str] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        validate_group_members(self.members)
-        names = {JIANG_MEMBER_ID: JIANG_NAME}
+        validate_group_members(self.members, voice=self.voice)
+        self_ids = _self_ids(self.voice)
+        names = {self.voice.self_member_id: self.voice.display_name}
         names.update((member.member_id, member.display_name) for member in self.members)
         historical: dict[str, str] = {}
         for member_id, display_name in self.historical_display_names.items():
@@ -136,10 +152,10 @@ class GroupTurnSnapshot:
                 not isinstance(member_id, str)
                 or not member_id.strip()
                 or not name
-                or name in {JIANG_NAME, "我"}
+                or name in {self.voice.display_name, "我"}
             ):
                 raise ValueError("历史署名必须有成员 ID 和有效称呼。")
-            if member_id not in names:
+            if member_id not in names and member_id not in self_ids:
                 historical[member_id] = name
         # Reserve names with or without leading @ so a historical label cannot resolve as a mention.
         used_names = {_DISPLAY_NAME_MENTION_PREFIX.sub("", name) for name in names.values()}
@@ -154,7 +170,7 @@ class GroupTurnSnapshot:
             historical[member_id] = label
             used_names.add(key)
         for line in self.history:
-            if line.speaker_id == JIANG_MEMBER_ID or (
+            if line.speaker_id in self_ids or (
                 line.speaker_id is not None
                 and line.speaker_id not in names
                 and line.speaker_id not in historical
@@ -176,7 +192,12 @@ class GroupTurnSnapshot:
         return tuple(self._member_ids)
 
     def display_name_for(self, speaker_id: str | None) -> str:
-        return self._display_names[JIANG_MEMBER_ID if speaker_id is None else speaker_id]
+        if speaker_id is None or self.is_self(speaker_id):
+            return self.voice.display_name
+        return self._display_names[speaker_id]
+
+    def is_self(self, member_id: str) -> bool:
+        return member_id in _self_ids(self.voice)
 
     def history_display_name_for(self, speaker_id: str | None) -> str:
         if speaker_id is not None and speaker_id in self.historical_display_names:
@@ -194,6 +215,7 @@ def build_group_snapshot(
     watermark_seq: int,
     history_limit: int = 30,
     historical_display_names: Mapping[str, str] | None = None,
+    voice: CharacterVoice | None = None,
 ) -> GroupTurnSnapshot:
     """Filter this group's history once, retaining the numbers assigned on send."""
     if type(watermark_seq) is not int or watermark_seq < 0:
@@ -221,7 +243,10 @@ def build_group_snapshot(
         visible.append(line)
     visible.sort(key=lambda line: line.world_time.astimezone(UTC))
     return GroupTurnSnapshot(
-        tuple(members), tuple(visible[-history_limit:]), historical_display_names or {}
+        tuple(members),
+        tuple(visible[-history_limit:]),
+        historical_display_names or {},
+        voice if voice is not None else legacy_group_voice(),
     )
 
 
@@ -379,7 +404,7 @@ def _draft_example(required_mention: str | None = None) -> JsonDict:
 
 
 def group_chat_output_for(snapshot: GroupTurnSnapshot) -> type[GroupChatOutput]:
-    """Bind the candidate output schema to what Jiang sees in this turn."""
+    """Bind the candidate output schema to what the character sees in this turn."""
     example: JsonDict = {
         "reply": "now",
         "later_minutes": None,
@@ -408,7 +433,7 @@ def _validate_required_mention(
 
 
 def _actor_name(snapshot: GroupTurnSnapshot, speaker_id: str) -> str:
-    if speaker_id is None or speaker_id == JIANG_MEMBER_ID:
+    if speaker_id is None or snapshot.is_self(speaker_id):
         raise ValueError("群友发言人必须是当前群成员。")
     try:
         return snapshot.display_name_for(speaker_id)
@@ -480,7 +505,7 @@ def _history_lines(
         metadata.extend(
             f"@{snapshot.history_display_name_for(member_id)}"
             for member_id in line.mentions
-            if member_id in historical_and_current_ids
+            if member_id in historical_and_current_ids or snapshot.is_self(member_id)
         )
         if metadata:
             row += f"（{'，'.join(metadata)}）"
@@ -524,9 +549,16 @@ def build_group_prompt(
     cue: str | None = None,
     observed_at: datetime | None = None,
     public_context: str | None = None,
+    voice: CharacterVoice | None = None,
+    world_context: WorldState | str | None = None,
 ) -> list[Message]:
+    voice = snapshot.voice if voice is None else voice
+    if voice.slug != snapshot.voice.slug or voice.display_name != snapshot.voice.display_name:
+        raise ValueError("群聊提示词与可见快照必须使用同一角色。")
     rows = _public_context(now, group_name, public_context)
     rows.append("你此刻没什么事。" if activity == "空闲" else f"你此刻在{activity}。")
+    if near_context := describe_world_context(voice, world_context):
+        rows.append(near_context)
     rows.append("群成员：")
     for member in snapshot.members:
         relation = f"（{quote_inline(member.relationship)}）" if member.relationship else ""
@@ -535,7 +567,7 @@ def build_group_prompt(
         rows.append(cue_text)
     rows.extend(_history_lines(snapshot, now, speaker_id=None))
     return [
-        {"role": "system", "content": _GROUP_SYSTEM_PROMPT},
+        {"role": "system", "content": f"{voice.fixed_system_prefix}\n\n{_GROUP_INSTRUCTIONS}"},
         {"role": "user", "content": "\n".join(rows)},
     ]
 

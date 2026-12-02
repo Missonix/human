@@ -421,6 +421,7 @@ async def create_database(
 
 
 async def _initialize(conn: _Admin, config: Config) -> None:
+    voice = config.character_pack.voice
     clock: Clock = RealClock()
     if config.clock.mode == ClockMode.SIM:
         clock = SimClock(config.clock.start or clock.now())
@@ -438,7 +439,7 @@ async def _initialize(conn: _Admin, config: Config) -> None:
         world_time = clock.now()
         await conn.execute(
             "INSERT INTO public.characters (id, slug, display_name) VALUES (%s, %s, %s)",
-            (character_id, config.character, "姜海怡"),
+            (character_id, voice.slug, voice.display_name),
         )
         await conn.execute(
             "INSERT INTO public.character_state (character_id, life_progress_at) VALUES (%s, %s)",

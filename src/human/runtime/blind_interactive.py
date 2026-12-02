@@ -32,8 +32,11 @@ from human.mind.chat import (
     history_time_separator,
     quote_inline,
 )
+from human.persona import CharacterVoice
 from human.runtime.blind import (
+    _HISTORICAL_CHARACTER,
     _Billing,
+    _BlindScript,
     _load_script_models,
     _Metrics,
     _publish_results,
@@ -41,11 +44,12 @@ from human.runtime.blind import (
     _reserve_output_directory,
     _Round,
     _run_chain_workers,
+    _script_voice,
     _ScriptTurn,
     _technical_result,
     _validate_models,
 )
-from human.runtime.schedule import activity_at
+from human.runtime.schedule import character_activity_at
 
 _ROOT = Path(__file__).resolve().parents[3]
 _SCRIPTS = _ROOT / "tests" / "fixtures" / "blind_interactive"
@@ -125,9 +129,7 @@ class _PeerBeat(_Beat):
 type _ScriptBeat = Annotated[_CharacterBeat | _PeerBeat, Field(discriminator="kind")]
 
 
-class _Script(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class _Script(_BlindScript):
     title: NonEmptyText
     peer: NonEmptyText
     relation: NonEmptyText
@@ -194,9 +196,9 @@ class PeerOutput(BaseModel):
 
 _PEER_SYSTEM_PROMPT = (
     "你在 QQ 私聊里扮演对方。按你此刻的处境和人设真实地接话或开场。"
-    "用日常 QQ 口语短句，发 1–3 条，不加句号，不用书面腔，不替姜海怡做心理辅导。\n"
+    "用日常 QQ 口语短句，发 1–3 条，不加句号，不用书面腔，不替{display_name}做心理辅导。\n"
     "只能引用本段聊天里实际出现过的消息和双方共同知道的事实。"
-    "绝不编造没发生过的共同往事，绝不替姜海怡断言她没说出口的话或情绪。"
+    "绝不编造没发生过的共同往事，绝不替{display_name}断言她没说出口的话或情绪。"
     "绝不约线下见面、索要照片或自拍、要求打语音。"
     "你只需要演好对方，不替盲评评委判断好坏。不要复述人设和处境指令。\n"
     '这拍轮到你发消息，reply 选 "now"。messages 中每条用 key（m1、m2、m3）和 text。'
@@ -216,8 +218,9 @@ def _build_peer_prompt(
     history: Sequence[ChatLine],
     target: _SentTurn | None,
 ) -> list[Message]:
+    display_name = script.voice.display_name
     context = [
-        f"你叫 {quote_inline(script.peer)}，和你聊天的人叫姜海怡。",
+        f"你叫 {quote_inline(script.peer)}，和你聊天的人叫{display_name}。",
         f"你的身份、性格和说话风格：{script.peer_persona}",
         f"你所知道的关系：{script.peer_relation}",
     ]
@@ -235,12 +238,14 @@ def _build_peer_prompt(
         elapsed_text = f"{minutes} 分钟"
         if remainder:
             elapsed_text += f" {_duration(remainder)}"
-        context.append(f"距姜海怡发出这些消息已过 {elapsed_text}。")
-        context.append(f"你这次要回应的是姜海怡在 {target.at:%m月%d日 %H:%M:%S} 发的以下消息：")
+        context.append(f"距{display_name}发出这些消息已过 {elapsed_text}。")
+        context.append(
+            f"你这次要回应的是{display_name}在 {target.at:%m月%d日 %H:%M:%S} 发的以下消息："
+        )
         context.extend(quote_inline(text) for text in target.messages)
     context.append(
         "以下是本段实际发出的私聊记录。标为「我」的是你自己发的，"
-        "标为「姜海怡」的是和你聊天的人发的。"
+        f"标为「{display_name}」的是和你聊天的人发的。"
     )
     if not history:
         context.append("目前还没有聊过。")
@@ -250,7 +255,7 @@ def _build_peer_prompt(
             if (separator := history_time_separator(previous_at, line.world_time)) is not None:
                 context.append(separator)
         local = line.world_time.astimezone(TZ)
-        speaker = "我" if line.inbound_seq is not None else "姜海怡"
+        speaker = "我" if line.inbound_seq is not None else display_name
         context.append(
             f"{local:%m月%d日} 星期{_WEEKDAYS[local.weekday()]} "
             f"{local:%H:%M} {speaker}：{quote_inline(line.text)}"
@@ -260,7 +265,7 @@ def _build_peer_prompt(
         if (idle_note := history_idle_note(previous_at, at, subject="上一条消息")) is not None:
             context.append(idle_note)
     return [
-        {"role": "system", "content": _PEER_SYSTEM_PROMPT},
+        {"role": "system", "content": _PEER_SYSTEM_PROMPT.format(display_name=display_name)},
         {"role": "user", "content": "\n".join(context)},
     ]
 
@@ -505,7 +510,7 @@ async def _character_turn(
         relationship += f"\n你们共同知道：{script.shared_context}"
     prompt = build_chat_prompt(
         at,
-        activity_at(at, config.runtime),
+        character_activity_at(at, config.character_pack),
         script.peer,
         chain.history,
         read_watermark_seq=chain.inbound_seq,
@@ -514,6 +519,7 @@ async def _character_turn(
         proactive_cue=cue if proactive else None,
         reply_cue=cue if not proactive else None,
         history_limit=_INTERACTIVE_HISTORY_LIMIT,
+        voice=script.voice,
     )
     attempt = _Attempt(
         beat.id, at, kind, "candidate", inbound=inbound, proactive=proactive, waiting=waiting
@@ -523,7 +529,9 @@ async def _character_turn(
         chain.handled_peer_beats.update(chain.unread_by_beat)
         chain.unread_by_beat.clear()
     if output is None:
-        chain.add_item("candidate_failed", beat.id, at, "（姜海怡生成失败）", kind)
+        chain.add_item(
+            "candidate_failed", beat.id, at, f"（{script.voice.display_name}生成失败）", kind
+        )
         return
 
     attempt.result.reply = output.reply
@@ -570,7 +578,7 @@ async def _peer_turn(chain: _Chain, llm: LLM, script: _Script, model: str, beat:
                 "skipped",
                 beat.id,
                 at,
-                "（姜海怡此前未发消息，对方回复拍跳过）",
+                f"（{script.voice.display_name}此前未发消息，对方回复拍跳过）",
                 reason="character_did_not_send",
             )
             return
@@ -676,14 +684,18 @@ async def _probe_chains(
 
 
 def _load_scripts(
-    *, script_ids: Sequence[str] | None = None, model_names: Pattern[str] | None = None
+    *,
+    script_ids: Sequence[str] | None = None,
+    model_names: Pattern[str] | None = None,
+    directory: Path | None = None,
+    character_root: Path | None = None,
 ) -> dict[str, _Script]:
     return _load_script_models(
-        _SCRIPTS,
+        directory or _SCRIPTS,
         _Script,
-        "tests/fixtures/blind_interactive",
         script_ids=script_ids,
         model_names=model_names,
+        character_root=character_root,
     )
 
 
@@ -814,8 +826,15 @@ def _review_items(
     return public
 
 
-def _review_markdown(scripts: list[_ReviewScript], letters: tuple[str, ...]) -> str:
-    lines = ["# 私聊动态双向盲评"]
+def _review_markdown(
+    scripts: list[_ReviewScript],
+    letters: tuple[str, ...],
+    voice: CharacterVoice,
+    model_names: Pattern[str],
+) -> str:
+    display_name = model_names.sub("…", voice.display_name)
+    prefix = "" if voice.slug == _HISTORICAL_CHARACTER else display_name
+    lines = [f"# {prefix}私聊动态双向盲评"]
     for script in scripts:
         lines.append(f"\n## {script['title']}（{script['id']}）")
         lines.append(f"\n{script['relation']}")
@@ -833,8 +852,8 @@ def _review_markdown(scripts: list[_ReviewScript], letters: tuple[str, ...]) -> 
                     lines.append(f"\n#### {beat_id} · {labels[beat_id]}{suffix}\n")
                     previous = beat_id, kind
                 speaker = {
-                    "character_message": "姜海怡　",
-                    "character_decision": "姜海怡　",
+                    "character_message": f"{display_name}　",
+                    "character_decision": f"{display_name}　",
                     "peer_message": f"{script['peer']}　",
                     "cue": "客观处境　",
                 }.get(item["kind"], "")
@@ -857,6 +876,7 @@ def _write_results(
     peer_model: str,
     model_names: Pattern[str],
     letters: tuple[str, ...],
+    voice: CharacterVoice,
 ) -> None:
     review: list[_ReviewScript] = []
     chain_rows: list[_ChainStat] = []
@@ -964,7 +984,9 @@ def _write_results(
             "metrics": {model: record.summary() for model, record in metrics.items()},
         },
         {"mode": "interactive", "run_id": out.name, "letters": list(letters), "scripts": review},
-        _review_markdown(review, letters),
+        _review_markdown(review, letters, voice, model_names),
+        voice,
+        model_names,
     )
 
 
@@ -976,6 +998,7 @@ async def run_blind_interactive(
     peer_model: str = DEFAULT_PEER_MODEL,
     script_ids: Sequence[str] | None = None,
     provider: Provider | None = None,
+    scripts_directory: Path | None = None,
 ) -> None:
     reasoning_efforts = _validate_models(config, models)
     if peer_model not in config.llm.models:
@@ -987,17 +1010,25 @@ async def run_blind_interactive(
     output_name = out.name
     out = out.resolve()
     root = _VAR_ROOT.resolve()
-    if out.parent != root:
+    if out == root or (scripts_directory is None and out.parent != root):
         raise ConfigError("请将动态盲评输出指定为仓库 var/blind/ 下的直接子目录。")
     if model_names.search(output_name) or model_names.search(out.name):
         raise ConfigError("动态盲评输出目录名含有模型名，请改名。")
-    scripts = _load_scripts(script_ids=script_ids, model_names=model_names)
+    scripts = _load_scripts(
+        script_ids=script_ids,
+        model_names=model_names,
+        directory=scripts_directory,
+        character_root=config.character_root,
+    )
+    voice = _script_voice(config, scripts.values())
     if any(model_names.search(beat.id) for script in scripts.values() for beat in script.beats):
         raise ConfigError("动态盲评节拍 ID 含有模型名，请改名。")
 
     letters = tuple(ascii_uppercase[: len(models)])
     # Share the var/ ancestor lock with the static command.
-    with _reserve_output_directory(out, root=root.parent) as staging:
+    with _reserve_output_directory(
+        out, root=root.parent, allow_external=scripts_directory is not None
+    ) as staging:
         rng = Rng(config.random.seed)
         answers = {}
         for script_id in scripts:
@@ -1032,4 +1063,5 @@ async def run_blind_interactive(
             peer_model,
             model_names,
             letters,
+            voice,
         )

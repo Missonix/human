@@ -1,0 +1,9 @@
+wake_at: 08:30
+sleep_at: '23:30'
+first_wake_at: 08:30
+normal_sleep_at: '23:30'
+terms:
+- start_at: '2026-01-01T00:00:00+08:00'
+  phase: bookshop
+  semester: 书店工作
+  residence: home

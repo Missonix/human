@@ -1,0 +1,51 @@
+slug: lin-su
+display_name: 林素
+nickname: 小林
+origin_at: '2026-11-26T00:00:00+08:00'
+birthday: 2001-05-09
+group_member_aliases:
+- lin
+location:
+  city: 南京
+  latitude: 32.0603
+  longitude: 118.7969
+  monthly_fallback_weather:
+    1:
+      temperature_c: 4
+      precipitation_mm: 1.6
+    2:
+      temperature_c: 6
+      precipitation_mm: 1.8
+    3:
+      temperature_c: 11
+      precipitation_mm: 2.5
+    4:
+      temperature_c: 17
+      precipitation_mm: 2.9
+    5:
+      temperature_c: 22
+      precipitation_mm: 3.4
+    6:
+      temperature_c: 26
+      precipitation_mm: 6.5
+    7:
+      temperature_c: 30
+      precipitation_mm: 7
+    8:
+      temperature_c: 29
+      precipitation_mm: 5.2
+    9:
+      temperature_c: 25
+      precipitation_mm: 3
+    10:
+      temperature_c: 19
+      precipitation_mm: 1.9
+    11:
+      temperature_c: 13
+      precipitation_mm: 1.7
+    12:
+      temperature_c: 7
+      precipitation_mm: 1.2
+body:
+  cold_sensitivity: 0.9
+  period_cycle_days: 30

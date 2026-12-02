@@ -8,7 +8,7 @@ from math import isfinite
 from pathlib import Path
 from re import fullmatch
 from time import monotonic
-from typing import Annotated, Literal, cast
+from typing import Annotated, Literal, TypedDict, cast
 
 import typer
 from psycopg import AsyncConnection, Error
@@ -26,6 +26,7 @@ from human.core.rng import Rng
 from human.llm import diagnostics
 from human.llm.provider import Provider
 from human.llm.service import open_ledger
+from human.persona import load_character
 from human.runtime.blind import run_blind
 from human.runtime.blind_group import DEFAULT_MEMBER_MODEL, run_blind_group
 from human.runtime.blind_interactive import DEFAULT_PEER_MODEL, run_blind_interactive
@@ -43,6 +44,10 @@ llm_commands = typer.Typer(no_args_is_help=True)
 app.add_typer(llm_commands, name="llm")
 
 ConfigOption = Annotated[Path | None, typer.Option("--config", help="环境 TOML 配置路径")]
+BlindScriptsDirectoryOption = Annotated[
+    Path | None,
+    typer.Option("--scripts-dir", file_okay=False, help="盲评 YAML 脚本目录，可配合自选输出位置"),
+]
 _ENVIRONMENT_NAMES = {
     Environment.SANDBOX: "沙盒",
     Environment.REHEARSAL: "排练",
@@ -91,6 +96,7 @@ async def _show_status(config: Config) -> None:
         applied, total = await migration_status(conn)
 
     typer.echo(f"环境：{_ENVIRONMENT_NAMES[config.environment]}（{config.environment.value}）")
+    typer.echo(f"角色：{config.character_pack.voice.display_name}")
     if config.clock.mode == ClockMode.SIM:
         typer.echo(f"时钟：模拟（sim）；生活进度：{_beijing_time(progress)}")
     else:
@@ -369,7 +375,8 @@ def _show_chat_activity(activity: Activity) -> None:
     content = (
         f"已读（至第 {activity.up_to_seq} 条）" if activity.kind == "read" else activity.content
     )
-    typer.echo(f"[{when:%m-%d %H:%M}] 姜海怡：{content}")
+    display_name = activity.display_name or load_character().voice.display_name
+    typer.echo(f"[{when:%m-%d %H:%M}] {display_name}：{content}")
 
 
 async def _chat(config: Config, name: str, *, fake: bool, speed: float) -> None:
@@ -459,12 +466,21 @@ def chat(
         )
 
 
+class _BlindScriptOptions(TypedDict, total=False):
+    scripts_directory: Path
+
+
+def _blind_script_options(directory: Path | None) -> _BlindScriptOptions:
+    return {} if directory is None else {"scripts_directory": directory}
+
+
 @app.command()
 def blind(
     ctx: typer.Context,
     models: Annotated[str, typer.Option(help="2–26 个候选模型，以逗号分隔")],
     out: Annotated[Path, typer.Option(file_okay=False)],
     scripts: Annotated[str | None, typer.Option(help="脚本 ID，以逗号分隔，省略运行全部")] = None,
+    scripts_dir: BlindScriptsDirectoryOption = None,
     allow_spend: Annotated[bool, typer.Option("--allow-spend")] = False,
     config: ConfigOption = None,
 ) -> None:
@@ -479,6 +495,7 @@ def blind(
                 [name.strip() for name in models.split(",")],
                 out,
                 script_ids=script_ids,
+                **_blind_script_options(scripts_dir),
             )
         )
         typer.echo(f"已生成盲评材料：{out}")
@@ -488,11 +505,12 @@ def blind(
 def blind_interactive(
     ctx: typer.Context,
     models: Annotated[str, typer.Option(help="2–26 个候选模型，以逗号分隔")],
-    out: Annotated[Path, typer.Option(file_okay=False, help="var/blind/ 下的新批次目录")],
+    out: Annotated[Path, typer.Option(file_okay=False, help="新批次目录，默认位于 var/blind/")],
     peer_model: Annotated[str, typer.Option(help="扮演聊天对方的固定模型")] = DEFAULT_PEER_MODEL,
     scripts: Annotated[
         str | None, typer.Option(help="动态脚本 ID，以逗号分隔，省略运行全部")
     ] = None,
+    scripts_dir: BlindScriptsDirectoryOption = None,
     allow_spend: Annotated[bool, typer.Option("--allow-spend")] = False,
     config: ConfigOption = None,
 ) -> None:
@@ -508,6 +526,7 @@ def blind_interactive(
                 out,
                 peer_model=peer_model.strip(),
                 script_ids=script_ids,
+                **_blind_script_options(scripts_dir),
             )
         )
         typer.echo(f"已生成动态盲评材料：{out}")
@@ -521,13 +540,14 @@ def _run_blind_command(operation: Coroutine[object, object, None]) -> None:
 def blind_group(
     ctx: typer.Context,
     models: Annotated[str, typer.Option(help="2–26 个候选模型，以逗号分隔")],
-    out: Annotated[Path, typer.Option(file_okay=False, help="var/blind/ 下的新批次目录")],
+    out: Annotated[Path, typer.Option(file_okay=False, help="新批次目录，默认位于 var/blind/")],
     member_model: Annotated[
         str, typer.Option(help="扮演所有群友的固定模型")
     ] = DEFAULT_MEMBER_MODEL,
     scripts: Annotated[
         str | None, typer.Option(help="群聊脚本 ID，以逗号分隔，省略运行全部")
     ] = None,
+    scripts_dir: BlindScriptsDirectoryOption = None,
     seed: Annotated[int | None, typer.Option(help="覆盖配置中的随机种子")] = None,
     concurrency: Annotated[int | None, typer.Option(min=1, help="独立对话链的并发数")] = None,
     allow_spend: Annotated[bool, typer.Option("--allow-spend")] = False,
@@ -547,6 +567,7 @@ def blind_group(
                 script_ids=script_ids,
                 seed=seed,
                 concurrency=concurrency,
+                **_blind_script_options(scripts_dir),
             )
         )
         typer.echo(f"已生成群聊盲评材料：{out}")

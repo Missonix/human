@@ -16,8 +16,9 @@ from human.core.errors import ConfigError, LifeProgressChanged, LLMFailure
 from human.core.rng import Rng
 from human.llm.provider import Provider
 from human.llm.service import LLM
-from human.mind.chat import build_chat_prompt, chat_output_for
-from human.runtime.schedule import activity_at
+from human.mind.chat import build_chat_prompt, chat_output_for, origin_world_context
+from human.persona import CharacterVoice
+from human.runtime.schedule import character_activity_at
 from human.store.chat import (
     ChatStore,
     Inbound,
@@ -48,6 +49,7 @@ from human.store.chat_outbox import (
     process_thought_done,
     recover_outbox,
 )
+from human.world.fast_forward import WorldState
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,9 +100,13 @@ class Life:
     store: ChatStore
     rng: Rng
     hook: Hook | None = None
+    voice: CharacterVoice = field(init=False)
+    _origin_context: WorldState = field(init=False, repr=False)
     handle: TaskHandle[None] = field(init=False)
 
     def __post_init__(self) -> None:
+        self.voice = self.store.config.character_pack.voice
+        self._origin_context = origin_world_context(self.voice.slug, self.voice.character_root)
         self._inputs: deque[Input] = deque()
         self._wake: ClockQueue[None] = self.clock.queue()
         self._thought_slots = self.clock.semaphore(
@@ -265,12 +271,13 @@ class Life:
         intent = inputs.thought
         async with self._thought_slots:
             async with self.store.transaction(self.clock, "拍摄私聊思考快照") as tx:
-                activity = activity_at(tx.now, self.store.config.runtime)
+                activity = character_activity_at(tx.now, self.store.config.character_pack)
                 prepared = await prepare_thought(tx, inputs, activity)
             if prepared is None:
                 self.wake()
                 return
             promises, snapshot = prepared
+            voice = self.voice
             prompt = build_chat_prompt(
                 promises.validation_basis,
                 activity,
@@ -280,8 +287,10 @@ class Life:
                 relationship=None,
                 due_promises=promises.due_promises,
                 proactive=intent.trigger == "promise",
+                voice=voice,
+                world_context=self._origin_context,
             )
-            payload: dict[str, object]
+            payload: dict[str, object] = {"persona_version": voice.persona_version}
             try:
                 result = await llm.call(
                     route="chat",
@@ -290,13 +299,13 @@ class Life:
                     trace_id=intent.trace_id,
                 )
             except LLMFailure as error:
-                payload = {"failure": type(error).__name__}
+                payload["failure"] = type(error).__name__
             else:
-                payload = {
-                    "output": result.output.model_dump(mode="json"),
-                    "model": result.model,
-                    "call_ids": [str(value) for value in result.call_ids],
-                }
+                payload.update(
+                    output=result.output.model_dump(mode="json"),
+                    model=result.model,
+                    call_ids=[str(value) for value in result.call_ids],
+                )
             async with self.store.transaction(self.clock, "提交私聊思考结果") as tx:
                 await complete_thought(tx, intent, payload, snapshot)
             self._check("before_thought_wake")

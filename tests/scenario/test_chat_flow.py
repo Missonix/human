@@ -61,7 +61,9 @@ class Scenario:
 
     async def history(self, peer: str = "小周") -> tuple[Activity, ...]:
         return await self._probe(
-            self.channel.history(Conversation(self.character_id, "cli_sim", "jiang-haiyi", peer))
+            self.channel.history(
+                Conversation(self.character_id, "cli_sim", self.config.character, peer)
+            )
         )
 
     async def select(self, query: str, params: tuple[object, ...] = ()) -> list[TupleRow]:
@@ -176,6 +178,32 @@ async def test_duplicate_and_burst_share_one_read_and_one_reply(sandbox_database
         context = chat.provider.requests[0].messages[1]["content"]
         assert isinstance(context, str)
         assert all(text in context for text in ("晚上去图书馆吗", "我打算去二楼", "你想坐哪里呀"))
+
+
+async def test_configured_lin_role_runs_through_the_0005_private_chat(database_factory) -> None:
+    config = (await database_factory(character="lin-su")).config
+    voice = config.character_pack.voice
+    cue = "我刚才没按约定来，隔了几小时才看到消息。"
+    reply = "知道了，我们下次提前说一声。"
+    async with _scenario(config, _reply(reply)) as chat:
+        chat.inbound(cue, 1)
+        await chat.advance(120)
+        assert await chat.select("SELECT slug, display_name FROM public.characters") == [
+            ("lin-su", "林素")
+        ]
+        assert await chat.select("SELECT self_account FROM public.conversations") == [("lin-su",)]
+        assert await chat.select("SELECT persona_version FROM public.decision_records") == [
+            (voice.persona_version,)
+        ]
+        activities = await chat.history()
+        assert _effects(activities) == [("read", 1), ("message", reply)]
+        assert [entry.display_name for entry in activities] == ["林素", "林素"]
+        (request,) = chat.provider.requests
+        system, context = (message["content"] for message in request.messages)
+        assert isinstance(system, str) and isinstance(context, str)
+        assert system.startswith(voice.fixed_system_prefix)
+        assert "南京" in system and "你（林素）" in context and cue in context
+        assert "姜海怡" not in system + context and "嘴硬" not in system
 
 
 async def test_in_process_resume_reschedules_paused_arrivals_once(sandbox_database: Config) -> None:

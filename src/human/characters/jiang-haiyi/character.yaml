@@ -1,0 +1,52 @@
+slug: jiang-haiyi
+display_name: 姜海怡
+nickname: 姜姜
+origin_at: '2026-11-26T00:00:00+08:00'
+birthday: 2004-10-17
+group_member_aliases:
+- jiang
+location:
+  city: 杭州
+  latitude: 30.2936
+  longitude: 119.9912
+  monthly_fallback_weather:
+    1:
+      temperature_c: 7
+      precipitation_mm: 2.1
+    2:
+      temperature_c: 9
+      precipitation_mm: 2.6
+    3:
+      temperature_c: 13
+      precipitation_mm: 4.2
+    4:
+      temperature_c: 19
+      precipitation_mm: 4
+    5:
+      temperature_c: 24
+      precipitation_mm: 4.9
+    6:
+      temperature_c: 27
+      precipitation_mm: 8.1
+    7:
+      temperature_c: 32
+      precipitation_mm: 5.9
+    8:
+      temperature_c: 31
+      precipitation_mm: 5.8
+    9:
+      temperature_c: 28
+      precipitation_mm: 4.7
+    10:
+      temperature_c: 23
+      precipitation_mm: 2.6
+    11:
+      temperature_c: 17
+      precipitation_mm: 2.4
+    12:
+      temperature_c: 10
+      precipitation_mm: 1.6
+body:
+  cold_sensitivity: 1.35
+  period_cycle_days: 30
+  last_period_start_date: 2026-11-16

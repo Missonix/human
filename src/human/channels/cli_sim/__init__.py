@@ -2,7 +2,7 @@
 
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Literal
 from uuid import UUID
@@ -33,6 +33,7 @@ class Activity:
     content: str | None = None
     client_ref: UUID | None = None
     up_to_seq: int | None = None
+    display_name: str | None = field(default=None, compare=False)
 
 
 class CliSim:
@@ -45,6 +46,7 @@ class CliSim:
         send_steps: Iterable[SendStep] = (),
     ) -> None:
         self._config = config
+        self._display_name = config.character_pack.voice.display_name
         self._clock = clock
         self.echo_client_ref = echo_client_ref
         self._send_steps = deque(send_steps)
@@ -81,7 +83,13 @@ class CliSim:
         sim_seq = int(row[0])
         self._activity.append(
             Activity(
-                conversation.channel_conversation_key, sim_seq, "message", now, text, echoed_ref
+                conversation.channel_conversation_key,
+                sim_seq,
+                "message",
+                now,
+                text,
+                echoed_ref,
+                display_name=self._display_name,
             )
         )
         receipt = Receipt(str(sim_seq), now)
@@ -114,7 +122,12 @@ class CliSim:
 
         self._activity.append(
             Activity(
-                conversation.channel_conversation_key, int(row[0]), "read", now, up_to_seq=up_to_seq
+                conversation.channel_conversation_key,
+                int(row[0]),
+                "read",
+                now,
+                up_to_seq=up_to_seq,
+                display_name=self._display_name,
             )
         )
 
@@ -153,7 +166,19 @@ class CliSim:
                         _address(conversation),
                     )
                 ).fetchall()
-        return tuple(Activity(conversation.channel_conversation_key, *row) for row in rows)
+        return tuple(
+            Activity(
+                conversation.channel_conversation_key,
+                seq,
+                kind,
+                delivered_at,
+                content,
+                client_ref,
+                up_to_seq,
+                self._display_name,
+            )
+            for seq, kind, delivered_at, content, client_ref, up_to_seq in rows
+        )
 
     def drain_activity(self) -> list[Activity]:
         activity, self._activity = self._activity, []

@@ -11,6 +11,7 @@ from yaml import safe_load
 from human.core.clock import TZ
 from human.expression.chat import first_send_time, next_send_time, split_messages, typing_time
 from human.mind.chat import MAX_MESSAGE_LENGTH, ChatLine, ChatOutput, DuePromise, build_chat_prompt
+from human.persona import load_character
 from human.persona.provisional import CORE_PERSONA
 
 _HISTORY_HEADER = (
@@ -174,10 +175,13 @@ def test_persona_preserves_every_dialogue_example() -> None:
         if title == "和琪琪（很亲，对方真的难受）":
             assert actual.count("\n我：") == 2
     assert 1500 <= len(CORE_PERSONA) <= 4000
-    assert all(
-        fact in CORE_PERSONA
-        for fact in ("姜海怡", "杭州师范大学", "软件工程", "大四", "拱墅", "考过两次六级")
+    assert all(fact in CORE_PERSONA for fact in ("姜海怡", "杭州师范大学", "软件工程", "拱墅"))
+    pack = load_character()
+    _, context = build_chat_prompt(
+        pack.origin_at, "空闲", "小陈", [], read_watermark_seq=0, voice=pack.voice
     )
+    assert isinstance(context["content"], str)
+    assert "现在是大四上学期" in context["content"] and "考过两次六级" in context["content"]
     assert "想说的多了会拆成几条发，但不是每次都拆" in CORE_PERSONA
     assert "[微笑] 只用来表示阴阳怪气" in CORE_PERSONA
     assert '玩笑式的催问也算追问，比如"你还没说呢[微笑]"。' in CORE_PERSONA
@@ -338,7 +342,7 @@ def test_prompt_keeps_thirty_visible_messages_in_beijing_order() -> None:
 
     assert persona["role"] == "system"
     assert isinstance(persona["content"], str)
-    assert persona["content"].startswith(CORE_PERSONA)
+    assert persona["content"].startswith(load_character().voice.fixed_system_prefix)
     assert context["role"] == "user"
     rendered = context["content"]
     assert isinstance(rendered, str)

@@ -23,8 +23,6 @@ from human.llm.provider import Message, Provider
 from human.llm.service import LLM
 from human.mind.chat import ChatOutput, MessageDraft, NonEmptyText, ReplyChoice
 from human.mind.group_chat import (
-    JIANG_MEMBER_ID,
-    JIANG_NAME,
     GroupDisplayName,
     GroupLine,
     GroupMember,
@@ -36,17 +34,22 @@ from human.mind.group_chat import (
     group_chat_output_for,
     group_cue_text,
     group_member_output_for,
+    legacy_group_voice,
     text_mention_spans,
     validate_group_members,
 )
+from human.persona import CharacterVoice
 from human.runtime.blind import (
+    _HISTORICAL_CHARACTER,
     _Billing,
+    _BlindScript,
     _load_script_models,
     _publish_results,
     _read_billing,
     _reserve_output_directory,
     _Round,
     _run_chain_workers,
+    _script_voice,
     _technical_result,
     _validate_models,
 )
@@ -60,7 +63,7 @@ from human.runtime.blind_interactive import (
     _mask_bubbles,
     _private_echo_pattern,
 )
-from human.runtime.schedule import activity_at
+from human.runtime.schedule import character_activity_at
 
 _ROOT = Path(__file__).resolve().parents[3]
 _SCRIPTS = _ROOT / "tests" / "fixtures" / "blind_group"
@@ -115,23 +118,27 @@ class _MemberBeat(_Beat):
     target_beat_id: NonEmptyText | None = None
     target_role: _Role = "member"
     when_target_missing: Literal["continue", "skip"] = "continue"
-    required_mention: Literal["jiang"] | None = None
+    required_mention: NonEmptyText | None = None
 
 
-class _Script(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class _Script(_BlindScript):
     title: NonEmptyText
     shared_context: NonEmptyText | None = None
     members: list[_Member] = Field(min_length=2)
     beats: list[_MemberBeat] = Field(min_length=2)
 
+    @property
+    def voice(self) -> CharacterVoice:
+        return legacy_group_voice() if self.character == _HISTORICAL_CHARACTER else super().voice
+
     @model_validator(mode="after")
     def _validate_script(self) -> Self:
-        validate_group_members(tuple(member.public() for member in self.members))
+        voice = self.voice
+        validate_group_members(tuple(member.public() for member in self.members), voice=voice)
+        self_ids = {voice.slug, voice.self_member_id, *voice.group_member_aliases}
         member_ids = {member.member_id for member in self.members}
         for member in self.members:
-            known = (member_ids - {member.member_id}) | {JIANG_MEMBER_ID}
+            known = (member_ids - {member.member_id}) | self_ids
             if not member.member_relations.keys() <= known:
                 raise ValueError("群友的关系说明必须指向其他已知成员。")
 
@@ -146,8 +153,10 @@ class _Script(BaseModel):
                 beat.target_role != "member" or beat.when_target_missing == "skip"
             ):
                 raise ValueError("没有目标节拍时不能指定目标角色或缺失时跳过。")
-            if (beat.required_mention is not None) != (beat.opportunity == "mention"):
-                raise ValueError("点名机会必须指定姜海怡为固定收件人。")
+            if (beat.required_mention is not None) != (beat.opportunity == "mention") or (
+                beat.required_mention is not None and beat.required_mention not in self_ids
+            ):
+                raise ValueError(f"点名机会必须指定{voice.display_name}为固定收件人。")
             try:
                 if beat.at is not None:
                     at_utc = beat.at.astimezone(UTC)
@@ -170,14 +179,18 @@ class _Script(BaseModel):
 
 
 def _load_scripts(
-    *, script_ids: Sequence[str] | None = None, model_names: Pattern[str] | None = None
+    *,
+    script_ids: Sequence[str] | None = None,
+    model_names: Pattern[str] | None = None,
+    directory: Path | None = None,
+    character_root: Path | None = None,
 ) -> dict[str, _Script]:
     return _load_script_models(
-        _SCRIPTS,
+        directory or _SCRIPTS,
         _Script,
-        "tests/fixtures/blind_group",
         script_ids=script_ids,
         model_names=model_names,
+        character_root=character_root,
     )
 
 
@@ -226,6 +239,7 @@ class _Chain:
     members: tuple[GroupMember, ...]
     opportunities: dict[str, _Opportunity]
     model_names: Pattern[str]
+    voice: CharacterVoice
     items: list[_Item] = field(default_factory=list)
     history: list[GroupLine] = field(default_factory=list)
     attempts: list[_Attempt] = field(default_factory=list)
@@ -239,7 +253,11 @@ class _Chain:
 
     def snapshot(self) -> GroupTurnSnapshot:
         return build_group_snapshot(
-            self.members, self.history, watermark_seq=self.inbound_seq, history_limit=_HISTORY_LIMIT
+            self.members,
+            self.history,
+            watermark_seq=self.inbound_seq,
+            history_limit=_HISTORY_LIMIT,
+            voice=self.voice,
         )
 
     def add(
@@ -345,7 +363,7 @@ async def _member_turn(
             chain.add("skipped", beat.id, beat.time, "（目标节拍没有可见消息）")
             return []
 
-    required = JIANG_NAME if beat.required_mention is not None else None
+    required = chain.voice.display_name if beat.required_mention is not None else None
     prompt = build_group_member_prompt(
         beat.time,
         script.title,
@@ -403,7 +421,7 @@ async def _candidate_turn(
     attempt = _Attempt(beat.id, at, kind, "candidate")
     prompt = build_group_prompt(
         at,
-        activity_at(at, config.runtime),
+        character_activity_at(at, config.character_pack),
         script.title,
         snapshot,
         cue=beat.cue,
@@ -412,7 +430,7 @@ async def _candidate_turn(
     )
     output = await _probe(chain, llm, model, attempt, group_chat_output_for(snapshot), prompt)
     if output is None:
-        chain.add("candidate_failed", beat.id, at, "（姜海怡生成失败）", kind)
+        chain.add("candidate_failed", beat.id, at, f"（{chain.voice.display_name}生成失败）", kind)
         return
 
     chain.normalizations["candidate"].update(output.normalizations)
@@ -463,6 +481,7 @@ async def _probe_chain(
         tuple(member.public() for member in script.members),
         {beat.id: _Opportunity(beat) for beat in script.beats},
         model_names,
+        script.voice,
     )
 
     async def reconsider(followup: _LaterFollowup) -> None:
@@ -500,7 +519,7 @@ async def _probe_chain(
                 chain.add("superseded", origin.beat.id, beat.time, text, "reconsider")
             opportunity = chain.opportunities[beat.id]
             opportunity.mention_message_ids = frozenset(
-                line.message_id for line in incoming if JIANG_MEMBER_ID in line.mentions
+                line.message_id for line in incoming if chain.voice.self_member_id in line.mentions
             )
             opportunity.actual_kind = (
                 "mention" if opportunity.mention_message_ids else beat.opportunity
@@ -570,14 +589,15 @@ def _review_items(
     def safe(text: str) -> str:
         return model_names.sub("…", text)
 
+    character_name = safe(chain.voice.display_name)
     names = {member.member_id: safe(member.display_name) for member in chain.members}
-    names[JIANG_MEMBER_ID] = JIANG_NAME
+    names[chain.voice.self_member_id] = character_name
     display_names = tuple(names.values())
     # Every preview refers back to a message from this already-redacted version.
     texts = _mask_bubbles([line.text for line in chain.history], model_names)
     bubbles: dict[str, _ReplyPreview] = {
         line.message_id: {
-            "speaker": JIANG_NAME if line.speaker_id is None else names[line.speaker_id],
+            "speaker": character_name if line.speaker_id is None else names[line.speaker_id],
             "text": text,
         }
         for line, text in zip(chain.history, texts, strict=True)
@@ -674,8 +694,15 @@ def _markdown_bubble_text(item: _ReviewItem) -> str:
     return " ".join((*reminders, "".join(body)))
 
 
-def _review_markdown(scripts: Sequence[_ReviewScript], letters: Sequence[str]) -> str:
-    lines = ["# 姜姜群聊盲评", "", "用行内代码标记的 @ 表示正式提醒。"]
+def _review_markdown(
+    scripts: Sequence[_ReviewScript],
+    letters: Sequence[str],
+    voice: CharacterVoice,
+    model_names: Pattern[str],
+) -> str:
+    display_name = model_names.sub("…", voice.display_name)
+    title_name = "姜姜" if voice.slug == _HISTORICAL_CHARACTER else display_name
+    lines = [f"# {title_name}群聊盲评", "", "用行内代码标记的 @ 表示正式提醒。"]
     for script in scripts:
         lines.extend((f"\n## {script['title']}（{script['id']}）", f"\n{script['relation']}"))
         if script["shared_context"]:
@@ -700,7 +727,7 @@ def _review_markdown(scripts: Sequence[_ReviewScript], letters: Sequence[str]) -
                         reference = _markdown_message_text(preview["text"])
                         lines.append(f"  - ↪ {item['reply_to']} {preview['speaker']}：{reference}")
                 elif item["kind"] == "character_decision":
-                    lines.append(f"- {at} 姜海怡　{text}")
+                    lines.append(f"- {at} {display_name}　{text}")
                 else:
                     lines.append(f"- {at} {text}")
             if not version["peer_aborted"]:
@@ -849,6 +876,7 @@ def _write_results(
     model_names: Pattern[str],
     letters: tuple[str, ...],
     seed: int,
+    voice: CharacterVoice,
 ) -> None:
     def safe(text: str) -> str:
         return model_names.sub("…", text)
@@ -960,7 +988,9 @@ def _write_results(
             },
         },
         {**mode, "run_id": out.name, "scripts": review},
-        _review_markdown(review, letters),
+        _review_markdown(review, letters, voice, model_names),
+        voice,
+        model_names,
     )
 
 
@@ -974,6 +1004,7 @@ async def run_blind_group(
     seed: int | None = None,
     concurrency: int | None = None,
     provider: Provider | None = None,
+    scripts_directory: Path | None = None,
 ) -> None:
     """Run a real-clock rehearsal batch, optionally with an injected model provider."""
     reasoning_efforts = _validate_models(config, models)
@@ -992,16 +1023,24 @@ async def run_blind_group(
     output_name = out.name
     out = out.resolve()
     root = _VAR_ROOT.resolve()
-    if out.parent != root:
+    if out == root or (scripts_directory is None and out.parent != root):
         raise ConfigError("请将群聊盲评输出指定为仓库 var/blind/ 下的直接子目录。")
     if model_names.search(output_name) or model_names.search(out.name):
         raise ConfigError("群聊盲评输出目录名含有模型名，请改名。")
-    scripts = _load_scripts(script_ids=script_ids, model_names=model_names)
+    scripts = _load_scripts(
+        script_ids=script_ids,
+        model_names=model_names,
+        directory=scripts_directory,
+        character_root=config.character_root,
+    )
+    voice = _script_voice(config, scripts.values())
     if any(model_names.search(beat.id) for script in scripts.values() for beat in script.beats):
         raise ConfigError("群聊盲评节拍 ID 含有模型名，请改名。")
 
     letters = tuple(ascii_uppercase[: len(models)])
-    with _reserve_output_directory(out, root=root.parent) as staging:
+    with _reserve_output_directory(
+        out, root=root.parent, allow_external=scripts_directory is not None
+    ) as staging:
         rng = Rng(config.random.seed if seed is None else seed)
         answers = {}
         for script_id in scripts:
@@ -1045,4 +1084,5 @@ async def run_blind_group(
             model_names,
             letters,
             rng.seed,
+            voice,
         )

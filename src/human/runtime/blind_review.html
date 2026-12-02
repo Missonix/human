@@ -233,7 +233,8 @@
       const letters = data.letters ?? ['A', 'B', 'C', 'D'];
       const interactive = data.mode === 'interactive';
       const groupConversation = interactive && data.conversation_kind === 'group';
-      const reviewTitle = groupConversation ? '姜姜群聊盲评' : '姜姜私聊盲评';
+      const characterName = data.character_name ?? '姜海怡';
+      const reviewTitle = data.title ?? (groupConversation ? '姜姜群聊盲评' : '姜姜私聊盲评');
       const tags = {
         up: ['情感表达合理', '语气自然', '有活人感／网感', '分寸感好', '细节合理', '节奏自然', '敢于少说／不回'],
         down: ['过度追问', '过度脑补', '过度关心', 'AI 措辞', '机械复述', '强行收尾', '编造／出戏', '答非所问', '太冷漠／太敷衍'],
@@ -248,7 +249,7 @@
           : [...tags.down.slice(0, 3), ...extraTags.down, ...tags.down.slice(3)];
       }
       const signs = { up: '👍', down: '👎' };
-      const storageKey = `jiangjiang-blind:${data.run_id}:__DATA_HASH__`;
+      const storageKey = `${data.character_slug ?? 'jiangjiang'}-blind:${data.run_id}:__DATA_HASH__`;
 
       const draft = { scores: {}, notes: {}, marks: {} };
       try {
@@ -489,7 +490,7 @@
           }
           const last = group.inbound.at(-1);
           block.append(element('div', { class: 'replies reply-side' },
-            timestamp(last.at, `姜海怡 · ${timeOf(last.at)}`), replyLines(group, version)));
+            timestamp(last.at, `${characterName} · ${timeOf(last.at)}`), replyLines(group, version)));
           chat.append(block);
         }
         return chat;
@@ -512,7 +513,7 @@
           case 'character_decision': {
             const decision = item.kind === 'character_decision';
             return element('div', { ...event, class: 'line reply-side' },
-              timestamp(item.at, `姜海怡${number} · ${time}${reconsidered}`),
+              timestamp(item.at, `${characterName}${number} · ${time}${reconsidered}`),
               messageWithMarks(item, decision, item.index,
                 decision ? item.text : `第 ${item.index} 条${reconsidered}`, markable));
           }
@@ -759,10 +760,9 @@
       document.title = reviewTitle;
       get('review-title').textContent = reviewTitle;
       if (interactive) {
-        get('rubric').textContent = '每个版本打 1–5 分。也可以给姜海怡的消息和发不发的选择标 👍 或 👎。';
-        get('failure-note').textContent = groupConversation
-          ? '每段对话的版本字母独立打乱。评分时跳过姜海怡生成失败的节拍。群友生成失败时整段中止评分。'
-          : '每段对话的版本字母独立打乱。评分时跳过姜海怡生成失败的节拍。对方生成失败时整段中止评分。';
+        get('rubric').textContent = `每个版本打 1–5 分。也可以给${characterName}的消息和发不发的选择标 👍 或 👎。`;
+        const otherParty = groupConversation ? '群友' : '对方';
+        get('failure-note').textContent = `每段对话的版本字母独立打乱。评分时跳过${characterName}生成失败的节拍。${otherParty}生成失败时整段中止评分。`;
       }
       render();
       renderSummary();

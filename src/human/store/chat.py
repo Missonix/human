@@ -41,7 +41,7 @@ class Inbound:
     channel_seq: int | None = None
     sent_world_time: datetime | None = None
     channel: str = "cli_sim"
-    self_account: str = "jiang-haiyi"
+    self_account: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,6 +272,7 @@ class ChatStore:
 
 async def _inbound_room(tx: ChatTransaction, item: Inbound) -> Room:
     key = item.channel_conversation_key or item.peer_name
+    self_account = tx.config.character if item.self_account is None else item.self_account
     current = await (
         await tx.conn.execute(
             """
@@ -279,7 +280,7 @@ async def _inbound_room(tx: ChatTransaction, item: Inbound) -> Room:
             WHERE character_id = %s AND channel = %s AND self_account = %s
               AND channel_conversation_key = %s
             """,
-            (tx.character_id, item.channel, item.self_account, key),
+            (tx.character_id, item.channel, self_account, key),
         )
     ).fetchone()
     if current is not None:
@@ -319,7 +320,7 @@ async def _inbound_room(tx: ChatTransaction, item: Inbound) -> Room:
             kind, peer_person_id
         ) VALUES (%s, %s, %s, %s, %s, 'private', %s)
         """,
-        (room_id, tx.character_id, item.channel, item.self_account, key, person_id),
+        (room_id, tx.character_id, item.channel, self_account, key, person_id),
     )
     return await tx.room(room_id)
 

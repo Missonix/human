@@ -3,7 +3,9 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from json import dumps
+from pathlib import Path
 from typing import Annotated, Literal, Self
 from uuid import UUID
 
@@ -22,8 +24,9 @@ from pydantic.config import JsonDict
 
 from human.core.clock import TZ
 from human.llm.provider import Message
-from human.persona.provisional import CORE_PERSONA
+from human.persona import CharacterVoice, load_character, render_world_context
 from human.promises.dates import PromiseDateRules, resolve
+from human.world.fast_forward import WORLD_RULES_VERSION, WorldState, initial_world_state
 
 MAX_MESSAGE_LENGTH = 40
 _HISTORY_LIMIT = 30
@@ -54,8 +57,6 @@ _CHAT_OUTPUT_INSTRUCTIONS = (
     "json 里只写这七个字段：reply、later_minutes、inner_thought、messages、"
     "new_details、promises、due_promises，不要加别的字段。"
 )
-_SYSTEM_PROMPT = f"{CORE_PERSONA}\n\n{_CHAT_OUTPUT_INSTRUCTIONS}"
-
 type NonEmptyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 type LiteralText = Annotated[str, StringConstraints(pattern=r"\S")]
 type ReplyChoice = Literal["now", "later", "seen_no_reply"]
@@ -330,6 +331,24 @@ def _chat_history_idle_note(history: Sequence[ChatLine], now: datetime) -> str |
     return None
 
 
+@cache
+def origin_world_context(character_slug: str, character_root: Path | None = None) -> WorldState:
+    return initial_world_state(
+        load_character(character_slug, character_root=character_root),
+        world_seed=1,
+        rules_version=WORLD_RULES_VERSION,
+    )
+
+
+def describe_world_context(voice: CharacterVoice, state: WorldState | str | None) -> str:
+    if isinstance(state, str):
+        return state
+    pack = load_character(voice.slug, character_root=voice.character_root)
+    if state is None:
+        state = origin_world_context(voice.slug, voice.character_root)
+    return render_world_context(pack, state)
+
+
 def build_chat_prompt(
     now: datetime,
     activity: str,
@@ -343,6 +362,8 @@ def build_chat_prompt(
     proactive_cue: str | None = None,
     reply_cue: str | None = None,
     history_limit: int = _HISTORY_LIMIT,
+    voice: CharacterVoice | None = None,
+    world_context: WorldState | str | None = None,
 ) -> list[Message]:
     if history_limit <= 0:
         raise ValueError("history_limit 必须是正整数。")
@@ -358,8 +379,19 @@ def build_chat_prompt(
     local_now = now.astimezone(TZ)
     opening_cue = proactive_cue if proactive and not due_promises else None
     activity_phrase = "没什么事" if activity == "空闲" else f"在{activity}"
+    if voice is None:
+        voice = (
+            load_character(world_context.character_slug).voice
+            if isinstance(world_context, WorldState)
+            else load_character().voice
+        )
+    clock_line = f"现在是北京时间 {local_now:%Y年%m月%d日} {_WEEKDAYS[local_now.weekday()]} {local_now:%H:%M}。"
+    near_context = describe_world_context(voice, world_context)
+    if near_context:
+        # Reserve the following lines for activity, the peer, and the existing transcript.
+        clock_line += " " + near_context.replace("你最近的近况\n", "你最近的近况：", 1)
     context = [
-        f"现在是北京时间 {local_now:%Y年%m月%d日} {_WEEKDAYS[local_now.weekday()]} {local_now:%H:%M}。",
+        clock_line,
         "（这是你此刻大概在做的事，影响你是现在回还是晚点回。"
         "没人问的时候一般不用提，跟眼下聊天有关时可以顺口说一句）"
         f"你此刻{activity_phrase}。",
@@ -388,7 +420,7 @@ def build_chat_prompt(
     elif reply_cue:
         context.append(reply_cue)
     context.append(
-        "以下是已经看到的私聊记录。标为「我」的是你（姜海怡）发的，"
+        f"以下是已经看到的私聊记录。标为「我」的是你（{voice.display_name}）发的，"
         "标为「对方」的是和你聊天的人发的。"
     )
     if opening_cue and not visible_history:
@@ -409,6 +441,9 @@ def build_chat_prompt(
     if visible_history and (idle_note := _chat_history_idle_note(visible_history, now)):
         context.append(idle_note)
     return [
-        {"role": "system", "content": _SYSTEM_PROMPT},
+        {
+            "role": "system",
+            "content": f"{voice.fixed_system_prefix}\n\n{_CHAT_OUTPUT_INSTRUCTIONS}",
+        },
         {"role": "user", "content": "\n".join(context)},
     ]

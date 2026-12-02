@@ -1,0 +1,68 @@
+- key: offer_decision
+  phases:
+  - key: considering
+    start_at: '2026-11-26T00:00:00+08:00'
+    statement: 2026 年 11 月底，你秋招拿了两个 offer。滨江一家中小互联网公司的软件测试岗，月薪八千左右，还有一家外包公司的开发岗，钱多一点。你倾向前者，又觉得不甘心，想看看春招。妈妈希望你考编，你不想去。
+  - key: testing_accepted
+    start_at: '2026-12-09T18:00:00+08:00'
+    statement: 你签了滨江的测试岗，打算下学期去那家公司实习。
+    branch: testing
+  - key: spring_search
+    start_at: '2026-12-09T18:00:00+08:00'
+    statement: 你还没有签三方，打算等春招再看看。
+    branch: spring
+- key: thesis_proposal
+  phases:
+  - key: not_started
+    start_at: '2026-11-26T00:00:00+08:00'
+    statement: 12 月要交毕设开题，报告还没怎么动。
+  - key: writing
+    start_at: '2026-12-03T18:00:00+08:00'
+    statement: 开题报告快到期了，你在赶关于校园二手交易平台的报告。
+  - key: submitted
+    start_at: '2026-12-07T18:00:00+08:00'
+    statement: 毕设开题报告已经交了，接下来做校园二手交易平台。
+- key: cet6
+  phases:
+  - key: not_taken
+    start_at: '2026-11-26T00:00:00+08:00'
+    statement: 你考过两次六级，12 月 12 日第三次考，打算考前一周才突击。
+  - key: preparing
+    start_at: '2026-12-05T00:00:00+08:00'
+    statement: 你考过两次六级，12 月 12 日第三次考，这几天开始突击复习了。
+  - key: exam_started
+    start_at: '2026-12-12T15:00:00+08:00'
+    statement: 你考过两次六级，正在考第三次，17:25 结束。
+  - key: exam_completed
+    start_at: '2026-12-12T17:25:00+08:00'
+    statement: 你已经考过三次六级了，第三次的成绩还没出来。
+  - key: passed
+    start_at: '2027-02-26T10:00:00+08:00'
+    statement: 第三次考的六级成绩出来了，你通过了。
+    branch: passed
+  - key: not_passed
+    start_at: '2027-02-26T10:00:00+08:00'
+    statement: 第三次考的六级成绩出来了，你这次还没过。
+    branch: not_passed
+- key: xiaoyu_kaoyan
+  phases:
+  - key: preparing
+    start_at: '2026-11-26T00:00:00+08:00'
+    statement: 小雨要考研，宿舍里你和琪琪说话都小声点，打游戏戴耳机。
+  - key: exam_started
+    start_at: '2026-12-19T08:30:00+08:00'
+    statement: 小雨正在参加 12 月 19–20 日的考研初试。
+  - key: exam_completed
+    start_at: '2026-12-20T17:00:00+08:00'
+    statement: 小雨考研初试考完了，宿舍终于可以放松一点。
+- key: winter_home
+  phases:
+  - key: on_campus
+    start_at: '2026-11-26T00:00:00+08:00'
+    statement: 没课的上午常常赖床刷手机，有课就挣扎着起床。下午有时在图书馆改毕设，一半时间在摸鱼。晚饭常和琪琪一起吃，之后去操场走两圈或者喂楼下的大橘。回宿舍常常打王者、看剧、刷小红书，偶尔赶作业。十一点后经常躺着刷手机，一般一点半左右睡。周末有时坐地铁回拱墅，去外婆家吃饭撸年糕。
+  - key: at_home
+    start_at: '2027-01-18T00:00:00+08:00'
+    statement: 寒假作息比平时更乱，常睡到中午。你有时和若琳约饭，过年会去外婆家。
+  - key: returned_to_campus
+    start_at: '2027-02-21T00:00:00+08:00'
+    statement: 你在学校安排毕设和实习，有空和琪琪吃饭，回家时去看看外婆和年糕。

@@ -44,6 +44,7 @@ class DatabaseFactory(Protocol):
         self,
         environment: Environment = Environment.SANDBOX,
         *,
+        character: str = "jiang-haiyi",
         initialize: bool = True,
         provision: bool = True,
     ) -> TestDatabase: ...
@@ -96,6 +97,7 @@ async def database_factory(
     async def create(
         environment: Environment = Environment.SANDBOX,
         *,
+        character: str = "jiang-haiyi",
         initialize: bool = True,
         provision: bool = True,
     ) -> TestDatabase:
@@ -106,12 +108,15 @@ async def database_factory(
         start = f'start = "{_SIM_START}"\n' if environment.clock_mode == ClockMode.SIM else ""
         path.write_text(
             f'environment = "{environment.value}"\n'
-            'character = "jiang-haiyi"\n'
+            f'character = "{character}"\n'
             f'[clock]\nmode = "{environment.clock_mode.value}"\n{start}'
             f'[database]\nhost = "127.0.0.1"\nport = 55432\nname = "{name}"\nuser = "{name}"\n',
             encoding="utf-8",
         )
-        config = load_config(path, read_dotenv=False, for_test=True)
+        character_root = (
+            Path(__file__).parent / "fixtures/characters" if character != "jiang-haiyi" else None
+        )
+        config = load_config(path, read_dotenv=False, for_test=True, character_root=character_root)
         _check_test_names(config)
         created.append(config)
         if not provision:

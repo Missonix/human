@@ -21,6 +21,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
 
 from human.core.environment import ClockMode, Environment
 from human.core.errors import ConfigError
+from human.persona import CharacterPack, CharacterPackError, load_character
 from human.promises.dates import PromiseDateRules
 
 _SOURCE_ROOT = Path(__file__).resolve().parents[2]
@@ -274,8 +275,22 @@ class _EnvironmentConfig(_ConfigModel):
     channels: ChannelsConfig = Field(default_factory=ChannelsConfig)
     llm_config: Path = _DEFAULT_LLM_FILE
     runtime_config: Path = _DEFAULT_RUNTIME_FILE
+    _character_root: Path | None = PrivateAttr(default=None)
+
+    @property
+    def character_root(self) -> Path | None:
+        return self._character_root
+
+    @property
+    def character_pack(self) -> CharacterPack:
+        try:
+            return load_character(self.character, character_root=self.character_root)
+        except CharacterPackError as error:
+            raise ConfigError(f"config.character 无法加载角色包：{error}") from error
 
     def model_post_init(self, __context: object) -> None:
+        self._character_root = __context if isinstance(__context, Path) else None
+        _ = self.character_pack
         if self.clock.mode != self.environment.clock_mode:
             raise ConfigError(
                 f"{self.environment.value} 环境必须使用 {self.environment.clock_mode.value} 时钟。"
@@ -414,9 +429,17 @@ def _load_runtime_config(path: Path) -> RuntimeConfig:
 
 
 def load_config(
-    path: Path | None = None, *, read_dotenv: bool = True, for_test: bool = False
+    path: Path | None = None,
+    *,
+    read_dotenv: bool = True,
+    for_test: bool = False,
+    character_root: Path | None = None,
 ) -> Config:
     path = path or Path(os.environ.get("HUMAN_CONFIG") or DEFAULT_CONFIG)
+    if character_root is None and (external := os.environ.get("HUMAN_CHARACTER_ROOT")):
+        character_root = Path(external)
+    if character_root is not None:
+        character_root = character_root.resolve()
     try:
         with path.open("rb") as file:
             data = tomllib.load(file)
@@ -426,7 +449,7 @@ def load_config(
         ) from None
 
     try:
-        environment = _EnvironmentConfig.model_validate(data)
+        environment = _EnvironmentConfig.model_validate(data, context=character_root)
     except ValidationError as exc:
         # Validation messages can contain the original TOML input, including accidental secrets.
         details = exc.errors(include_input=False, include_context=False, include_url=False)
@@ -438,7 +461,10 @@ def load_config(
     config_directory = path.absolute().parent
     llm = _load_llm_config(config_directory / environment.llm_config)
     runtime = _load_runtime_config(config_directory / environment.runtime_config)
-    config = Config(**environment.model_dump(), llm=llm, runtime=runtime)
+    config = Config.model_validate(
+        {**environment.model_dump(), "llm": llm, "runtime": runtime},
+        context=environment.character_root,
+    )
     config._read_dotenv = read_dotenv
     directory = config.channels.qq.credential_dir
     if directory is not None and not directory.is_absolute():

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, flock
 from hashlib import sha256
+from html import escape as escape_html
 from importlib.resources import files
 from json import dumps
 from os import O_DIRECTORY, O_RDONLY, close
@@ -24,7 +25,9 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -41,13 +44,15 @@ from human.expression.chat import split_messages
 from human.llm.provider import Provider
 from human.llm.service import LLM
 from human.mind.chat import ChatLine, ChatOutput, NonEmptyText, ReplyChoice, build_chat_prompt
-from human.runtime.schedule import activity_at
+from human.persona import CharacterPackError, CharacterVoice, load_character
+from human.runtime.schedule import character_activity_at
 
 _ROOT = Path(__file__).resolve().parents[3]
 _SCRIPTS = _ROOT / "tests" / "fixtures" / "blind"
 _VAR_ROOT = _ROOT / "var"
 _SILENT = "（本组暂未回复）"
 _FAILED = "（这一组生成失败）"
+_HISTORICAL_CHARACTER = "jiang-haiyi"
 
 type TechnicalResult = Literal["ok", "invalid_output", "gateway_failure", "not_dispatched"]
 
@@ -74,9 +79,26 @@ class _Revisit(BaseModel):
     keywords: Annotated[list[NonEmptyText], Field(min_length=1)]
 
 
-class _Script(BaseModel):
+class _BlindScript(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    # Existing scripts predate role metadata and are explicitly bound to this character.
+    character: NonEmptyText = _HISTORICAL_CHARACTER
+    _voice: CharacterVoice = PrivateAttr()
+
+    @model_validator(mode="after")
+    def _bind_voice(self, info: ValidationInfo) -> Self:
+        root = info.context
+        assert root is None or isinstance(root, Path)
+        self._voice = load_character(self.character, character_root=root).voice
+        return self
+
+    @property
+    def voice(self) -> CharacterVoice:
+        return self._voice
+
+
+class _Script(_BlindScript):
     title: NonEmptyText
     peer: NonEmptyText
     relation: NonEmptyText
@@ -349,20 +371,28 @@ class _Metrics:
 
 
 def _load_scripts(
-    *, script_ids: Sequence[str] | None = None, model_names: Pattern[str] | None = None
+    *,
+    script_ids: Sequence[str] | None = None,
+    model_names: Pattern[str] | None = None,
+    directory: Path | None = None,
+    character_root: Path | None = None,
 ) -> dict[str, _Script]:
     return _load_script_models(
-        _SCRIPTS, _Script, "tests/fixtures/blind", script_ids=script_ids, model_names=model_names
+        directory or _SCRIPTS,
+        _Script,
+        script_ids=script_ids,
+        model_names=model_names,
+        character_root=character_root,
     )
 
 
 def _load_script_models[Script: BaseModel](
     directory: Path,
     schema: type[Script],
-    location: str,
     *,
     script_ids: Sequence[str] | None,
     model_names: Pattern[str] | None,
+    character_root: Path | None = None,
 ) -> dict[str, Script]:
     if script_ids is not None and (
         not script_ids
@@ -373,7 +403,7 @@ def _load_script_models[Script: BaseModel](
     try:
         paths = sorted(directory.glob("*.yaml"))
         if not paths:
-            raise ConfigError(f"找不到 {location} 下的盲评脚本。")
+            raise ConfigError(f"找不到 {directory.resolve()} 下的盲评脚本。")
         if script_ids is not None:
             selected = set(script_ids)
             unknown = selected.difference(path.stem for path in paths)
@@ -383,11 +413,22 @@ def _load_script_models[Script: BaseModel](
         if model_names is not None and any(model_names.search(path.name) for path in paths):
             raise ConfigError("盲评脚本文件名含有候选模型名，请改名。")
         return {
-            path.stem: schema.model_validate(safe_load(path.read_text(encoding="utf-8")))
+            path.stem: schema.model_validate(
+                safe_load(path.read_text(encoding="utf-8")), context=character_root
+            )
             for path in paths
         }
-    except (OSError, UnicodeError, ValidationError, YAMLError):
+    except (OSError, UnicodeError, CharacterPackError, ValidationError, YAMLError):
         raise ConfigError("无法读入盲评脚本，请检查内容和时间格式。") from None
+
+
+def _script_voice(config: Config, scripts: Iterable[_BlindScript]) -> CharacterVoice:
+    for script in scripts:
+        if script.character != config.character:
+            raise ConfigError(
+                f"盲评脚本绑定角色 {script.character}，与 config.character {config.character} 不一致。"
+            )
+    return config.character_pack.voice
 
 
 def _validate_probe_parameters(config: Config, models: Sequence[str]) -> dict[str, str]:
@@ -433,11 +474,12 @@ async def _probe_script(llm: LLM, config: Config, script: _Script, model: str) -
         rounds.append(round_result)
         messages = build_chat_prompt(
             now,
-            activity_at(now, config.runtime),
+            character_activity_at(now, config.character_pack),
             script.peer,
             history,
             read_watermark_seq=seq,
             relationship=script.relation,
+            voice=script.voice,
         )
         try:
             result = await llm.probe(
@@ -586,9 +628,14 @@ def _lock_output_directory(path: Path, mode: int) -> Iterator[None]:
 
 
 @contextmanager
-def _reserve_output_directory(out: Path, *, root: Path | None = None) -> Iterator[Path]:
+def _reserve_output_directory(
+    out: Path, *, root: Path | None = None, allow_external: bool = False
+) -> Iterator[Path]:
     root = (_VAR_ROOT if root is None else root).resolve()
     out = out.resolve()
+    if allow_external and not out.is_relative_to(root) and not root.is_relative_to(out):
+        # Explicit destinations share a lock tree even when launched from different directories.
+        root = Path(out.anchor)
     if not out.is_relative_to(root) or out == root:
         raise ConfigError("请将盲评输出指定为仓库 var/ 下的一个子目录。")
 
@@ -623,6 +670,7 @@ def _write_results(
     reasoning_efforts: dict[str, str],
     model_names: Pattern[str],
     letters: tuple[str, ...],
+    voice: CharacterVoice,
 ) -> None:
     review: list[_ReviewScript] = []
     stats: list[dict[str, object]] = []
@@ -726,7 +774,9 @@ def _write_results(
         answers,
         summary,
         {"run_id": out.name, "letters": list(letters), "scripts": review},
-        _review_markdown(review, letters),
+        _review_markdown(review, letters, voice, model_names),
+        voice,
+        model_names,
     )
     _print_metrics(metrics, letters)
 
@@ -738,6 +788,8 @@ def _publish_results(
     summary: dict[str, object],
     review: dict[str, object],
     markdown: str,
+    voice: CharacterVoice,
+    model_names: Pattern[str],
 ) -> None:
     try:
         (staging / "review.md").write_text(markdown, encoding="utf-8")
@@ -748,12 +800,30 @@ def _publish_results(
             dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
         template = files("human.runtime").joinpath("blind_review.html").read_text(encoding="utf-8")
+        title: str | None = None
+        if voice.slug != _HISTORICAL_CHARACTER:
+            mode = "群聊" if review.get("conversation_kind") == "group" else "私聊"
+            display_name = model_names.sub("…", voice.display_name)
+            title = f"{display_name}{mode}盲评"
+            review = {
+                **review,
+                "character_name": display_name,
+                "character_slug": model_names.sub("…", voice.slug),
+                "title": title,
+            }
         data = dumps(review, ensure_ascii=False)
         digest = sha256(data.encode("utf-8")).hexdigest()[:12]
         # Escaping every '<' also prevents HTML script-data escape sequences in a reply.
         page = template.replace("__DATA_HASH__", digest).replace(
             "__DATA__", data.replace("<", r"\u003c"), 1
         )
+        if title is not None:
+            escaped = escape_html(title)
+            page = page.replace("<title>姜姜私聊盲评</title>", f"<title>{escaped}</title>")
+            page = page.replace(
+                '<h1 id="review-title">姜姜私聊盲评</h1>',
+                f'<h1 id="review-title">{escaped}</h1>',
+            )
         (staging / "review.html").write_text(page, encoding="utf-8")
         # Atomically replace the empty destination on the same filesystem.
         staging.rename(out)
@@ -761,8 +831,15 @@ def _publish_results(
         raise ConfigError("无法发布盲评材料，请检查输出目录权限或换一个目录。") from None
 
 
-def _review_markdown(scripts: Sequence[_ReviewScript], letters: Sequence[str]) -> str:
-    lines = ["# 私聊盲评"]
+def _review_markdown(
+    scripts: Sequence[_ReviewScript],
+    letters: Sequence[str],
+    voice: CharacterVoice,
+    model_names: Pattern[str],
+) -> str:
+    display_name = model_names.sub("…", voice.display_name)
+    prefix = "" if voice.slug == _HISTORICAL_CHARACTER else display_name
+    lines = [f"# {prefix}私聊盲评"]
 
     def bubble(at: str, speaker: str, text: str) -> str:
         label = at[:16].replace("T", " ")
@@ -781,7 +858,7 @@ def _review_markdown(scripts: Sequence[_ReviewScript], letters: Sequence[str]) -
                 version = group["versions"][letter]
                 replies = [message["text"] for message in version["messages"]] or [_FAILED]
                 at = group["inbound"][-1]["at"]
-                lines.extend(bubble(at, "姜海怡", text) for text in replies)
+                lines.extend(bubble(at, display_name, text) for text in replies)
             lines.append("\n评分 ______\n")
     return "\n".join(lines) + "\n"
 
@@ -846,6 +923,7 @@ async def run_blind(
     *,
     script_ids: Sequence[str] | None = None,
     provider: Provider | None = None,
+    scripts_directory: Path | None = None,
 ) -> None:
     reasoning_efforts = _validate_models(config, models)
     model_names = compile_pattern(
@@ -856,8 +934,14 @@ async def run_blind(
     if model_names.search(output_name) or model_names.search(out.name):
         raise ConfigError("盲评输出目录名含有候选模型名，请改名。")
     letters = tuple(ascii_uppercase[: len(models)])
-    scripts = _load_scripts(script_ids=script_ids, model_names=model_names)
-    with _reserve_output_directory(out) as staging:
+    scripts = _load_scripts(
+        script_ids=script_ids,
+        model_names=model_names,
+        directory=scripts_directory,
+        character_root=config.character_root,
+    )
+    voice = _script_voice(config, scripts.values())
+    with _reserve_output_directory(out, allow_external=scripts_directory is not None) as staging:
         rng = Rng(config.random.seed)
         answers = {}
         for script_id in scripts:
@@ -882,5 +966,14 @@ async def run_blind(
         finally:
             await clock.close()
         _write_results(
-            out, staging, scripts, answers, rounds, billing, reasoning_efforts, model_names, letters
+            out,
+            staging,
+            scripts,
+            answers,
+            rounds,
+            billing,
+            reasoning_efforts,
+            model_names,
+            letters,
+            voice,
         )
