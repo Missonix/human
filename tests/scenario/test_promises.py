@@ -12,6 +12,7 @@ from human.core.clock import TZ, Clock, SimClock
 from human.core.events import EventType
 from human.llm.provider import FakeProvider, FakeStep, Request, RequestRejected, Response
 from human.runtime.life import Hook, ModeChange, start_runtime, switch_mode
+from human.store.chat import read_character
 
 pytestmark = pytest.mark.asyncio
 
@@ -25,6 +26,11 @@ _NEXT_DUE = """
     SELECT due_world_time FROM public.mailbox WHERE kind = 'promise_due' AND status = 'pending'
 """
 _SEND_FAILED_AT = "SELECT world_time FROM public.domain_events WHERE event_type = %s"
+_WORLD_WORK_THROUGH = """
+    SELECT
+        (SELECT count(*) FROM public.world_jobs WHERE status <> 'applied'),
+        (SELECT count(*) FROM public.alarms WHERE status = 'pending' AND due_world_time <= %s)
+"""
 
 
 def _response(
@@ -69,7 +75,6 @@ async def _scenario(
     provider_factory: Callable[[Clock], FakeProvider] | None = None,
     hook: Hook | None = None,
 ):
-    one = DurationRange(minimum=1, maximum=1)
     zero = DurationRange(minimum=0, maximum=0)
     config = config.model_copy(
         update={
@@ -77,7 +82,8 @@ async def _scenario(
             "runtime": config.runtime.model_copy(
                 update={
                     "classes": (),
-                    "free_glance_seconds": one,
+                    "free_glance_seconds": zero,
+                    "class_glance_seconds": zero,
                     "read_quiet_seconds": 1,
                     "thinking_seconds": zero,
                     "typing_jitter_seconds": 0,
@@ -94,6 +100,7 @@ async def _scenario(
         }
     )
     await switch_mode(config, "normal")
+    _, progress = await read_character(config, resume_thoughts=True)
     provider = None
 
     def make_provider(clock: Clock) -> FakeProvider:
@@ -103,6 +110,7 @@ async def _scenario(
 
     life = await start_runtime(
         config,
+        start_at=max(_MONDAY, progress),
         provider_factory=make_provider,
         channel_factory=lambda clock: CliSim(config, clock, send_steps=send_steps),
         hook=hook,
@@ -449,6 +457,10 @@ async def test_six_interruptions_have_three_grace_rounds_then_exhaust_the_promis
         assert len(chat.provider.requests) == 13
 
 
+async def _assert_world_settled(chat: Scenario, through: datetime) -> None:
+    assert await chat.select(_WORLD_WORK_THROUGH, (through,)) == [(0, 0)]
+
+
 @pytest.mark.parametrize(
     "pause_at",
     ["calling", "failed-call", "committed-result", "planned-batch", "external-mode"],
@@ -471,20 +483,36 @@ async def test_pause_restarts_the_promise_round_without_spending_a_chance(
             paused = True
             chat.runtime.submit(ModeChange("paused"))
 
-    active = (
-        FakeStep(RequestRejected() if pause_at == "failed-call" else _ask(), delay_seconds=6)
-        if pause_at in {"calling", "failed-call"}
-        else _ask()
-    )
+    result_delay = 1
+    if pause_at in {"calling", "failed-call"}:
+        active = FakeStep(
+            RequestRejected() if pause_at == "failed-call" else _ask(), delay_seconds=6
+        )
+    elif pause_at == "committed-result":
+        # 20:00 also ends a world block. Hold the chat result while Life drains world wakes.
+        active = FakeStep(_ask(), delay_seconds=result_delay)
+    else:
+        active = _ask()
     async with _scenario(sandbox_database, _promise(), active, _ask(), hook=hook) as running:
         chat = running
         await _register(chat)
+        before_due = _THURSDAY - timedelta(seconds=1)
+        await chat.clock.advance_to(before_due)
+        await _assert_world_settled(chat, before_due)
         await chat.clock.advance_to(_THURSDAY)
-        if pause_at == "external-mode":
+        if pause_at == "committed-result":
+            assert not paused
+            assert await chat.select(
+                "SELECT status FROM public.thoughts WHERE trigger_kind = 'promise'"
+            ) == [("running",)]
+            await _assert_world_settled(chat, _THURSDAY + timedelta(seconds=result_delay))
+        elif pause_at == "external-mode":
             await switch_mode(chat.config, "paused")
-        elif pause_at != "committed-result":
+        else:
             chat.runtime.submit(ModeChange("paused"))
         await chat.advance(15)
+        if pause_at == "committed-result":
+            assert paused
         assert await chat.select("SELECT mode FROM public.character_state") == [("paused",)]
         assert await _receive(chat) == [_PROMISE]
         if pause_at in {"planned-batch", "external-mode"}:

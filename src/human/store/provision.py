@@ -3,7 +3,7 @@
 from asyncio import CancelledError
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
-from datetime import timedelta
+from datetime import datetime, timedelta
 from importlib.metadata import version
 from time import monotonic
 
@@ -12,7 +12,7 @@ from psycopg.rows import TupleRow
 
 from human.config import CREATING_SUFFIX, Config, DatabaseConfig, validate_database_names
 from human.config import TEST_PREFIX as TEST_PREFIX
-from human.core.clock import Clock, RealClock, SimClock
+from human.core.clock import RealClock
 from human.core.environment import ClockMode, Environment
 from human.core.errors import ConfigError, DatabaseUnavailable, HumanError
 from human.core.events import EventType
@@ -21,6 +21,14 @@ from human.startup import read_instance_identity
 from human.store.db import MAINTENANCE_DATABASE, connect, connect_admin
 from human.store.events import append_event
 from human.store.migrate import initialize_schema
+from human.store.world import seed_world
+from human.world.fast_forward import (
+    WORLD_RULES_VERSION,
+    AdvanceResult,
+    advance_world,
+    initial_world_state,
+)
+from human.world.seed import configured_world_seed
 
 TEST_SUITE_LOCK = 0x48554D414E02
 _PROVISION_LOCK = 0x48554D414E01
@@ -289,6 +297,7 @@ async def create_database(
     for_test: bool = False,
     confirm_production: bool = False,
     read_dotenv: bool = True,
+    as_of: datetime | None = None,
     on_step: _StepHook | None = None,
 ) -> None:
     validate_database_names(config, for_test=for_test)
@@ -296,6 +305,7 @@ async def create_database(
         raise ConfigError("创建正式库需要显式传入 --confirm-production。")
     if on_step is not None and not for_test:
         raise ConfigError("建库阶段回调仅供测试使用。")
+    world = _world_at_creation(config, as_of)
 
     database = config.database
     temporary_name = database.name + CREATING_SUFFIX
@@ -358,7 +368,7 @@ async def create_database(
                 await extension_admin.execute("CREATE EXTENSION IF NOT EXISTS vector")
                 await _notify(on_step, "extension_installed")
             async with connect(config, dbname=temporary_name) as owner:
-                await _initialize(owner, config)
+                await _initialize(owner, config, world)
                 await _notify(on_step, "initialized")
             await _notify(on_step, "connections_closed")
             for attempt in range(_RENAME_RETRIES + 1):
@@ -420,38 +430,58 @@ async def create_database(
             raise result from None
 
 
-async def _initialize(conn: _Admin, config: Config) -> None:
-    voice = config.character_pack.voice
-    clock: Clock = RealClock()
-    if config.clock.mode == ClockMode.SIM:
-        clock = SimClock(config.clock.start or clock.now())
+def _world_at_creation(config: Config, as_of: datetime | None) -> AdvanceResult:
+    sim = config.environment == Environment.SANDBOX and config.clock.mode == ClockMode.SIM
+    if as_of is not None and not sim:
+        raise ConfigError("--as-of 仅限使用模拟时钟的沙盒建库。")
+    configured_start = config.clock.start if sim else None
+    target = as_of or configured_start or RealClock().now()
+    if target.utcoffset() is None:
+        raise ConfigError("建库时刻必须带时区。")
+    pack = config.character_pack
+    if target < pack.origin_at:
+        raise ConfigError(f"建库时刻不能早于角色起点 {pack.origin_at.isoformat()}。")
+    base = initial_world_state(
+        pack,
+        world_seed=configured_world_seed(config.random.seed),
+        rules_version=WORLD_RULES_VERSION,
+    )
+    return advance_world(base, target, pack=pack)
 
-    async with conn.transaction():
-        await initialize_schema(conn)
-        await conn.execute(
-            """
-            INSERT INTO public.instance_identity (environment, clock_mode, created_by_version)
-            VALUES (%s, %s, %s)
-            """,
-            (config.environment.value, config.clock.mode.value, version("human")),
-        )
-        character_id = new_id()
-        world_time = clock.now()
-        await conn.execute(
-            "INSERT INTO public.characters (id, slug, display_name) VALUES (%s, %s, %s)",
-            (character_id, voice.slug, voice.display_name),
-        )
-        await conn.execute(
-            "INSERT INTO public.character_state (character_id, life_progress_at) VALUES (%s, %s)",
-            (character_id, world_time),
-        )
-        await append_event(
-            conn,
-            character_id=character_id,
-            world_time=world_time,
-            event_type=EventType.DB_CREATED,
-            actor="system",
-        )
+
+async def _initialize(conn: _Admin, config: Config, world: AdvanceResult) -> None:
+    voice = config.character_pack.voice
+    world_time = world.state.world_progress_at
+    with RealClock().no_park("初始化环境数据库"):
+        async with conn.transaction():
+            await initialize_schema(conn)
+            await conn.execute(
+                """
+                INSERT INTO public.instance_identity (environment, clock_mode, created_by_version)
+                VALUES (%s, %s, %s)
+                """,
+                (config.environment.value, config.clock.mode.value, version("human")),
+            )
+            character_id = new_id()
+            await conn.execute(
+                "INSERT INTO public.characters (id, slug, display_name) VALUES (%s, %s, %s)",
+                (character_id, voice.slug, voice.display_name),
+            )
+            await conn.execute(
+                """
+                INSERT INTO public.character_state (character_id, life_progress_at)
+                VALUES (%s, %s)
+                """,
+                (character_id, world_time),
+            )
+            await seed_world(conn, character_id, world)
+            await append_event(
+                conn,
+                character_id=character_id,
+                world_time=world_time,
+                event_type=EventType.DB_CREATED,
+                actor="system",
+            )
 
 
 type _CleanupResult = tuple[int, int, tuple[str, ...], tuple[str, ...]]

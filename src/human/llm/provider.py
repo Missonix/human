@@ -31,7 +31,13 @@ from openai.types.chat import ChatCompletionMessageParam
 from pydantic import SecretStr
 
 from human.core.clock import Clock
-from human.core.errors import CassetteMiss, CassetteUnfaithful, HumanError, LLMAuthError
+from human.core.errors import (
+    CassetteMiss,
+    CassetteUnfaithful,
+    HumanError,
+    LLMAuthError,
+    LLMUnavailable,
+)
 
 _transport_loggers = tuple(
     getLogger(name)
@@ -301,6 +307,8 @@ class Request:
     reasoning_effort: str
     max_tokens: int
     temperature: float | None = None
+    route: str | None = None
+    purpose: str | None = None
 
     def body(self) -> dict[str, Any]:
         body: dict[str, Any] = {
@@ -571,19 +579,38 @@ class FakeStep:
     delay_seconds: float = 0
 
 
+type FakeOutcome = Response | BaseException | FakeStep
+type RequestMatch = tuple[str | None, str | None]
+
+
+class FakeResponseMissing(LLMUnavailable):
+    """The fixture has no script for this world request."""
+
+
 class FakeProvider:
     def __init__(
-        self, clock: Clock, outcomes: Iterable[Response | BaseException | FakeStep]
+        self,
+        clock: Clock,
+        outcomes: Iterable[FakeOutcome] = (),
+        *,
+        by_request: Mapping[RequestMatch, Iterable[FakeOutcome]] | None = None,
     ) -> None:
         self._clock = clock
         self._outcomes = deque(outcomes)
+        self._by_request = {key: deque(steps) for key, steps in (by_request or {}).items()}
         self.requests: list[Request] = []
 
     async def complete(self, request: Request) -> Response:
         self.requests.append(request)
-        if not self._outcomes:
-            raise AssertionError("假模型脚本已用尽。")
-        step = self._outcomes.popleft()
+        key = request.route, request.purpose
+        steps = self._by_request.get(key)
+        if steps is None:
+            if self.is_world_request(request):
+                raise FakeResponseMissing(f"假模型没有 {request.route}/{request.purpose} 的脚本。")
+            steps = self._outcomes
+        if not steps:
+            raise AssertionError(f"假模型脚本已用尽：{request.route}/{request.purpose}。")
+        step = steps.popleft()
         if isinstance(step, FakeStep):
             if step.delay_seconds:
                 await self._clock.sleep_until(
@@ -593,6 +620,13 @@ class FakeProvider:
         if isinstance(step, BaseException):
             raise step
         return step
+
+    @staticmethod
+    def is_world_request(request: Request) -> bool:
+        return request.route in ("schedule", "life_detail", "browse")
+
+    def has_script(self, route: str | None, purpose: str | None) -> bool:
+        return (route, purpose) in self._by_request
 
     def stored_request(self, request: Request) -> dict[str, Any]:
         return request.stored_body()

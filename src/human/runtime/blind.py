@@ -43,7 +43,14 @@ from human.core.rng import Rng
 from human.expression.chat import split_messages
 from human.llm.provider import Provider
 from human.llm.service import LLM
-from human.mind.chat import ChatLine, ChatOutput, NonEmptyText, ReplyChoice, build_chat_prompt
+from human.mind.chat import (
+    ChatLine,
+    NonEmptyText,
+    PromiseSnapshot,
+    ReplyChoice,
+    build_chat_prompt,
+    chat_output_for,
+)
 from human.persona import CharacterPackError, CharacterVoice, load_character
 from human.runtime.schedule import character_activity_at
 
@@ -481,11 +488,16 @@ async def _probe_script(llm: LLM, config: Config, script: _Script, model: str) -
             relationship=script.relation,
             voice=script.voice,
         )
+        output = chat_output_for(
+            PromiseSnapshot(
+                due_promises=[], validation_basis=now, date_rules=config.runtime.promise_dates
+            )
+        )
         try:
             result = await llm.probe(
                 route="chat",
                 model=model,
-                output=ChatOutput,
+                output=output,
                 messages=messages,
                 trace_id=round_result.trace_id,
                 on_dispatched=round_result.mark_dispatched,

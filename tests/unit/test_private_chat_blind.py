@@ -21,7 +21,7 @@ from human.expression.chat import split_messages
 from human.llm import service
 from human.llm.provider import FakeProvider, GatewayError, Request, Response, Usage
 from human.mind.chat import ChatOutput
-from human.runtime import blind
+from human.runtime import blind, blind_interactive
 from human.store.llm_ledger import CallOutcome, CallRequest, LedgerEvent, Reservation
 
 MODELS = ("deepseek-v4-flash", "deepseek-v4.1-flash", "glm-5.3-flash", "glm-5.2")
@@ -37,6 +37,128 @@ def config_with_minimum_effort() -> Config:
     )
     llm = llm.model_copy(update={"models": {**llm.models, MODEL_WITH_MINIMUM_EFFORT: model}})
     return config.model_copy(update={"llm": llm})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interactive", [False, True], ids=["static", "interactive"])
+async def test_blind_validates_plans_at_script_time_with_configured_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interactive: bool
+) -> None:
+    config = load_config(Path("config/rehearsal.toml"), read_dotenv=False)
+    dates = config.runtime.promise_dates.model_copy(update={"afternoon_minute_of_day": 14 * 60})
+    config = config.model_copy(
+        update={
+            "runtime": config.runtime.model_copy(update={"promise_dates": dates}),
+            "llm": config.llm.model_copy(
+                update={"provider": config.llm.provider.model_copy(update={"max_concurrency": 1})}
+            ),
+        }
+    )
+    friday = datetime(2026, 12, 11, 14, tzinfo=TZ)
+    times = [friday + timedelta(days=day, minutes=i) for day in range(2) for i in range(4)]
+    script = {"title": "明天的安排", "peer": "小陈", "relation": "同学"}
+    if interactive:
+        script.update(
+            peer_relation="同学",
+            peer_persona="口语简短",
+            beats=[
+                {
+                    "id": f"b{i}",
+                    "label": "想起明天的安排",
+                    "kind": "character",
+                    "at": at.isoformat(),
+                }
+                for i, at in enumerate(times, 1)
+            ],
+        )
+        module = blind_interactive
+        run = blind_interactive.run_blind_interactive
+    else:
+        script["turns"] = [{"at": at.isoformat(), "text": "你有什么安排"} for at in times]
+        module = blind
+        run = blind.run_blind
+    scripts_directory = tmp_path / "scripts"
+    scripts_directory.mkdir()
+    (scripts_directory / "calendar.yaml").write_text(
+        dumps(script, ensure_ascii=False), encoding="utf-8"
+    )
+
+    def planned_reply(text: str, when: str, plan: str) -> Response:
+        return Response(
+            dumps(
+                {
+                    "reply": "now",
+                    "inner_thought": "告诉对方安排",
+                    "messages": [{"key": "m1", "text": text}],
+                    "future_plans": [{"message_key": "m1", "when_text": when, "plan_text": plan}],
+                },
+                ensure_ascii=False,
+            ),
+            "stop",
+        )
+
+    quiet = Response('{"reply":"seen_no_reply","inner_thought":"先等等"}', "stop")
+    saturday_plan = planned_reply("明天周六回家", "明天", "回家")
+    replies = [
+        saturday_plan,
+        planned_reply("明天周一回家", "明天", "回家"),
+        planned_reply("今天下午去医院", "今天下午", "去医院"),
+        quiet,
+        saturday_plan,
+        quiet,
+        quiet,
+        quiet,
+    ]
+    requests: dict[UUID, CallRequest] = {}
+    billed: dict[str, blind._Billing] = {}
+
+    class Ledger:
+        def attach(self) -> None:
+            pass
+
+        async def reserve(self, request, *, soft, admit) -> Reservation:
+            reservation = Reservation(request, soft_limited=False)
+            admit(reservation)
+            requests[request.call_id] = request
+            return reservation
+
+        async def finish(self, call_id: UUID, outcome: CallOutcome, *, event) -> None:
+            billed[requests[call_id].trace_id] = blind._Billing(outcome.cost, outcome.error_kind)
+
+        async def close(self) -> None:
+            pass
+
+    async def open_ledger(config: Config, clock: RealClock) -> Ledger:
+        return Ledger()
+
+    async def read_billing(
+        config: Config, clock: RealClock, traces: list[str]
+    ) -> dict[str, blind._Billing]:
+        return {trace: billed[trace] for trace in traces}
+
+    monkeypatch.setattr(service, "open_ledger", open_ledger)
+    monkeypatch.setattr(module, "_read_billing", read_billing)
+    clock = RealClock()
+    models = MODELS[:2]
+    out = tmp_path / "blind"
+    try:
+        provider = FakeProvider(clock, replies * len(models))
+        await run(config, models, out, scripts_directory=scripts_directory, provider=provider)
+    finally:
+        await clock.close()
+
+    rounds = loads((out / "statistics.json").read_text(encoding="utf-8"))["rounds"]
+    expected = [
+        ("ok", "now"),
+        ("invalid_output", None),
+        ("invalid_output", None),
+        ("ok", "seen_no_reply"),
+        ("invalid_output", None),
+        ("ok", "seen_no_reply"),
+        ("ok", "seen_no_reply"),
+        ("ok", "seen_no_reply"),
+    ]
+    assert [(row["result"], row["reply"]) for row in rounds] == expected * len(models)
 
 
 @pytest.mark.asyncio

@@ -219,8 +219,10 @@ async def test_non_echo_reconciliation_refuses_two_deliveries_for_one_outbox(
         ]
         async with connect(sandbox_database) as conn:
             assert await (
-                await conn.execute("SELECT status FROM public.mailbox WHERE kind = 'reconcile'")
-            ).fetchall() == [("done",)]
+                await conn.execute(
+                    "SELECT status, reconcile_attempts FROM public.mailbox WHERE kind = 'reconcile'"
+                )
+            ).fetchall() == [("pending", 1)]
             assert await (
                 await conn.execute("SELECT status, channel_receipt FROM public.outbox")
             ).fetchall() == [("unverified", None)]

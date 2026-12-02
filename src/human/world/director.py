@@ -11,7 +11,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, model_validator
 from human.core.clock import TZ
 from human.world.seed import effect_number
 
-type EventSource = Literal["calendar", "storyline_milestone", "director", "planning"]
+type EventSource = Literal["calendar", "storyline_milestone", "director", "planning", "browse"]
 type Severity = Literal["minor", "medium", "major"]
 type Valence = Literal["neutral", "positive", "negative"]
 

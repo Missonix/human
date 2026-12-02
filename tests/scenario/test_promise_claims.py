@@ -18,6 +18,7 @@ from human.store.chat import (
     start_thought,
 )
 from human.store.chat_outbox import begin_send, confirm_sent, process_thought_done
+from human.store.world import active_schedule_block
 
 pytestmark = pytest.mark.asyncio
 
@@ -28,6 +29,7 @@ async def test_stale_snapshots_compete_and_failed_reply_claim_rolls_back(
 ):
     async with _scenario(sandbox_database, _promise("问面试结果", "问考试成绩")) as seeded:
         await _register(seeded)
+        await seeded.clock.advance_to(_THURSDAY - timedelta(seconds=1))
         config, character_id = seeded.config, seeded.character_id
 
     clock = SimClock(_THURSDAY)
@@ -42,13 +44,16 @@ async def test_stale_snapshots_compete_and_failed_reply_claim_rolls_back(
                 assert row is not None
                 return row[0]
 
+            block = await active_schedule_block(tx.conn, character_id, tx.now)
+            assert block is not None and not block.provisional
+            assert block.block.phone_availability != "unavailable"
             await save_inbound(
                 tx, Inbound("小周", "你也喜欢那本书吗", channel_seq=2), rng.stream("read")
             )
             read = await one(
                 "SELECT mailbox_id FROM public.mailbox WHERE kind = 'read' AND status = 'pending'"
             )
-            assert await read_inbound(tx, await tx.mail(read))
+            assert await read_inbound(tx, await tx.mail(read), rng=rng.stream("read"))
             reply = await one("SELECT thought_id FROM public.thoughts WHERE status = 'queued'")
 
             target = await one(

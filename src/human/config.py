@@ -23,6 +23,7 @@ from human.core.environment import ClockMode, Environment
 from human.core.errors import ConfigError
 from human.persona import CharacterPack, CharacterPackError, load_character
 from human.promises.dates import PromiseDateRules
+from human.world.feeds import rsshub_base_url, rsshub_route_url
 
 _SOURCE_ROOT = Path(__file__).resolve().parents[2]
 _ROOT = _SOURCE_ROOT if (_SOURCE_ROOT / "pyproject.toml").is_file() else Path.cwd()
@@ -117,11 +118,25 @@ class RuntimeConfig(_ConfigModel):
     send_timeout_seconds: PositiveSeconds = 10
     real_idle_seconds: PositiveSeconds = 30
     sim_idle_seconds: PositiveSeconds = 3600
+    rsshub_base_url: str = "http://127.0.0.1:1200"
+    rsshub_route: str = "/zhihu/hot"
     promise_max_chances: Annotated[int, Field(ge=1, strict=True)] = 3
     promise_max_interrupts: Annotated[int, Field(ge=0, strict=True)] = 3
     promise_retry_minutes: PositiveSeconds = 30
     promise_interrupt_minutes: PositiveSeconds = 10
     promise_dates: PromiseDateRules = Field(default_factory=PromiseDateRules)
+
+    @field_validator("rsshub_base_url")
+    @classmethod
+    def _valid_rsshub_base_url(cls, value: str) -> str:
+        rsshub_base_url(value)
+        return value
+
+    @field_validator("rsshub_route")
+    @classmethod
+    def _valid_rsshub_route(cls, value: str) -> str:
+        rsshub_route_url(value)
+        return value
 
     def model_post_init(self, __context: object) -> None:
         if self.sleep_at.tzinfo or self.wake_at.tzinfo or self.sleep_at == self.wake_at:
@@ -424,6 +439,15 @@ def _load_runtime_config(path: Path) -> RuntimeConfig:
     try:
         with path.open("rb") as file:
             return RuntimeConfig.model_validate(tomllib.load(file))
+    except ValidationError as error:
+        fields = {item["loc"] for item in error.errors(include_input=False, include_context=False)}
+        if ("rsshub_base_url",) in fields:
+            raise ConfigError(
+                "RSSHub 需使用不含参数或片段的 HTTP 基址，请检查 rsshub_base_url。"
+            ) from None
+        if ("rsshub_route",) in fields:
+            raise ConfigError("RSSHub 路由必须位于配置的基址内，请检查 rsshub_route。") from None
+        raise ConfigError("无法加载运行时配置，请检查 runtime_config 和 runtime.toml。") from None
     except (OSError, ValueError):
         raise ConfigError("无法加载运行时配置，请检查 runtime_config 和 runtime.toml。") from None
 

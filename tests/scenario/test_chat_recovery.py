@@ -62,9 +62,13 @@ async def _runtime(
     *replies: Response | FakeStep,
     hook: Callable[[str], None] | None = None,
     expected_exit: type[Exception] | None = None,
+    start_at: datetime | None = None,
 ) -> AsyncIterator[Life]:
     life = await start_runtime(
-        config, provider_factory=lambda clock: FakeProvider(clock, replies), hook=hook
+        config,
+        provider_factory=lambda clock: FakeProvider(clock, replies),
+        hook=hook,
+        start_at=start_at,
     )
     try:
         yield life
@@ -290,33 +294,39 @@ async def test_clean_stop_persists_ordinary_clock_advances(recovery_config: Conf
         assert await _phone(restarted) == []
 
 
-async def test_overdue_read_waits_until_wake_after_restart(recovery_config: Config) -> None:
+async def test_overdue_read_waits_until_wake_after_restart(database_factory) -> None:
     before_bed = datetime(2026, 11, 30, 1, 28, tzinfo=TZ)
-    before = recovery_config.model_copy(
-        update={"clock": recovery_config.clock.model_copy(update={"start": before_bed})}
+    database = await database_factory(as_of=before_bed)
+    immediate = DurationRange(minimum=0, maximum=0)
+    before = database.config.model_copy(
+        update={
+            "runtime": RuntimeConfig(
+                free_glance_seconds=immediate, class_glance_seconds=immediate, read_quiet_seconds=60
+            )
+        }
     )
+    await switch_mode(before, "normal")
     read_mail = (
         "SELECT mailbox_id, due_world_time FROM public.mailbox"
         " WHERE kind = 'read' AND status = 'pending'"
     )
-    async with _runtime(before) as life:
+    async with _runtime(before, start_at=before_bed) as life:
         life.submit(_INBOUND)
         await _advance(life)
         ((mail_id, due),) = await _rows(before, read_mail)
         assert due == before_bed.replace(minute=29)
 
     sleeping = before_bed.replace(hour=3, minute=0)
-    wake = sleeping.replace(hour=8)
-    after = before.model_copy(update={"clock": before.clock.model_copy(update={"start": sleeping})})
+    wake = sleeping.replace(hour=10)
     marks = "SELECT read_watermark_seq, read_receipt_sent_seq FROM public.conversations"
-    async with _runtime(after, _reply()) as life:
+    async with _runtime(before, _reply(), start_at=sleeping) as life:
         await _advance(life)
-        assert await _rows(after, read_mail) == [(mail_id, wake)]
-        assert await _rows(after, marks) == [(0, 0)]
+        assert await _rows(before, read_mail) == [(mail_id, wake)]
+        assert await _rows(before, marks) == [(0, 0)]
         assert await _phone(life) == []
         assert isinstance(life.clock, SimClock)
         await life.clock.advance_to(wake - timedelta(seconds=1))
         assert await _phone(life) == []
         await life.clock.advance_to(wake)
-        assert await _rows(after, marks) == [(1, 1)]
+        assert await _rows(before, marks) == [(1, 1)]
         assert await _phone(life) == [("read", 1)]

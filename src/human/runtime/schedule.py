@@ -1,13 +1,14 @@
-"""M2a 的固定课表和看手机时间。"""
+"""看手机时间与角色日历中的作息。"""
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from random import Random
 from typing import Literal
 
 from human.config import RuntimeConfig
 from human.core.clock import TZ
 from human.persona import CharacterPack
-from human.world.calendar import day_context, scheduled_wake
+from human.world.calendar import day_context, local_at, scheduled_wake
+from human.world.schedule import bedtime
 
 type Activity = Literal["睡觉", "上课", "空闲"]
 
@@ -30,18 +31,49 @@ def activity_at(now: datetime, settings: RuntimeConfig) -> Activity:
 
 
 def character_activity_at(now: datetime, pack: CharacterPack) -> str:
-    """Resolve the 0005 prompt activity from the role's own hours and obligations."""
+    """Describe activity when only the character calendar is available."""
     local = now.astimezone(TZ)
     for event in day_context(pack.calendar, local).fixed_events:
         if event.start_at <= local < event.end_at:
             return "上课" if event.kind == "class" else event.title
+    return "睡觉" if _calendar_wake_at_or_after(local, pack) > local else "空闲"
+
+
+def _calendar_wake_at_or_after(local: datetime, pack: CharacterPack) -> datetime:
+    one_day = timedelta(days=1)
+    calendar = pack.calendar
     day = local.date()
-    wake, _ = scheduled_wake(pack.calendar, day, first=day == pack.origin_at.astimezone(TZ).date())
-    wall_time = local.time()
-    sleep = pack.calendar.sleep_at
-    if sleep < wake.time():
-        return "睡觉" if sleep <= wall_time < wake.time() else "空闲"
-    return "睡觉" if wall_time >= sleep or local < wake else "空闲"
+    evening_bedtime = calendar.sleep_at >= time(12)
+    wake_day = day
+    if evening_bedtime and local.time() >= calendar.sleep_at:
+        if day == date.max:
+            return datetime.max.replace(tzinfo=TZ)
+        wake_day += one_day
+    origin = pack.origin_at.astimezone(TZ)
+    first_wake_day = origin.date()
+    if evening_bedtime and origin.time() >= calendar.sleep_at and first_wake_day < date.max:
+        first_wake_day += one_day
+    wake, _ = scheduled_wake(calendar, wake_day, first=wake_day == first_wake_day)
+    if wake_day == date.min:
+        bed = local_at(wake_day, time.min if evening_bedtime else calendar.sleep_at)
+    else:
+        bed = bedtime(wake_day - one_day, calendar.sleep_at)
+    sleep = min(bed, wake - timedelta(minutes=1))
+    return wake if sleep <= local < wake else local
+
+
+def character_phone_available_at(now: datetime, pack: CharacterPack) -> datetime:
+    """Use the role's sleep and hard calendar events when a schedule has no covering block."""
+    local = now.astimezone(TZ)
+    calendar_end = max(
+        (
+            event.end_at
+            for event in day_context(pack.calendar, local).fixed_events
+            if event.start_at <= local < event.end_at
+        ),
+        default=local,
+    )
+    return max(_calendar_wake_at_or_after(local, pack), calendar_end)
 
 
 def awake_at_or_after(at: datetime, settings: RuntimeConfig) -> datetime:

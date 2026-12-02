@@ -13,14 +13,18 @@ from psycopg.rows import TupleRow
 from psycopg.types.json import Jsonb
 
 from human import startup
+from human.body import phone_interval_factor
 from human.channels.base import Conversation
 from human.config import Config
 from human.core.clock import Clock
+from human.core.errors import DatabaseNotInitialized
 from human.core.events import EventType
 from human.core.ids import new_id, new_trace_id
 from human.mind.chat import ChatLine, PromiseSnapshot
-from human.promises.store import get_pending, list_due
-from human.runtime.schedule import awake_at_or_after, next_read_time
+from human.persona import CharacterPack
+from human.promises.store import advance_pending, get_pending, list_due
+from human.runtime.schedule import character_phone_available_at
+from human.store import world
 from human.store.db import connect
 from human.store.events import append_event
 
@@ -30,6 +34,7 @@ type MailKind = Literal[
     "read", "later", "rethink", "read_receipt", "reconcile", "thought_done", "promise_due"
 ]
 type SkipReason = Literal["stale", "paused"]
+_AWAITING_WORLD = "awaiting_world"
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,17 +104,32 @@ async def read_character(config: Config, *, resume_thoughts: bool = False) -> tu
     async with startup.check(config) as conn:
         character_id, _, progress, _ = await startup.character_state(conn, config.character)
         if resume_thoughts:
-            # Completed workers persist their own time, while only life advances its progress.
-            row = await (
-                await conn.execute(
-                    "SELECT GREATEST(%s, max(finished_world_time)) FROM public.thoughts "
-                    "WHERE character_id = %s",
-                    (progress, character_id),
-                )
-            ).fetchone()
-            assert row is not None
-            progress = row[0]
+            progress, _ = await read_recovery_times(conn, character_id)
     return character_id, progress
+
+
+async def read_recovery_times(
+    conn: AsyncConnection[TupleRow], character_id: UUID
+) -> tuple[datetime, datetime]:
+    # A committed change or worker result can be ahead of the continuous watermark.
+    row = await (
+        await conn.execute(
+            """
+            SELECT GREATEST(s.life_progress_at, s.world_progress_at, s.world_committed_at,
+                (SELECT max(finished_world_time) FROM public.thoughts WHERE character_id = s.character_id),
+                (SELECT max(finished_world_time) FROM public.world_jobs WHERE character_id = s.character_id),
+                (SELECT max(applied_world_time) FROM public.world_jobs WHERE character_id = s.character_id)),
+                s.world_progress_at
+            FROM public.character_state s WHERE s.character_id = %s
+            """,
+            (character_id,),
+        )
+    ).fetchone()
+    if row is None or row[1] is None:
+        raise DatabaseNotInitialized("请先运行 humanctl world init 初始化世界。")
+    floor: datetime = row[0]
+    progress: datetime = row[1]
+    return floor, progress
 
 
 @dataclass(slots=True)
@@ -119,7 +139,6 @@ class ChatTransaction:
     config: Config
     now: datetime
     mode: str
-    progress: datetime
 
     async def advance_progress(self, at: datetime | None = None) -> None:
         await self.conn.execute(
@@ -209,38 +228,63 @@ class ChatTransaction:
         if old_mode != mode:
             if mode == "paused":
                 await cancel_open_batches(self, reason="pause")
-                await self.conn.execute(
-                    """
-                    UPDATE public.thoughts
-                    SET result = COALESCE(result, '{}'::jsonb) || '{"was_paused": true}'::jsonb
-                    WHERE character_id = %s AND status IN ('running', 'done') AND decision_id IS NULL
-                    """,
-                    (self.character_id,),
-                )
+                await self._pause_thoughts()
             else:
                 await self._reschedule_reads(rng)
         await self.event(EventType.MODE_CHANGED, previous=old_mode, mode=mode)
         await self.advance_progress()
 
+    async def _pause_thoughts(self) -> None:
+        await self.conn.execute(
+            """
+            UPDATE public.thoughts
+            SET result = COALESCE(result, '{}'::jsonb) || '{"was_paused": true}'::jsonb
+            WHERE character_id = %s AND status IN ('queued', 'waiting_world', 'running', 'done')
+              AND decision_id IS NULL
+            """,
+            (self.character_id,),
+        )
+        # These rounds have no chat worker or outbox that could settle them after pause.
+        waiters = await (
+            await self.conn.execute(
+                """
+                UPDATE public.thoughts
+                SET status = 'discarded', skip_reason = 'paused', waiting_job_id = NULL,
+                    finished_world_time = %s
+                WHERE character_id = %s AND status = 'waiting_world' AND trigger_kind = 'promise'
+                  AND decision_id IS NULL
+                RETURNING conversation_id, trigger_ref
+                """,
+                (self.now, self.character_id),
+            )
+        ).fetchall()
+        for conversation_id, ref in waiters:
+            await advance_pending(self, conversation_id, ref, "pause")
+
     async def _reschedule_reads(self, rng: Random) -> None:
         rows = await (
             await self.conn.execute(
                 """
-                SELECT m.mailbox_id, max(i.received_world_time)
+                SELECT m.mailbox_id, c.version, max(i.received_world_time)
                 FROM public.mailbox m
+                JOIN public.conversations c ON c.conversation_id = m.conversation_id
                 JOIN public.messages i ON i.conversation_id = m.conversation_id
                     AND i.direction = 'inbound'
                 WHERE m.character_id = %s AND m.status = 'pending' AND m.kind = 'read'
-                GROUP BY m.mailbox_id, m.mailbox_seq ORDER BY m.mailbox_seq
+                GROUP BY m.mailbox_id, m.mailbox_seq, c.version ORDER BY m.mailbox_seq
                 """,
                 (self.character_id,),
             )
         ).fetchall()
-        for mail_id, received_at in rows:
-            due = next_read_time(self.now, received_at, self.config.runtime, rng)
+        for mail_id, version, received_at in rows:
+            due = await _next_read_time(self, received_at, rng)
             await self.conn.execute(
-                "UPDATE public.mailbox SET due_world_time = %s WHERE mailbox_id = %s",
-                (due, mail_id),
+                "UPDATE public.mailbox SET due_world_time = %s, ref = %s WHERE mailbox_id = %s",
+                (
+                    self.now if due is None else due,
+                    _AWAITING_WORLD if due is None else str(version),
+                    mail_id,
+                ),
             )
 
 
@@ -267,7 +311,44 @@ class ChatStore:
                 assert row is not None
                 mode, progress = row
                 now = progress if use_persisted_time else clock.now()
-                yield ChatTransaction(conn, self.character_id, self.config, now, mode, progress)
+                yield ChatTransaction(conn, self.character_id, self.config, now, mode)
+
+
+def _phone_available_at(
+    block: world.ActiveBlock | None, at: datetime, pack: CharacterPack
+) -> datetime:
+    if block is None:
+        return character_phone_available_at(at, pack)
+    if not block.provisional and block.block.phone_availability == "unavailable":
+        return block.block.end_at
+    return at
+
+
+async def _next_read_time(
+    tx: ChatTransaction, received_at: datetime, rng: Random
+) -> datetime | None:
+    settings = tx.config.runtime
+    pack = tx.config.character_pack
+    block = await world.active_schedule_block(tx.conn, tx.character_id, tx.now)
+    quiet_until = received_at + timedelta(seconds=settings.read_quiet_seconds)
+    if block is None or block.provisional:
+        # A wake job can still be covering an earlier day. Recompute once this day is ready.
+        return None
+    available_at = _phone_available_at(block, tx.now, pack)
+    if available_at > tx.now:
+        return max(available_at, quiet_until)
+    interval = (
+        settings.class_glance_seconds
+        if block.block.phone_availability == "brief"
+        else settings.free_glance_seconds
+    )
+    body = await world.body_at(tx.conn, tx.character_id, pack, tx.now)
+    glance = tx.now + timedelta(
+        seconds=rng.uniform(interval.minimum, interval.maximum) * phone_interval_factor(body)
+    )
+    due = max(glance, quiet_until)
+    upcoming = await world.active_schedule_block(tx.conn, tx.character_id, due)
+    return _phone_available_at(upcoming, due, pack)
 
 
 async def _inbound_room(tx: ChatTransaction, item: Inbound) -> Room:
@@ -371,17 +452,20 @@ async def save_inbound(tx: ChatTransaction, item: Inbound, rng: Random) -> bool:
         """,
         (room.id,),
     )
+    due = await _next_read_time(tx, tx.now, rng)
     await tx.schedule(
         room.id,
         "read",
-        str(room.version + 1),
-        next_read_time(tx.now, tx.now, tx.config.runtime, rng),
+        _AWAITING_WORLD if due is None else str(room.version + 1),
+        due,
     )
     await tx.advance_progress()
     return True
 
 
-async def next_work(tx: ChatTransaction) -> Work | None:
+async def next_work(
+    tx: ChatTransaction, *, world_ready: bool, thought_slot_available: bool
+) -> Work | None:
     if tx.mode != "normal":
         return None
     row = await (
@@ -395,6 +479,7 @@ async def next_work(tx: ChatTransaction) -> Work | None:
             ), ready_work AS (
                 SELECT 'mail' kind, mailbox_id id, due_world_time due, 0 priority, mailbox_seq seq
                 FROM public.mailbox WHERE character_id = %(char)s AND status = 'pending'
+                    AND (%(world_ready)s OR kind <> 'read')
                 UNION ALL
                 SELECT 'outbox', next.outbox_id, next.planned_world_time, 1, 0
                 FROM oldest_batches batch
@@ -407,6 +492,7 @@ async def next_work(tx: ChatTransaction) -> Work | None:
                 UNION ALL
                 SELECT 'thought', t.thought_id, %(now)s, 2, t.thought_seq
                 FROM public.thoughts t WHERE t.character_id = %(char)s AND t.status = 'queued'
+                AND %(world_ready)s AND %(thought_slot_available)s
                 AND NOT EXISTS (
                     SELECT 1 FROM public.thoughts active
                     WHERE active.conversation_id = t.conversation_id AND active.status = 'running'
@@ -414,7 +500,12 @@ async def next_work(tx: ChatTransaction) -> Work | None:
             )
             SELECT kind, id, due FROM ready_work ORDER BY due, priority, seq, id LIMIT 1
             """,
-            {"char": tx.character_id, "now": tx.now},
+            {
+                "char": tx.character_id,
+                "now": tx.now,
+                "world_ready": world_ready,
+                "thought_slot_available": thought_slot_available,
+            },
         )
     ).fetchone()
     return Work(*row) if row is not None else None
@@ -453,26 +544,39 @@ async def _queue_thought(
     )
 
 
-async def read_inbound(tx: ChatTransaction, item: Mail) -> bool:
-    awake_at = awake_at_or_after(tx.now, tx.config.runtime)
-    if awake_at > tx.now:
-        await tx.defer_mail(item, awake_at)
+async def read_inbound(tx: ChatTransaction, item: Mail, *, rng: Random) -> bool:
+    block = await world.active_schedule_block(tx.conn, tx.character_id, tx.now)
+    if block is None or block.provisional:
+        return False
+    available_at = _phone_available_at(block, tx.now, tx.config.character_pack)
+    if available_at > tx.now:
+        await tx.defer_mail(item, available_at)
         return False
     room = await tx.room(item.conversation_id)
     row = await (
         await tx.conn.execute(
             """
-            SELECT max(channel_seq) FROM public.messages
+            SELECT max(channel_seq), max(received_world_time) FROM public.messages
             WHERE conversation_id = %s AND direction = 'inbound'
             """,
             (room.id,),
         )
     ).fetchone()
     assert row is not None
-    watermark = row[0]
+    watermark, received_at = row
     if watermark is None or watermark <= room.read_watermark:
         await tx.finish_mail(item, superseded=True)
         return False
+    if item.ref == _AWAITING_WORLD:
+        due = await _next_read_time(tx, received_at, rng)
+        assert due is not None
+        if due > tx.now:
+            await tx.conn.execute(
+                "UPDATE public.mailbox SET ref = %s WHERE mailbox_id = %s",
+                (str(room.version), item.id),
+            )
+            await tx.defer_mail(item, due)
+            return False
     await tx.conn.execute(
         "UPDATE public.conversations SET read_watermark_seq = %s WHERE conversation_id = %s",
         (watermark, room.id),
@@ -581,7 +685,7 @@ async def discard_thought(tx: ChatTransaction, thought: Thought, room: Room) -> 
 async def prepare_thought(
     tx: ChatTransaction, inputs: ThoughtInput, activity: str
 ) -> tuple[PromiseSnapshot, dict[str, object]] | None:
-    thought = await load_thought(tx, inputs.thought.id)
+    thought = inputs.thought
     skip: SkipReason | None = None
     if thought.trigger == "promise":
         pending = await get_pending(tx, thought.conversation_id, thought.trigger_ref)
@@ -646,11 +750,7 @@ async def complete_thought(
         await tx.schedule(intent.conversation_id, "thought_done", str(intent.id))
 
 
-async def fail_thought(
-    tx: ChatTransaction,
-    intent: Thought,
-    reason: str,
-) -> None:
+async def fail_thought(tx: ChatTransaction, intent: Thought, reason: str) -> None:
     await tx.conn.execute(
         """
         UPDATE public.thoughts SET status = 'failed' WHERE thought_id = %s AND status = 'done'

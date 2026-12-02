@@ -145,10 +145,11 @@ async def _reschedule(
             SELECT conversation_id, run_seq, chances_used, interrupts FROM public.promises
             WHERE character_id = %s AND promise_id = %s
                 AND ((status = 'pending' AND run_seq = %s AND conversation_id = %s)
-                    OR (status = 'asking' AND asking_outbox_id = %s))
+                    OR (asking_outbox_id = %s
+                        AND (status = 'asking' OR (%s AND status = 'awaiting'))))
             FOR UPDATE
             """,
-            (tx.character_id, promise_id, run_seq, conversation_id, outbox_id),
+            (tx.character_id, promise_id, run_seq, conversation_id, outbox_id, reason == "failed"),
         )
     ).fetchone()
     if previous is None:
@@ -174,7 +175,8 @@ async def _reschedule(
             asking_outbox_id = NULL
         WHERE character_id = %s AND promise_id = %s
             AND ((status = 'pending' AND run_seq = %s AND conversation_id = %s)
-                OR (status = 'asking' AND asking_outbox_id = %s))
+                OR (asking_outbox_id = %s
+                    AND (status = 'asking' OR (%s AND status = 'awaiting'))))
         """,
         (
             "exhausted" if exhausted else "pending",
@@ -186,6 +188,7 @@ async def _reschedule(
             run_seq,
             conversation_id,
             outbox_id,
+            reason == "failed",
         ),
     )
     if updated.rowcount != 1:

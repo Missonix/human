@@ -1,5 +1,8 @@
+from __future__ import annotations
+
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from datetime import datetime
 from itertools import count
 from pathlib import Path
 from secrets import token_hex
@@ -47,6 +50,8 @@ class DatabaseFactory(Protocol):
         character: str = "jiang-haiyi",
         initialize: bool = True,
         provision: bool = True,
+        as_of: datetime | None = None,
+        seed: int = 42,
     ) -> TestDatabase: ...
 
 
@@ -56,7 +61,7 @@ def test_database_suffix() -> str:
 
 
 @pytest.fixture(scope="session")
-def test_database_numbers() -> count:
+def test_database_numbers() -> count[int]:
     return count()
 
 
@@ -86,7 +91,7 @@ async def database_factory(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     test_database_suffix: str,
-    test_database_numbers: count,
+    test_database_numbers: count[int],
     active_database_tests: None,
 ) -> AsyncIterator[DatabaseFactory]:
     created: list[Config] = []
@@ -100,16 +105,21 @@ async def database_factory(
         character: str = "jiang-haiyi",
         initialize: bool = True,
         provision: bool = True,
+        as_of: datetime | None = None,
+        seed: int = 42,
     ) -> TestDatabase:
         name = f"{TEST_PREFIX}{test_database_suffix}_{next(test_database_numbers)}"
         password = token_hex(24)
         monkeypatch.setenv(f"HUMAN_DB_PASSWORD_{environment.value.upper()}", password)
         path = tmp_path / f"{name}.toml"
         start = f'start = "{_SIM_START}"\n' if environment.clock_mode == ClockMode.SIM else ""
+        random_section = (
+            f"[random]\nseed = {seed}\n" if environment.clock_mode == ClockMode.SIM else ""
+        )
         path.write_text(
             f'environment = "{environment.value}"\n'
             f'character = "{character}"\n'
-            f'[clock]\nmode = "{environment.clock_mode.value}"\n{start}'
+            f'[clock]\nmode = "{environment.clock_mode.value}"\n{start}{random_section}'
             f'[database]\nhost = "127.0.0.1"\nport = 55432\nname = "{name}"\nuser = "{name}"\n',
             encoding="utf-8",
         )
@@ -150,7 +160,10 @@ async def database_factory(
                         )
             else:
                 await create_database(
-                    config, for_test=True, confirm_production=environment == Environment.PRODUCTION
+                    config,
+                    for_test=True,
+                    confirm_production=environment == Environment.PRODUCTION,
+                    as_of=as_of,
                 )
         except DatabaseUnavailable as error:
             pytest.fail(str(error), pytrace=False)

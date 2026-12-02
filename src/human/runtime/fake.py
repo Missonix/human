@@ -1,13 +1,13 @@
 """Deterministic chat responses for the sandbox terminal."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from json import loads
 from re import MULTILINE, compile
 
 from human.core.clock import TZ, Clock
 from human.core.rng import Rng
-from human.llm.provider import FakeProvider, FakeStep, Request, Response
+from human.llm.provider import FakeOutcome, FakeProvider, Request, RequestMatch, Response
 from human.mind.chat import ChatOutput, DuePromiseDecision, MessageDraft, PromiseDraft
 from human.promises.dates import PromiseDateRules, resolve
 
@@ -30,15 +30,20 @@ class TerminalFakeProvider(FakeProvider):
         rng: Rng,
         *,
         date_rules: PromiseDateRules = PromiseDateRules(),
-        script: Iterable[Response | BaseException | FakeStep] | None = None,
+        script: Iterable[FakeOutcome] | None = None,
+        by_request: Mapping[RequestMatch, Iterable[FakeOutcome]] | None = None,
     ) -> None:
-        super().__init__(clock, script if script is not None else ())
+        super().__init__(clock, script if script is not None else (), by_request=by_request)
         self._date_rules = date_rules
         self._scripted = script is not None
         self._random = rng.stream("terminal-fake-chat")
 
     async def complete(self, request: Request) -> Response:
-        if self._scripted:
+        if (
+            self._scripted
+            or self.is_world_request(request)
+            or self.has_script(request.route, request.purpose)
+        ):
             return await super().complete(request)
         self.requests.append(request)
         context = next(

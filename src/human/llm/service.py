@@ -19,7 +19,7 @@ from pydantic import BaseModel, ValidationError
 from pydantic_core import from_json
 
 from human import startup
-from human.config import Config, LLMConfig, RouteConfig
+from human.config import Config, LLMConfig
 from human.core.clock import Clock, SimClock, TaskCancelled, TaskHandle
 from human.core.environment import ClockMode
 from human.core.errors import (
@@ -35,6 +35,8 @@ from human.core.ids import new_id, new_span_id, new_trace_id
 from human.core.rng import Rng
 from human.llm.circuit import Circuit, CircuitEvent, CircuitTicket
 from human.llm.provider import (
+    FakeProvider,
+    FakeResponseMissing,
     GatewayError,
     Message,
     OpenDesignProvider,
@@ -167,6 +169,12 @@ class LLM:
     async def read_measurements(self, traces: Sequence[str]) -> dict[str, CallMeasurement]:
         return await self._ledger.read_measurements(traces)
 
+    def has_fake_script(self, route: str, purpose: str) -> bool:
+        """Identify world calls enabled by deterministic fake fixtures."""
+        return not isinstance(self._provider, FakeProvider) or self._provider.has_script(
+            route, purpose
+        )
+
     async def call[Output: BaseModel](
         self,
         *,
@@ -174,8 +182,9 @@ class LLM:
         messages: Sequence[Message],
         output: type[Output],
         trace_id: str | None = None,
+        purpose: str | None = None,
     ) -> LLMResult[Output]:
-        return await self._call(route, messages, output, trace_id=trace_id)
+        return await self._call(route, messages, output, trace_id=trace_id, purpose=purpose)
 
     async def probe[Output: BaseModel](
         self,
@@ -205,6 +214,7 @@ class LLM:
         output: type[Output],
         *,
         trace_id: str | None = None,
+        purpose: str | None = None,
         model: str | None = None,
         single_attempt: bool = False,
         on_dispatched: Callable[[], None] | None = None,
@@ -228,11 +238,11 @@ class LLM:
             model_name = model if model is not None else settings.model
             fallback = settings.fallback
             effort = settings.requested_reasoning_effort(model)
-            primary = self._request(settings, model_name, effort, guided)
+            primary = self._request(route, model_name, effort, guided, purpose)
             soft = None
             if route != "chat" and settings.soft_limit_model is not None:
                 soft_effort = settings.requested_reasoning_effort(settings.soft_limit_model)
-                soft = self._request(settings, settings.soft_limit_model, soft_effort, guided)
+                soft = self._request(route, settings.soft_limit_model, soft_effort, guided, purpose)
             result = await self._try_model(call, primary, output, soft, single_attempt, deadline)
             if (
                 result is None
@@ -240,7 +250,9 @@ class LLM:
                 and fallback is not None
                 and not self._admission_stopped
             ):
-                backup = self._request(settings, fallback.model, fallback.reasoning_effort, guided)
+                backup = self._request(
+                    route, fallback.model, fallback.reasoning_effort, guided, purpose
+                )
                 if (backup.model, backup.reasoning_effort) not in call.models_used:
                     result = await self._try_model(call, backup, output, soft, False, deadline)
             if result is None:
@@ -269,15 +281,23 @@ class LLM:
                         raise
 
     def _request(
-        self, route: RouteConfig, model: str, effort: str, messages: Sequence[Message]
+        self,
+        route: str,
+        model: str,
+        effort: str,
+        messages: Sequence[Message],
+        purpose: str | None,
     ) -> Request:
         spec = self._config.models[model]
+        settings = self._config.routes[route]
         return Request(
             model,
             messages,
             spec.effective_reasoning_effort(effort),
-            min(route.max_tokens, spec.max_output_tokens),
-            route.temperature.get(spec.vendor),
+            min(settings.max_tokens, spec.max_output_tokens),
+            settings.temperature.get(spec.vendor),
+            route=route,
+            purpose=purpose,
         )
 
     async def _try_model[Output: BaseModel](
@@ -368,7 +388,13 @@ class LLM:
             # received from the gateway must survive independent settlement retries.
             async with self._clock.timeout_at(deadline):
                 return await self._transmit(call, request, soft)
-        except (GatewayError, LLMAuthError, RequestRejected, CassetteMiss) as error:
+        except (
+            GatewayError,
+            LLMAuthError,
+            RequestRejected,
+            CassetteMiss,
+            FakeResponseMissing,
+        ) as error:
             active = call.active
             assert active is not None and active.ticket is not None
             active.awaiting_response = False
@@ -383,6 +409,8 @@ class LLM:
                 circuit_outcome, kind = "auth", "auth"
             elif isinstance(error, RequestRejected):
                 circuit_outcome, kind = "response", "request_rejected"
+            elif isinstance(error, FakeResponseMissing):
+                circuit_outcome, kind = None, "fake_response_missing"
             else:
                 circuit_outcome, kind = None, "cassette_miss"
             if circuit_outcome is not None:

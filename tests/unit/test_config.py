@@ -1,3 +1,4 @@
+from json import dumps
 from pathlib import Path
 from shutil import copyfile
 
@@ -20,6 +21,70 @@ user = "human_{environment}"
 {database_fields}
 {extra}
 """
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "https://others.example/rss",
+        "//others.example/rss",
+        "/foo/../bar",
+        "/%2e%2e/bar",
+        "/news#top",
+        "/news\\items",
+        "?q=news",
+        "/",
+    ],
+)
+def test_load_config_rejects_an_invalid_rsshub_route(tmp_path: Path, route: str) -> None:
+    path = _rsshub_config(tmp_path, rsshub_route=route)
+    with pytest.raises(ConfigError, match="rsshub_route"):
+        load_config(path, read_dotenv=False)
+
+
+def test_load_config_accepts_a_relative_rsshub_route_with_query(tmp_path: Path) -> None:
+    route = "/zhihu/hot?limit=5"
+    config = load_config(_rsshub_config(tmp_path, rsshub_route=route), read_dotenv=False)
+    assert config.runtime.rsshub_route == route
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "rsshub.local:1200",
+        "http:///rss",
+        "ftp://rsshub.local",
+        "http://[::1",
+        "http://rsshub.local:bad",
+        "http://rsshub.local:65536",
+        "https://rsshub.local/base?limit=5",
+        "https://rsshub.local/base#",
+    ],
+)
+def test_load_config_rejects_an_invalid_rsshub_base_url(tmp_path: Path, base_url: str) -> None:
+    path = _rsshub_config(tmp_path, rsshub_base_url=base_url)
+    with pytest.raises(ConfigError, match="rsshub_base_url"):
+        load_config(path, read_dotenv=False)
+
+
+def test_load_config_accepts_a_rsshub_base_url_with_path_prefix(tmp_path: Path) -> None:
+    base_url = "https://rsshub.local:1200/feeds"
+    config = load_config(_rsshub_config(tmp_path, rsshub_base_url=base_url), read_dotenv=False)
+    assert config.runtime.rsshub_base_url == base_url
+
+
+def _rsshub_config(tmp_path: Path, **values: str) -> Path:
+    copyfile("config/llm.toml", tmp_path / "llm.toml")
+    (tmp_path / "runtime.toml").write_text(
+        "".join(f"{key} = {dumps(value)}\n" for key, value in values.items())
+    )
+    path = tmp_path / "sandbox.toml"
+    path.write_text(
+        _TEMPLATE.format(
+            environment="sandbox", clock="sim", clock_fields="", database_fields="", extra=""
+        )
+    )
+    return path
 
 
 @pytest.mark.parametrize(

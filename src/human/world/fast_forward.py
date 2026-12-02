@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from datetime import date, datetime, time, timedelta
 from operator import attrgetter
 from typing import Annotated, Literal, Self
@@ -26,6 +26,7 @@ from human.world.schedule import (
     DaySchedule,
     PlannedIntention,
     ScheduleBlock,
+    ScheduleSource,
     active_block,
     bedtime,
     origin_blocks,
@@ -39,6 +40,7 @@ from human.world.weather import Weather, fallback_weather
 _ONE_DAY = timedelta(days=1)
 WORLD_RULES_VERSION = "m3-v1"
 type WorldSeed = Annotated[StrictInt, Field(ge=1, le=2**63 - 1)]
+type BodySample = tuple[AwareDatetime, BodyState]
 
 
 def _validate_rules_version(version: str) -> None:
@@ -94,6 +96,10 @@ class AdvanceResult(BaseModel):
 
     state: WorldState
     events: tuple[WorldEvent, ...]
+    # Body anchors at the starting instant and each applied alarm. The final projection is in state.
+    body_history: tuple[BodySample, ...]
+    alarms: tuple[WorldAlarm, ...] = ()
+    schedule_source: ScheduleSource | None = None
 
 
 def check_world_gap(world_progress_at: datetime, now: datetime) -> None:
@@ -265,7 +271,13 @@ def _planned_bedtime(
     return sleep, min(delayed, hard_deadline) if hard_deadline is not None else delayed
 
 
-def _plan(state: WorldState, pack: CharacterPack, at: datetime, body: BodyState) -> WorldState:
+def _plan(
+    state: WorldState,
+    pack: CharacterPack,
+    at: datetime,
+    body: BodyState,
+    proposed_blocks: Sequence[ScheduleBlock] | None = None,
+) -> tuple[WorldState, ScheduleSource]:
     sleep, next_wake = _planned_bedtime(state, pack, at)
     context = day_context(pack.calendar, at)
     if at == pack.origin_at:
@@ -286,8 +298,9 @@ def _plan(state: WorldState, pack: CharacterPack, at: datetime, body: BodyState)
         next_wake_at=next_wake,
         body=body,
         intentions=(intent for intent in state.planned_intentions if intent.confirmed_at < at),
+        proposed_blocks=proposed_blocks,
     )
-    return _commit_schedule(state, at, planned, replace_from=len(state.blocks))
+    return _commit_schedule(state, at, planned, replace_from=len(state.blocks)), planned.source
 
 
 def _record_intentions(
@@ -390,7 +403,7 @@ def initial_world_state(pack: CharacterPack, *, world_seed: int, rules_version: 
     weather = fallback_weather(pack.location, day)
     body = _body_at(state, origin, weather)
     if not blocks:
-        state = _plan(state, pack, origin, body)
+        state, _ = _plan(state, pack, origin, body)
     if _director_at(day, origin) == origin:
         state = _direct(state, pack, origin)
     return state.model_copy(
@@ -441,7 +454,8 @@ def _apply_instant(
     weather: Weather,
     phases: tuple[StorylineState, ...],
     mandatory: tuple[WorldEvent, ...],
-) -> WorldState:
+    proposed_blocks: Sequence[ScheduleBlock] | None = None,
+) -> tuple[WorldState, ScheduleSource | None]:
     body = state.body
     last = state.blocks[-1]
     for block in reversed(state.blocks):
@@ -483,12 +497,13 @@ def _apply_instant(
         }
     )
     state = state.model_copy(update={"body": _body_at(state, at, weather)})
+    source = None
     if woke:
-        state = _plan(state, pack, at, state.body)
+        state, source = _plan(state, pack, at, state.body, proposed_blocks)
     if _director_at(day, pack.origin_at) == at:
         state = _direct(state, pack, at)
     state = state.model_copy(update={"body": _body_at(state, at, weather)})
-    return _reconcile_intentions(state, pack)
+    return reconcile_intentions(state, pack, at), source
 
 
 def _known_intentions(
@@ -507,8 +522,8 @@ def _known_intentions(
     )
 
 
-def _reconcile_intentions(state: WorldState, pack: CharacterPack) -> WorldState:
-    now = state.world_progress_at
+def reconcile_intentions(state: WorldState, pack: CharacterPack, now: datetime) -> WorldState:
+    """Replan confirmed intentions against the unstarted part of the committed day."""
     today = now.astimezone(TZ).date()
     pending = [
         intent
@@ -550,6 +565,7 @@ def advance_world(
     weather_for_day: Callable[[date], Weather] | None = None,
     planned_intentions: Iterable[PlannedIntention] = (),
     pack: CharacterPack | None = None,
+    proposed_blocks: Sequence[ScheduleBlock] | None = None,
 ) -> AdvanceResult:
     if target_time.utcoffset() is None:
         raise ValueError("时间必须带时区")
@@ -562,14 +578,19 @@ def advance_world(
         raise ValueError("世界快照与当前角色包的数据版本不匹配")
     check_world_gap(state.world_progress_at, target)
     count = len(state.events)
-    state = _reconcile_intentions(_known_intentions(state, planned_intentions, target), pack)
+    state = reconcile_intentions(
+        _known_intentions(state, planned_intentions, target), pack, state.world_progress_at
+    )
     phases = select_phases(
         pack.storylines, world_seed=state.world_seed, rules_version=state.rules_version
     )
     mandatory = _mandatory_events(pack, phases)
+    body_history = [(state.world_progress_at, state.body)]
     if target == state.world_progress_at:
         refreshed = state.model_copy(update={"next_alarm": _next_alarm(state, pack, mandatory)})
-        return AdvanceResult(state=refreshed, events=state.events[count:])
+        return AdvanceResult(
+            state=refreshed, events=state.events[count:], body_history=tuple(body_history)
+        )
 
     weather_days = {item.day: item for item in state.weather_days}
 
@@ -590,8 +611,22 @@ def advance_world(
         weather_at(local_at(day))
         day += _ONE_DAY
     alarm = _next_alarm(state, pack, mandatory)
+    fired: list[WorldAlarm] = []
+    schedule_source = None
     while alarm.at <= target:
-        state = _apply_instant(state, pack, alarm.at, weather_at(alarm.at), phases, mandatory)
+        fired.append(alarm)
+        state, source = _apply_instant(
+            state,
+            pack,
+            alarm.at,
+            weather_at(alarm.at),
+            phases,
+            mandatory,
+            proposed_blocks if alarm.at == target else None,
+        )
+        if alarm.at == target:
+            schedule_source = source
+        body_history.append((state.world_progress_at, state.body))
         alarm = _next_alarm(state, pack, mandatory)
     state = state.model_copy(
         update={
@@ -601,4 +636,10 @@ def advance_world(
             "weather_days": tuple(weather_days.values()),
         }
     )
-    return AdvanceResult(state=state, events=state.events[count:])
+    return AdvanceResult(
+        state=state,
+        events=state.events[count:],
+        body_history=tuple(body_history),
+        alarms=tuple(fired),
+        schedule_source=schedule_source,
+    )

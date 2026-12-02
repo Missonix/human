@@ -14,6 +14,7 @@ from human.core.clock import TZ
 from human.world.calendar import CalendarEvent, DayContext, local_at
 
 type PhoneAvailability = Literal["unavailable", "brief", "normal", "free"]
+type ScheduleSource = Literal["model", "template"]
 type BlockKind = Literal[
     "rest", "meal", "study", "walk", "leisure", "hard_event", "intention", "sleep"
 ]
@@ -72,6 +73,7 @@ class DaySchedule(BaseModel):
 
     blocks: tuple[ScheduleBlock, ...]
     intentions: tuple[PlannedIntention, ...]
+    source: ScheduleSource = "template"
 
 
 class _ScheduleConstraints(TypedDict):
@@ -114,6 +116,18 @@ def _sleep_block(wake_date: date, start: datetime, end: datetime, location: str)
         location=location,
         phone_availability="unavailable",
     )
+
+
+def _routine_key(start: datetime) -> str:
+    return f"routine:{start.astimezone(TZ).isoformat()}"
+
+
+def _model_block(block: ScheduleBlock, context: DayContext) -> ScheduleBlock:
+    # Protected blocks already use keys assigned by the calendar or intention planner.
+    if block.kind in ("hard_event", "intention"):
+        return block
+    key = f"sleep:{block.wake_date}" if block.kind == "sleep" else _routine_key(block.start_at)
+    return _apply_residence(block.model_copy(update={"key": key}), context)
 
 
 def origin_blocks(
@@ -359,7 +373,7 @@ def _activity(
         kind, title = "leisure", "做点自己的事"
         phone = "free"
     return ScheduleBlock(
-        key=f"routine:{start.isoformat()}",
+        key=_routine_key(start),
         wake_date=wake_date,
         start_at=start,
         end_at=end,
@@ -522,8 +536,9 @@ def plan_day(
             pass  # Fall back to the same hard constraints.
         else:
             return DaySchedule(
-                blocks=tuple(_apply_residence(block, context) for block in proposed_blocks),
+                blocks=tuple(_model_block(block, context) for block in proposed_blocks),
                 intentions=updated,
+                source="model",
             )
     sleep = _sleep_block(wake_date, sleep_at, next_wake_at, location)
     return DaySchedule(

@@ -20,6 +20,7 @@ from human.core.errors import CassetteMiss, LLMAuthError
 from human.llm.embedder import Embedder, FakeEmbedder
 from human.llm.provider import (
     FakeProvider,
+    FakeResponseMissing,
     FakeStep,
     GatewayError,
     ImagePart,
@@ -40,6 +41,39 @@ KEY = "mock-key-thats-safe-for-tests"
 REQUEST = Request(
     "deepseek-v4.1-flash", [{"role": "user", "content": "给一个 json 对象"}], "none", 20
 )
+
+
+async def test_matched_fake_dispatches_interleaved_purposes_without_taking_chat() -> None:
+    clock = SimClock(datetime(2026, 11, 26, tzinfo=UTC))
+    detail = Response('{"detail":"复习答辩"}', "stop")
+    summary = Response('{"summary":"复习完了"}', "stop")
+    chat = Response('{"reply":"好"}', "stop")
+    scripted = FakeProvider(
+        clock,
+        [chat],
+        by_request={
+            ("life_detail", "elaborate_block"): [FakeStep(detail, delay_seconds=3)],
+            ("life_detail", "block_summary"): [summary],
+        },
+    )
+    slow = replace(REQUEST, route="life_detail", purpose="elaborate_block")
+    quick = replace(REQUEST, route="life_detail", purpose="block_summary")
+    try:
+        await clock.advance(timedelta(0))
+        first = clock.spawn(scripted.complete(slow), name="detail fixture")
+        second = clock.spawn(scripted.complete(quick), name="summary fixture")
+        await clock.advance(timedelta(0))
+        assert second.result() == summary and not first.done()
+        with pytest.raises(FakeResponseMissing):
+            await scripted.complete(replace(REQUEST, route="browse", purpose="browse"))
+        with pytest.raises(AssertionError, match="block_summary"):
+            await scripted.complete(quick)
+        assert await scripted.complete(replace(REQUEST, route="chat", purpose="chat")) == chat
+        await clock.advance(timedelta(seconds=3))
+        assert first.result() == detail
+        assert slow.body() == quick.body() == REQUEST.body()
+    finally:
+        await clock.close()
 
 
 def provider(handler: httpx.MockTransport) -> OpenDesignProvider:
@@ -73,7 +107,7 @@ async def test_wire_request_and_usage(cache_key: str) -> None:
         return httpx.Response(200, json=response_body)
 
     client = provider(httpx.MockTransport(handle))
-    warmer = replace(REQUEST, temperature=0.7)
+    warmer = replace(REQUEST, temperature=0.7, route="chat", purpose="chat")
     try:
         result = await client.complete(REQUEST)
         assert await client.complete(warmer) == result

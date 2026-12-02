@@ -30,6 +30,13 @@ _WEEKDAYS = {
     **{str(index + 1): index for index in range(7)},
     "天": 6,
 }
+_WEEK_PHRASE = r"(周|星期|礼拜|这周|下周)([一二三四五六日天1-7])"
+_MONTH_PHRASE = r"([0-9]{1,2}|[一二三四五六七八九]|[二三]?十[一二三四五六七八九]?)[号日]"
+DAY_PERIODS = ("早上", "上午", "中午", "下午", "晚上")
+DATE_PHRASE = (
+    rf"(?:今晚|(?:今天|明天|后天|{_WEEK_PHRASE}|{_MONTH_PHRASE})(?:{'|'.join(DAY_PERIODS)})?)"
+)
+_CALENDAR_DAY_RULES = PromiseDateRules(today_offset_minutes=1, default_minute_of_day=1)
 
 
 def _at(day: date, minute_of_day: int) -> datetime:
@@ -73,6 +80,21 @@ def resolve(when_text: str, basis: datetime, rules: PromiseDateRules) -> datetim
         return None
 
 
+def resolve_calendar_day(when_text: str, basis: datetime) -> date | None:
+    """Resolve the Beijing date named by a phrase without applying its time deadline."""
+    if basis.utcoffset() is None:
+        return None
+    try:
+        midnight = _at(basis.astimezone(TZ).date(), 0)
+        phrase = "".join(when_text.split()).translate(_FULLWIDTH_DIGITS)
+        if phrase.endswith(DAY_PERIODS):
+            phrase = phrase[:-2]
+        resolved = _resolve(phrase, midnight, _CALENDAR_DAY_RULES)
+        return resolved.date() if resolved is not None else None
+    except OverflowError:
+        return None
+
+
 def _resolve(phrase: str, local: datetime, rules: PromiseDateRules) -> datetime | None:
     today = local.date()
     if phrase in ("今天", "今晚"):
@@ -96,7 +118,7 @@ def _resolve(phrase: str, local: datetime, rules: PromiseDateRules) -> datetime 
     if phrase in ("明天", "后天"):
         return _at(today + timedelta(days=1 if phrase == "明天" else 2), minute)
 
-    week = fullmatch(r"(周|星期|礼拜|这周|下周)([一二三四五六日天1-7])", phrase)
+    week = fullmatch(_WEEK_PHRASE, phrase)
     if week is not None:
         prefix, weekday = week.groups()
         offset = _WEEKDAYS[weekday] - today.weekday()
@@ -105,9 +127,7 @@ def _resolve(phrase: str, local: datetime, rules: PromiseDateRules) -> datetime 
             return candidate
         return None if prefix == "这周" else candidate + timedelta(days=7)
 
-    month = fullmatch(
-        r"([0-9]{1,2}|[一二三四五六七八九]|[二三]?十[一二三四五六七八九]?)[号日]", phrase
-    )
+    month = fullmatch(_MONTH_PHRASE, phrase)
     if month is not None:
         return _next_month_day(local, _day_number(month[1]), minute)
     return None

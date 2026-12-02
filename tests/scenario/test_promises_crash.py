@@ -1,7 +1,8 @@
 from datetime import timedelta
 
 import pytest
-from test_promises import _NEXT_DUE, _ask, _scenario
+from conftest import TestDatabase as SandboxDatabase
+from test_promises import _NEXT_DUE, _THURSDAY, _WORLD_WORK_THROUGH, _ask, _scenario
 from test_terminal_chat import (
     _CHAT_ARGS,
     _FAKE_CLI,
@@ -51,13 +52,28 @@ _GREETING = "在吗"
 _QUESTION = "面试咋样"
 
 
-async def _rows(config, statement):
+async def _rows(config, statement, params=()):
     async with connect(config) as conn:
-        return await (await conn.execute(statement)).fetchall()
+        return await (await conn.execute(statement, params)).fetchall()
 
 
 async def _received(config):
     return [delivery.content for delivery in await _simulated_deliveries(config)]
+
+
+async def _register_before_due(sandbox: SandboxDatabase) -> None:
+    before_due = _THURSDAY - timedelta(minutes=5)
+    await _invoke_cli(
+        sandbox.path,
+        *_CHAT_ARGS,
+        "--speed",
+        "1",
+        launcher=_FAKE_CLI,
+        inputs=(_MAKE_PROMISE + f"/time {before_due:%Y-%m-%d %H:%M}\n").encode(),
+    )
+    _, progress = await read_character(sandbox.config, resume_thoughts=True)
+    assert before_due <= progress < _THURSDAY
+    assert await _rows(sandbox.config, _WORLD_WORK_THROUGH, (progress,)) == [(0, 0)]
 
 
 @pytest.mark.parametrize(
@@ -73,7 +89,7 @@ async def test_sigkill_during_a_promise_batch_does_not_repeat_the_question(
     database_factory, tmp_path, target, delivered, recovered_status, final_status, final_chances
 ):
     sandbox = await _monday_sandbox(database_factory)
-    await _invoke_cli(sandbox.path, *_CHAT_ARGS, launcher=_FAKE_CLI, inputs=_MAKE_PROMISE.encode())
+    await _register_before_due(sandbox)
     launcher = _STOP_HOOK + f"\nTARGET = {target!r}\nDELIVER = {delivered!r}\n" + _SEND_CRASH
     marker = tmp_path / "promise-send"
     async with _chat_at_crash_hook(sandbox.path, marker, launcher, _ADVANCE_TO_DUE):
@@ -138,9 +154,7 @@ async def test_sigkill_after_promise_commit_recovers_the_durable_work(
 ):
     sandbox = await _monday_sandbox(database_factory)
     if registered:
-        await _invoke_cli(
-            sandbox.path, *_CHAT_ARGS, launcher=_FAKE_CLI, inputs=_MAKE_PROMISE.encode()
-        )
+        await _register_before_due(sandbox)
     launcher = _STOP_HOOK + f"\nTARGET = {point!r}\n" + _COMMIT_CRASH
     marker = tmp_path / "promise-commit"
     inputs = _ADVANCE_TO_DUE if registered else _MAKE_PROMISE

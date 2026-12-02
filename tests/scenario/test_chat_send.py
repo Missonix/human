@@ -57,6 +57,7 @@ async def _running_chat(
     )
     life = await start_runtime(
         config,
+        start_at=_START,
         channel_factory=lambda clock: CliSim(config, clock, send_steps=steps(clock)),
         provider_factory=lambda clock: FakeProvider(clock, responses),
     )

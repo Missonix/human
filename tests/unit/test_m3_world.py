@@ -37,6 +37,63 @@ def initial(seed: int = 1) -> WorldState:
     return initial_world_state(load_character(), world_seed=seed, rules_version=WORLD_RULES_VERSION)
 
 
+def test_fast_forward_alarm_history_preserves_the_next_alarm_at_historical_cutoffs() -> None:
+    start = initial()
+    exam = at("2026-12-12T15:00")
+    before_exam = advance_world(start, exam - timedelta(seconds=1))
+    through_exam = advance_world(start, exam)
+    assert start.next_alarm is not None
+    assert through_exam.alarms[0] == start.next_alarm
+    assert through_exam.alarms[:-1] == before_exam.alarms
+    assert before_exam.state.next_alarm == through_exam.alarms[-1]
+    assert through_exam.alarms[-1].at == exam
+    assert through_exam.state.next_alarm is not None
+    assert through_exam.state.next_alarm.at > exam
+    assert all(a.at < b.at for a, b in zip(through_exam.alarms, through_exam.alarms[1:]))
+
+
+def test_fast_forward_body_checkpoints_preserve_wake_and_meal_anchors() -> None:
+    start = initial(seed=42)
+    cutoff = at("2026-12-11T15:29")
+    wake = at("2026-12-11T10:00")
+    meal = at("2026-12-11T13:30")
+    advance = advance_world(start, cutoff)
+    history = dict(advance.body_history)
+
+    assert advance.body_history[0] == (start.world_progress_at, start.body)
+    assert history[wake].last_wake_at == wake
+    assert history[wake].last_meal_at < wake
+    assert history[meal].last_meal_at == meal
+    assert history[meal].hunger == 0
+    assert advance.state.body.last_meal_at == meal
+    assert advance.state.body.hunger > 0
+
+
+def test_live_wake_accepts_model_detail_without_moving_fixed_blocks() -> None:
+    start = initial()
+    assert start.next_alarm is not None
+    wake = start.next_alarm.at
+    fallback = advance_world(start, wake).state
+    latest = fallback.blocks[len(start.blocks) :]
+    flexible = next(block for block in latest if block.can_elaborate)
+    title = "把明信片按颜色整理"
+    proposed = tuple(
+        block.model_copy(update={"title": title}) if block is flexible else block
+        for block in latest
+    )
+    model_day = advance_world(start, wake, proposed_blocks=proposed)
+    assert model_day.schedule_source == "model"
+    assert any(block.title == title for block in model_day.state.blocks)
+    hard = next(block for block in latest if block.kind == "hard_event")
+    rejected = tuple(
+        block.model_copy(update={"location": "图书馆"}) if block.key == hard.key else block
+        for block in proposed
+    )
+    fallback_day = advance_world(start, wake, proposed_blocks=rejected)
+    assert fallback_day.schedule_source == "template"
+    assert fallback_day.state == fallback
+
+
 @pytest.mark.parametrize(
     ("stamp", "kind"),
     [("00:00", "rest"), ("00:30", "rest"), ("02:30", "sleep")],

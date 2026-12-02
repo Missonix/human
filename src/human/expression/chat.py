@@ -12,22 +12,24 @@ _PUNCTUATION = frozenset("。？！，、；：…—.,!?;:\n")
 class MessagePart:
     source_message_key: str
     text: str
+    start: int
 
 
 def split_messages(output: ChatOutput) -> list[MessagePart]:
     parts = []
     for message in output.messages:
-        remaining = message.text
-        while len(remaining) > MAX_MESSAGE_LENGTH:
-            window = remaining[:MAX_MESSAGE_LENGTH]
-            end = max(
+        start = 0
+        text = message.text
+        while len(text) - start > MAX_MESSAGE_LENGTH:
+            window = text[start : start + MAX_MESSAGE_LENGTH]
+            length = max(
                 (index for index, char in enumerate(window, 1) if char in _PUNCTUATION),
                 default=MAX_MESSAGE_LENGTH,
             )
-            parts.append(MessagePart(message.key, remaining[:end]))
-            remaining = remaining[end:]
-        if remaining:
-            parts.append(MessagePart(message.key, remaining))
+            parts.append(MessagePart(message.key, window[:length], start))
+            start += length
+        if start < len(text):
+            parts.append(MessagePart(message.key, text[start:], start))
     return parts
 
 

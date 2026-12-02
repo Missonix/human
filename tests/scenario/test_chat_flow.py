@@ -2,7 +2,7 @@ import asyncio
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -12,7 +12,7 @@ from psycopg.rows import TupleRow
 from human.channels.base import Conversation
 from human.channels.cli_sim import Activity, CliSim
 from human.config import Config, DurationRange, RuntimeConfig
-from human.core.clock import Clock, SimClock
+from human.core.clock import TZ, Clock, SimClock
 from human.core.events import EventType
 from human.llm.provider import FakeProvider, Request, RequestRejected, Response
 from human.mind.chat import ChatOutput, MessageDraft, NewDetail
@@ -186,7 +186,20 @@ async def test_configured_lin_role_runs_through_the_0005_private_chat(database_f
     cue = "我刚才没按约定来，隔了几小时才看到消息。"
     reply = "知道了，我们下次提前说一声。"
     async with _scenario(config, _reply(reply)) as chat:
+        wake = datetime(2026, 11, 26, 8, 30, tzinfo=TZ)
+        now = chat.clock.now()
+        assert await chat.select(
+            """
+            SELECT data->>'kind', data->>'phone_availability', end_at
+            FROM public.schedule_blocks WHERE start_at <= %s AND end_at > %s
+            """,
+            (now, now),
+        ) == [("sleep", "unavailable", wake)]
         chat.inbound(cue, 1)
+        await chat.advance(120)
+        assert await chat.history() == ()
+        assert chat.provider.requests == []
+        await chat.clock.advance_to(wake)
         await chat.advance(120)
         assert await chat.select("SELECT slug, display_name FROM public.characters") == [
             ("lin-su", "林素")
@@ -451,8 +464,12 @@ async def test_sleeping_character_waits_until_morning_to_read(sandbox_database: 
         overnight = (chat.clock.now() + timedelta(days=1)).replace(hour=3, minute=0)
         chat.runtime.submit(TimeJump(overnight))
         await chat.clock.advance_to(overnight)
+        [(wake,)] = await chat.select(
+            "SELECT end_at FROM public.schedule_blocks WHERE start_at <= %s AND end_at > %s",
+            (overnight, overnight),
+        )
         chat.inbound("你睡了吗", 1)
-        await chat.advance(5 * 3600 - 1)
+        await chat.clock.advance_to(wake - timedelta(seconds=1))
         assert await chat.history() == ()
         assert chat.provider.requests == []
         await chat.advance(1)
@@ -492,7 +509,7 @@ async def test_pause_discards_waiting_thought_and_invalidates_results_returned_d
         assert len(provider.requests) == 3
         assert await chat.select(
             "SELECT status, count(*) FROM public.thoughts GROUP BY status ORDER BY status"
-        ) == [("discarded", 1), ("done", 3)]
+        ) == [("done", 3), ("queued", 1)]
 
         chat.runtime.submit(ModeChange("normal"))
         await chat.advance(30)
@@ -529,7 +546,7 @@ async def test_paused_waiter_skips_model_after_resuming(
             WHERE c.channel_conversation_key = %s
             ORDER BY t.thought_seq
             """
-        assert await chat.select(thoughts, (fourth,)) == [("read", 1, "running", False)]
+        assert await chat.select(thoughts, (fourth,)) == [("read", 1, "queued", False)]
 
         chat.runtime.submit(ModeChange("paused"))
         if new_message_during_pause:
@@ -577,7 +594,7 @@ async def test_paused_waiter_stays_invalidated_on_restart(sandbox_database: Conf
         chat.runtime.submit(ModeChange("paused"))
         chat.runtime.submit(ModeChange("normal"))
         await chat.advance()
-        assert await chat.select(thoughts, (fourth,)) == [("read", "running", False)]
+        assert await chat.select(thoughts, (fourth,)) == [("read", "queued", False)]
 
     replies = [_reply("现在有空啦")] * 4
     async with _scenario(sandbox_database, *replies) as restarted:

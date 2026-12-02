@@ -7,23 +7,41 @@ from datetime import datetime, timedelta
 from typing import Literal
 from uuid import UUID
 
+from httpx import MockTransport
+
 from human.channels.base import Channel, Conversation, SendFailed, SendUncertain
 from human.channels.cli_sim import CliSim
 from human.config import Config
-from human.core.clock import Clock, ClockQueue, RealClock, SimClock, TaskCancelled, TaskHandle
+from human.core.clock import (
+    Clock,
+    ClockEvent,
+    ClockQueue,
+    RealClock,
+    SimClock,
+    TaskCancelled,
+    TaskHandle,
+)
 from human.core.environment import ClockMode, Environment
 from human.core.errors import ConfigError, LifeProgressChanged, LLMFailure
 from human.core.rng import Rng
-from human.llm.provider import Provider
+from human.llm.provider import Message, Provider
 from human.llm.service import LLM
-from human.mind.chat import build_chat_prompt, chat_output_for, origin_world_context
+from human.mind.chat import PromiseSnapshot, build_chat_prompt, chat_output_for
 from human.persona import CharacterVoice
-from human.runtime.schedule import character_activity_at
+from human.runtime.world_jobs import (
+    Perception,
+    open_perception,
+    run_world_job,
+    world_job_uses_model,
+)
+from human.store import world
 from human.store.chat import (
     ChatStore,
+    ChatTransaction,
     Inbound,
     Mail,
     Mode,
+    Thought,
     ThoughtInput,
     complete_thought,
     deliver_read_receipt,
@@ -33,6 +51,7 @@ from human.store.chat import (
     queue_retry,
     read_character,
     read_inbound,
+    read_recovery_times,
     reset_thoughts,
     save_inbound,
     start_thought,
@@ -49,7 +68,7 @@ from human.store.chat_outbox import (
     process_thought_done,
     recover_outbox,
 )
-from human.world.fast_forward import WorldState
+from human.world.fast_forward import check_world_gap
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,19 +97,33 @@ class Reconciliation:
     entry_id: UUID
 
 
+@dataclass(frozen=True, slots=True)
+class ThoughtRequest:
+    intent: Thought
+    prompt: list[Message]
+    promises: PromiseSnapshot
+    snapshot: dict[str, object]
+
+
 type Input = Inbound | Stop | TimeJump | ModeChange
 type Hook = Callable[[str], None]
-type MailboxAction = ThoughtInput | Delivery | ReadReceipt | Reconciliation
+type MailboxAction = ThoughtRequest | Delivery | ReadReceipt | Reconciliation | world.WorldJob
+type WorkerKind = Literal["thought", "model_world", "local_world"]
 
 
 @dataclass(frozen=True, slots=True)
 class MailboxStep:
     action: MailboxAction | None = None
-    after_commit_hook: Literal["after_read", "after_promise_due", "after_promise_claim"] | None = (
-        None
-    )
+    after_commit_hook: str | None = None
     idle: bool = False
     next_due: datetime | None = None
+
+
+@dataclass(slots=True)
+class _SimStartup:
+    aligned: ClockEvent
+    auto_align: bool
+    floor: datetime | None = None
 
 
 @dataclass
@@ -101,18 +134,14 @@ class Life:
     rng: Rng
     hook: Hook | None = None
     voice: CharacterVoice = field(init=False)
-    _origin_context: WorldState = field(init=False, repr=False)
     handle: TaskHandle[None] = field(init=False)
 
     def __post_init__(self) -> None:
         self.voice = self.store.config.character_pack.voice
-        self._origin_context = origin_world_context(self.voice.slug, self.voice.character_root)
         self._inputs: deque[Input] = deque()
         self._wake: ClockQueue[None] = self.clock.queue()
-        self._thought_slots = self.clock.semaphore(
-            min(3, self.store.config.llm.provider.max_concurrency)
-        )
-        self._thoughts: set[TaskHandle[None]] = set()
+        self._max_model_slots = self.store.config.llm.provider.max_concurrency
+        self._workers: dict[TaskHandle[None], WorkerKind] = {}
 
     def submit(self, item: Input) -> None:
         self._inputs.append(item)
@@ -138,33 +167,62 @@ class Life:
         if self.hook is not None:
             self.hook(point)
 
-    async def _run(self, provider: Provider | None) -> None:
+    async def _run(
+        self,
+        provider: Provider | None,
+        weather_transport: MockTransport | None,
+        feed_transport: MockTransport | None,
+        sim_startup: _SimStartup | None,
+    ) -> None:
         llm = await LLM.open(self.store.config, self.clock, rng=self.rng, provider=provider)
         try:
-            await self._recover()
-            await self._loop(llm)
+            if sim_startup is not None:
+                async with self.store.transaction(self.clock, "复核模拟启动时间") as tx:
+                    floor, _ = await read_recovery_times(tx.conn, tx.character_id)
+                    if tx.now < floor and not sim_startup.auto_align:
+                        raise LifeProgressChanged()
+                    sim_startup.floor = floor
+                # Keep the runner lock while the clock driver aligns to the durable floor.
+                await sim_startup.aligned.wait()
+            async with open_perception(
+                self.store.config,
+                self.clock,
+                weather_transport=weather_transport,
+                feed_transport=feed_transport,
+            ) as perception:
+                try:
+                    await self._recover()
+                    await self._loop(llm, perception)
+                finally:
+                    await self._drain_workers()
         finally:
-            try:
-                await self._drain_thoughts()
-            finally:
-                await llm.close()
+            await llm.close()
 
     async def _recover(self) -> None:
         async with self.store.transaction(self.clock, "恢复私聊") as tx:
-            if tx.progress > tx.now:
+            floor, progress = await read_recovery_times(tx.conn, tx.character_id)
+            if tx.now < floor:
                 raise LifeProgressChanged()
-            await reset_thoughts(tx)
-            unresolved = await recover_outbox(tx)
-            await tx.advance_progress()
+            check_world_gap(progress, tx.now)
+            compatible = await world.check_world_version(
+                tx.conn, tx.character_id, tx.config.character_pack, tx.now
+            )
+            if compatible:
+                await world.recover_jobs(tx.conn, tx.character_id, tx.now)
+                await reset_thoughts(tx)
+                unresolved = await recover_outbox(tx)
+                await tx.advance_progress()
+        if not compatible:
+            raise ConfigError("库内世界规则或角色数据版本与当前程序不一致。")
         for entry_id in unresolved:
             await self._reconcile(entry_id)
 
-    async def _drain_thoughts(self) -> None:
-        for handle in self._thoughts:
+    async def _drain_workers(self) -> None:
+        for handle in self._workers:
             if not handle.done():
                 handle.cancel()
         failures: list[Exception] = []
-        for handle in self._thoughts:
+        for handle in self._workers:
             try:
                 await handle.join()
             except TaskCancelled:
@@ -172,9 +230,9 @@ class Life:
             except Exception as error:
                 failures.append(error)
         if failures:
-            raise ExceptionGroup("私聊思考任务异常", failures)
+            raise ExceptionGroup("生命后台任务异常", failures)
 
-    async def _loop(self, llm: LLM) -> None:
+    async def _loop(self, llm: LLM, perception: Perception) -> None:
         config = self.store.config.runtime
         idle = (
             config.sim_idle_seconds
@@ -184,22 +242,28 @@ class Life:
         while True:
             if await self._handle_inputs():
                 return
-            self._observe_finished_thoughts()
+            self._observe_finished_workers()
             step = await self._step()
+            if step.after_commit_hook is not None:
+                self._check(step.after_commit_hook)
             action = step.action
-            if isinstance(action, ThoughtInput):
+            if isinstance(action, ThoughtRequest):
                 worker = self.clock.spawn(
-                    self._think(llm, action), name=f"think-{action.thought.id}"
+                    self._think(llm, action), name=f"think-{action.intent.id}"
                 )
-                self._thoughts.add(worker)
+                self._workers[worker] = "thought"
+            elif isinstance(action, world.WorldJob):
+                uses_model = world_job_uses_model(llm, action, perception)
+                worker = self.clock.spawn(
+                    self._run_world_job(llm, action, perception), name=f"world-{action.job_id}"
+                )
+                self._workers[worker] = "model_world" if uses_model else "local_world"
             elif isinstance(action, Delivery):
                 await self._send(action)
             elif isinstance(action, ReadReceipt):
                 await self._mark_read(action)
             elif isinstance(action, Reconciliation):
                 await self._reconcile(action.entry_id)
-            if step.after_commit_hook is not None:
-                self._check(step.after_commit_hook)
             if step.idle:
                 deadline = self.clock.now() + timedelta(seconds=idle)
                 if step.next_due is not None:
@@ -210,11 +274,26 @@ class Life:
                 except TimeoutError:
                     pass
 
-    def _observe_finished_thoughts(self) -> None:
-        for handle in tuple(self._thoughts):
+    def _observe_finished_workers(self) -> None:
+        for handle in tuple(self._workers):
             if handle.done():
-                self._thoughts.remove(handle)
+                del self._workers[handle]
                 handle.result()
+
+    def _thought_slot_available(self) -> bool:
+        active = self._workers.values()
+        return (
+            sum(kind == "thought" for kind in active) < 3
+            and sum(kind != "local_world" for kind in active) < self._max_model_slots
+        )
+
+    async def _run_world_job(self, llm: LLM, job: world.WorldJob, perception: Perception) -> None:
+        result = await run_world_job(llm, self.store.config, job, perception)
+        async with self.store.transaction(self.clock, "保存世界作业结果") as tx:
+            await world.finish_world_job(tx.conn, job.job_id, result, tx.now)
+            self._check("before_world_result_commit")
+        self._check("after_world_result_commit")
+        self.wake()
 
     async def _handle_inputs(self) -> bool:
         while self._inputs:
@@ -235,19 +314,50 @@ class Life:
 
     async def _step(self) -> MailboxStep:
         async with self.store.transaction(self.clock, "处理一件信箱事项") as tx:
-            work = await next_work(tx)
-            if work is None:
-                return MailboxStep(idle=True)
-            if work.due > tx.now:
-                return MailboxStep(idle=True, next_due=work.due)
+            pack = tx.config.character_pack
+            progress = await world.world_progress(tx.conn, tx.character_id)
+            assert progress is not None
+            # Checking on each iteration covers a clock jump while the process remains alive.
+            if tx.now > progress:
+                check_world_gap(progress, tx.now)
+            if await world.apply_world_job(tx.conn, tx.character_id, pack, tx.now):
+                self._check("before_world_apply_commit")
+                return MailboxStep(after_commit_hook="after_world_apply_commit")
+            next_world = None
+            current = None
+            if tx.mode != "paused":
+                if await world.dispatch_world_alarm(tx.conn, tx.character_id, pack, tx.now):
+                    self._check("before_world_alarm_commit")
+                    return MailboxStep(after_commit_hook="after_world_alarm_commit")
+                job = await world.claim_world_job(tx.conn, tx.character_id, tx.now)
+                if job is not None:
+                    return MailboxStep(action=job, after_commit_hook="after_world_job_claim")
+                next_world = await world.next_world_due(tx.conn, tx.character_id)
+                if tx.mode == "normal":
+                    current = await world.active_schedule_block(tx.conn, tx.character_id, tx.now)
+            await world.update_world_progress(tx.conn, tx.character_id, tx.now)
+            work = await next_work(
+                tx,
+                world_ready=current is not None and not current.provisional,
+                thought_slot_available=self._thought_slot_available(),
+            )
+            if work is None or work.due > tx.now:
+                deadlines = [due for due in (next_world, work.due if work else None) if due]
+                return MailboxStep(idle=True, next_due=min(deadlines, default=None))
             if work.kind == "thought":
-                return MailboxStep(action=await start_thought(tx, work.id))
+                assert current is not None and not current.provisional
+                if await world.queue_elaboration(
+                    tx.conn, tx.character_id, work.id, current, tx.now
+                ):
+                    return MailboxStep()
+                inputs = await start_thought(tx, work.id)
+                return MailboxStep(action=await self._prepare_thought(tx, inputs, current))
             if work.kind == "outbox":
                 return MailboxStep(action=await begin_send(tx, work.id))
 
             item = await tx.mail(work.id)
             if item.kind == "read":
-                read = await read_inbound(tx, item)
+                read = await read_inbound(tx, item, rng=self.rng.stream("read-glance"))
                 return MailboxStep(after_commit_hook="after_read" if read else None)
             if item.kind == "read_receipt":
                 room = await tx.room(item.conversation_id)
@@ -267,48 +377,53 @@ class Life:
             await queue_retry(tx, item)
             return MailboxStep()
 
-    async def _think(self, llm: LLM, inputs: ThoughtInput) -> None:
+    async def _prepare_thought(
+        self, tx: ChatTransaction, inputs: ThoughtInput, current: world.ActiveBlock
+    ) -> ThoughtRequest | None:
+        activity = current.block.title.removeprefix("在")
+        prepared = await prepare_thought(tx, inputs, activity)
+        if prepared is None:
+            return None
+        promises, snapshot = prepared
+        context = await world.chat_world_context(
+            tx.conn, tx.character_id, tx.config.character_pack, tx.now
+        )
         intent = inputs.thought
-        async with self._thought_slots:
-            async with self.store.transaction(self.clock, "拍摄私聊思考快照") as tx:
-                activity = character_activity_at(tx.now, self.store.config.character_pack)
-                prepared = await prepare_thought(tx, inputs, activity)
-            if prepared is None:
-                self.wake()
-                return
-            promises, snapshot = prepared
-            voice = self.voice
-            prompt = build_chat_prompt(
-                promises.validation_basis,
-                activity,
-                inputs.peer_name,
-                inputs.history,
-                read_watermark_seq=intent.watermark,
-                relationship=None,
-                due_promises=promises.due_promises,
-                proactive=intent.trigger == "promise",
-                voice=voice,
-                world_context=self._origin_context,
+        prompt = build_chat_prompt(
+            promises.validation_basis,
+            activity,
+            inputs.peer_name,
+            inputs.history,
+            read_watermark_seq=intent.watermark,
+            due_promises=promises.due_promises,
+            proactive=intent.trigger == "promise",
+            voice=self.voice,
+            world_context=context,
+        )
+        return ThoughtRequest(intent, prompt, promises, snapshot)
+
+    async def _think(self, llm: LLM, request: ThoughtRequest) -> None:
+        intent = request.intent
+        payload: dict[str, object] = {"persona_version": self.voice.persona_version}
+        try:
+            result = await llm.call(
+                route="chat",
+                purpose="chat",
+                messages=request.prompt,
+                output=chat_output_for(request.promises),
+                trace_id=intent.trace_id,
             )
-            payload: dict[str, object] = {"persona_version": voice.persona_version}
-            try:
-                result = await llm.call(
-                    route="chat",
-                    messages=prompt,
-                    output=chat_output_for(promises),
-                    trace_id=intent.trace_id,
-                )
-            except LLMFailure as error:
-                payload["failure"] = type(error).__name__
-            else:
-                payload.update(
-                    output=result.output.model_dump(mode="json"),
-                    model=result.model,
-                    call_ids=[str(value) for value in result.call_ids],
-                )
-            async with self.store.transaction(self.clock, "提交私聊思考结果") as tx:
-                await complete_thought(tx, intent, payload, snapshot)
-            self._check("before_thought_wake")
+        except LLMFailure as error:
+            payload["failure"] = type(error).__name__
+        else:
+            payload.update(
+                output=result.output.model_dump(mode="json"),
+                model=result.model,
+                call_ids=[str(value) for value in result.call_ids],
+            )
+        async with self.store.transaction(self.clock, "提交私聊思考结果") as tx:
+            await complete_thought(tx, intent, payload, request.snapshot)
+        self._check("before_thought_wake")
         self.wake()
 
     def _send_deadline(self) -> datetime:
@@ -363,7 +478,12 @@ class Life:
                     after=delivery.started_at,
                     client_ref=entry_id,
                 )
-        except (TimeoutError, SendFailed, SendUncertain):
+        except SendFailed:
+            async with self.store.transaction(self.clock, "确认未送达") as tx:
+                await fail_send(tx, delivery.entry, uncertain=False)
+                await finish_reconcile(tx, entry_id, lookup_at=lookup_at)
+            return
+        except (TimeoutError, SendUncertain):
             receipts = ()
         registered = False
         async with self.store.transaction(self.clock, "提交对账结果") as tx:
@@ -377,9 +497,7 @@ class Life:
                 await mark_reconcile_unmatched(tx, entry_id)
             else:
                 registered = confirmation.registered_promise
-            await finish_reconcile(
-                tx, entry_id, lookup_at=lookup_at, confirmed=confirmation is not None
-            )
+            await finish_reconcile(tx, entry_id, lookup_at=lookup_at)
         if registered:
             self._check("after_promise_registration")
 
@@ -390,6 +508,9 @@ async def start_runtime(
     provider_factory: Callable[[Clock], Provider] | None = None,
     channel_factory: Callable[[Clock], Channel] | None = None,
     hook: Hook | None = None,
+    start_at: datetime | None = None,
+    weather_transport: MockTransport | None = None,
+    feed_transport: MockTransport | None = None,
 ) -> Life:
     if config.environment not in (Environment.SANDBOX, Environment.REHEARSAL):
         raise ConfigError(
@@ -397,18 +518,35 @@ async def start_runtime(
         )
     character_id, progress = await read_character(config, resume_thoughts=True)
     clock: Clock
+    sim_startup = None
     if config.clock.mode == ClockMode.SIM:
         if provider_factory is None:
             raise ConfigError("模拟时钟需要显式传入假模型或回放。")
-        clock = SimClock(max(config.clock.start or progress, progress))
+        if start_at is not None and (start_at.utcoffset() is None or start_at < progress):
+            raise ConfigError("模拟启动时间必须带时区且不能早于库内进度。")
+        clock = SimClock(start_at or progress)
         await clock.advance(timedelta(0))
+        sim_startup = _SimStartup(clock.event(), auto_align=start_at is None)
     else:
+        if start_at is not None:
+            raise ConfigError("只有模拟时钟可指定启动时刻。")
         clock = RealClock()
     try:
         channel = channel_factory(clock) if channel_factory is not None else CliSim(config, clock)
         provider = provider_factory(clock) if provider_factory is not None else None
         life = Life(clock, channel, ChatStore(config, character_id), Rng(config.random.seed), hook)
-        life.handle = clock.spawn(life._run(provider), name="life")
+        life.handle = clock.spawn(
+            life._run(provider, weather_transport, feed_transport, sim_startup), name="life"
+        )
+        if sim_startup is not None:
+            assert isinstance(clock, SimClock)
+            await clock.advance(timedelta())
+            if life.handle.done():
+                life.handle.result()
+            assert sim_startup.floor is not None
+            if clock.now() < sim_startup.floor:
+                await clock.advance_to(sim_startup.floor)
+            sim_startup.aligned.set()
     except BaseException:
         await clock.close()
         raise

@@ -24,10 +24,11 @@ from human.llm.provider import Message, Provider
 from human.llm.service import LLM
 from human.mind.chat import (
     ChatLine,
-    ChatOutput,
     MessageDraft,
     NonEmptyText,
+    PromiseSnapshot,
     build_chat_prompt,
+    chat_output_for,
     history_idle_note,
     history_time_separator,
     quote_inline,
@@ -524,7 +525,12 @@ async def _character_turn(
     attempt = _Attempt(
         beat.id, at, kind, "candidate", inbound=inbound, proactive=proactive, waiting=waiting
     )
-    output = await _probe(chain, attempt, llm, model, ChatOutput, prompt)
+    schema = chat_output_for(
+        PromiseSnapshot(
+            due_promises=[], validation_basis=at, date_rules=config.runtime.promise_dates
+        )
+    )
+    output = await _probe(chain, attempt, llm, model, schema, prompt)
     if reconsider is None and attempt.result.dispatched:
         chain.handled_peer_beats.update(chain.unread_by_beat)
         chain.unread_by_beat.clear()

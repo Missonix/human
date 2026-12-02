@@ -1,10 +1,12 @@
 from collections.abc import AsyncIterator
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from shutil import copyfile
 
 import httpx
 import pytest
 
+from human.config import load_config
 from human.core.clock import TZ, RealClock, SimClock
 from human.core.environment import ClockMode
 from human.persona import LocationSpec, load_character
@@ -153,6 +155,43 @@ async def test_rsshub_reads_both_formats_and_only_returns_text(xml: bytes, title
         assert transport.closed
         with pytest.raises(RuntimeError, match="client has been closed"):
             await provider.fetch("events/reading")
+    finally:
+        await provider.close()
+        await clock.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/topic:news/items",
+        "/topic:news/%E5%B1%95%2F%E4%BC%9A?limit=2&filter=x%2Fy",
+    ],
+)
+async def test_rsshub_fetches_configured_colon_route(tmp_path: Path, route: str) -> None:
+    config_path = tmp_path / "rehearsal.toml"
+    copyfile("config/rehearsal.toml", config_path)
+    copyfile("config/llm.toml", tmp_path / "llm.toml")
+    (tmp_path / "runtime.toml").write_text(
+        f'rsshub_base_url = "{RSSHUB_URL}"\nrsshub_route = "{route}"\n'
+    )
+    config = load_config(config_path, read_dotenv=False)
+
+    def feed(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == f"{RSSHUB_URL}{route}"
+        return httpx.Response(200, content=RSS)
+
+    clock = RealClock()
+    provider = RSSHubFeedProvider(
+        config.runtime.rsshub_base_url,
+        clock=clock,
+        clock_mode=config.clock.mode,
+        transport=httpx.MockTransport(feed),
+    )
+    try:
+        assert await provider.fetch(config.runtime.rsshub_route) == (
+            FeedItem("南京书展", "周六开展。免票入场 海报"),
+        )
     finally:
         await provider.close()
         await clock.close()

@@ -2,11 +2,13 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from functools import cache
 from json import dumps
 from pathlib import Path
-from typing import Annotated, Literal, Self
+from re import compile
+from typing import Annotated, ClassVar, Literal, Self
+from unicodedata import normalize
 from uuid import UUID
 
 from pydantic import (
@@ -25,7 +27,25 @@ from pydantic.config import JsonDict
 from human.core.clock import TZ
 from human.llm.provider import Message
 from human.persona import CharacterVoice, load_character, render_world_context
-from human.promises.dates import PromiseDateRules, resolve
+from human.promises.dates import (
+    DATE_PHRASE,
+    DAY_PERIODS,
+    PromiseDateRules,
+    resolve,
+    resolve_calendar_day,
+)
+from human.world.anchors import (
+    CLEFT_PREDICATE,
+    ClausePosition,
+    StateKind,
+    advances_own_subject,
+    asserted_clauses_with_position,
+    matches_destination,
+    matches_destination_prefix,
+    message_anchors,
+    movement_destination,
+    plan_retractions,
+)
 from human.world.fast_forward import WORLD_RULES_VERSION, WorldState, initial_world_state
 
 MAX_MESSAGE_LENGTH = 40
@@ -33,6 +53,26 @@ _HISTORY_LIMIT = 30
 _HISTORY_GAP_THRESHOLD = timedelta(minutes=30)
 _MAX_CALENDAR_MINUTES = (datetime.max - datetime.min) // timedelta(minutes=1)
 _WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+_PLAN_MODIFIER = r"打算|计划|决定|想|要|会|得|先|再|就|还|也"
+_PLAN_CLAUSE = compile(
+    rf"(?P<before>我?)(?:准备|{_PLAN_MODIFIER})*"
+    rf"(?P<when>{DATE_PHRASE})(?P<after>我?)(?P<action>.+)"
+)
+_PLAN_DATE_PREFIX = compile(rf"^{DATE_PHRASE}")
+_PLAN_MODIFIERS = compile(rf"^(?:{_PLAN_MODIFIER})*")
+_PLAN_ACTION = compile(
+    r"上[课班学车网]|下[课班楼棋]|散步|休息|复习|预习|学习|考试|自习|出门|"
+    r"去|回|到|前往|返|在|见|准备|整理|收拾|"
+    r"写|读|听|画|学|练|跑|走|骑|游|玩|打|踢|唱|跳|剪|录|背|洗|修|包|煮|买|卖|逛|吃|"
+    r"喝|睡|做|看|交|拿|接|送|领|取|找|等|坐|(?:和|跟).+(?:一起|一块|一同)|"
+    r"给|陪|帮|参加|完成|报名|预约|处理|检查"
+)
+_HEDGED_CLEFT = compile(r"应该|大概|可能")
+_MOVEMENT = compile(r"去|回|到|来|前往|返回")
+_SELF_STATEMENT = compile(
+    r"(?:现在|刚刚?|已经|正在|正|还|就|才|没(?:有)?|不)*"
+    rf"(?:待在|有空|有事|有点|觉得|很|太|{_PLAN_ACTION.pattern})"
+)
 _CHAT_OUTPUT_INSTRUCTIONS = (
     "reply 只能填 now（现在回）、later（晚点回）或 seen_no_reply（看到了，先不回）。"
     "你有空又有话，就选 now。手头走不开或者困了，但你心里惦记着，就选 later，"
@@ -47,6 +87,8 @@ _CHAT_OUTPUT_INSTRUCTIONS = (
     "这一轮你确实说出口了关于自己的、具体的新事情，比如「我宿舍在三楼」，才写进 new_details。"
     '格式是 {"message_key": "m1", "text": "…"}，指向你说出这件事的那一条，'
     f"那一条不超过 {MAX_MESSAGE_LENGTH} 字。大多数时候是空的。\n"
+    "明确说了你此刻的地点或活动，可以加 state_kind（location 或 activity）和 state_value，"
+    "比如原话是「我在图书馆」，就填 location 和「图书馆」。只写自己的状态。\n"
     "普通话题，你问过一次对方没接，就放下。你已经答应过、现在到点了的事（due_promises），"
     "照下面的规则决定问不问。\n"
     "你明确答应要做的事才写进 promises，写清 topic、原话里的 when_text 和对应的 message_key。"
@@ -54,8 +96,14 @@ _CHAT_OUTPUT_INSTRUCTIONS = (
     "每个已到点的编号都在 due_promises 写一次，用 handle 填编号，用 asked 写这次问不问。"
     "问的话选 now，并在 message_key 指出是哪条消息问出口的。不问就留空。"
     f"说出答应或问出口的那条消息最多 {MAX_MESSAGE_LENGTH} 个字。\n"
-    "json 里只写这七个字段：reply、later_minutes、inner_thought、messages、"
-    "new_details、promises、due_promises，不要加别的字段。"
+    "明确说出口的个人打算（如「周六回家」）写进 future_plans，"
+    "包含 message_key、原话里的 when_text、plan_text 和可为空的 location_hint。"
+    "日期和要做的事要在原话的同一个自身陈述分句里，日期需保留原话里的完整时段。"
+    "并列日期中只有一项带明确时段时，选择这一项，如「今晚（周五晚上）」填「周五晚上」。"
+    "地点提示只填这项打算确实提到的地点。"
+    f"消息最多 {MAX_MESSAGE_LENGTH} 个字。\n"
+    "json 里只写这八个字段：reply、later_minutes、inner_thought、messages、"
+    "new_details、promises、due_promises、future_plans，不要加别的字段。"
 )
 type NonEmptyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 type LiteralText = Annotated[str, StringConstraints(pattern=r"\S")]
@@ -74,6 +122,285 @@ class NewDetail(BaseModel):
 
     message_key: NonEmptyText = Field(validation_alias=AliasChoices("message_key", "key"))
     text: NonEmptyText
+    state_kind: StateKind | None = None
+    state_value: NonEmptyText | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PlanBinding:
+    effective_when: str
+    calendar_day: date | None = None
+    recovered_deadline: datetime | None = None
+
+    def resolve(self, basis: datetime, rules: PromiseDateRules) -> datetime | None:
+        target = resolve(self.effective_when, basis, rules)
+        if (
+            target is not None
+            and self.calendar_day is not None
+            and target.date() != self.calendar_day
+        ):
+            return None
+        return target
+
+
+class FuturePlanDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    message_key: NonEmptyText
+    when_text: NonEmptyText
+    plan_text: NonEmptyText
+    location_hint: NonEmptyText | None = None
+
+    def matches_message(
+        self,
+        text: str,
+        *,
+        check_location: bool = True,
+        basis: datetime | None = None,
+        date_rules: PromiseDateRules | None = None,
+    ) -> bool:
+        return (
+            self.bind_message(
+                text, check_location=check_location, basis=basis, date_rules=date_rules
+            )
+            is not None
+        )
+
+    def bind_message(
+        self,
+        text: str,
+        *,
+        check_location: bool = True,
+        basis: datetime | None = None,
+        date_rules: PromiseDateRules | None = None,
+        recover_legacy_period: bool = False,
+    ) -> PlanBinding | None:
+        """Check the stated plan. Recover an obsolete date label only for a confirmed delivery."""
+        plan = _plan_action_text(_plan_words(self.plan_text).removeprefix("我"))
+        if not plan:
+            return None
+        hint = (
+            normalize("NFKC", self.location_hint)
+            if check_location and self.location_hint is not None
+            else None
+        )
+        retractions = tuple(
+            (position, when, alias, _retraction_action(action))
+            for position, when, alias, action in plan_retractions(text)
+        )
+        # Apply withdrawals by position so other statements in the same sentence stay eligible.
+        skipped = frozenset(position for position, _, _, _ in retractions)
+        stated_plans: list[tuple[ClausePosition, str | None, str]] = []
+        candidates: list[tuple[ClausePosition, PlanBinding]] = []
+        own_subject = True
+        for clauses in asserted_clauses_with_position(text, skipped=skipped):
+            if not clauses:
+                own_subject = False
+            for position, clause in clauses:
+                words = _plan_words(clause)
+                cleft = CLEFT_PREDICATE.search(words)
+                if cleft is not None:
+                    if (
+                        cleft["copula"] != "是"
+                        or words[cleft.end() :] != "我"
+                        or _HEDGED_CLEFT.search(cleft["modifiers"])
+                    ):
+                        own_subject = False
+                        continue
+                    own_subject = True
+                    words = words[: cleft.start()]
+                match = _PLAN_CLAUSE.fullmatch(words)
+                if match is None:
+                    own_subject = advances_own_subject(
+                        words.removeprefix("我"),
+                        own_subject,
+                        explicit_self=words.startswith("我"),
+                        narrative_head=_SELF_STATEMENT,
+                    )
+                    continue
+                action = _plan_action_text(match["action"])
+                date_alias = _PLAN_DATE_PREFIX.match(action)
+                alias = date_alias[0] if date_alias is not None else None
+                predicate = action.removeprefix(alias) if alias is not None else action
+                after_alias = alias is not None and predicate.startswith("我")
+                if alias is not None:
+                    predicate = _plan_action_text(predicate.removeprefix("我"))
+                explicit_self = bool(match["before"] or match["after"] or after_alias)
+                # An implicit subject cannot ground a plan with ambiguous attribution.
+                if not explicit_self and "是" in predicate:
+                    own_subject = False
+                    continue
+                plan_action = _PLAN_ACTION.match(predicate)
+                own_subject = advances_own_subject(
+                    predicate,
+                    own_subject,
+                    explicit_self=explicit_self,
+                    narrative_head=_SELF_STATEMENT,
+                )
+                if not own_subject or plan_action is None:
+                    continue
+                primary = match["when"]
+                paired_date: tuple[date, str] | None = None
+                stated_when: str | None = primary
+                if alias is not None:
+                    paired_date = _paired_plan_date(primary, alias, basis)
+                    stated_when = paired_date[1] if paired_date is not None else None
+                stated_plans.append((position, stated_when, predicate))
+                binding = _bind_plan_date(
+                    self.when_text, primary, alias, paired_date, date_rules, recover_legacy_period
+                )
+                if binding is None:
+                    continue
+                core = plan.removeprefix(primary).removeprefix("我")
+                if alias is not None:
+                    core = core.removeprefix(alias).removeprefix("我")
+                if not _matches_plan_action(predicate, _plan_action_text(core)):
+                    continue
+                if hint is None or matches_destination(predicate, hint):
+                    candidates.append((position, binding))
+
+        withdrawn: set[ClausePosition] = set()
+        for later, when, alias, action in retractions:
+            earlier = [plan for plan in stated_plans if plan[0] < later]
+            if not earlier:
+                continue
+            # A generic withdrawal follows the nearest statement, regardless of the draft label.
+            if when is None and (not action or _MOVEMENT.fullmatch(action)):
+                _, target_when, target_action = earlier[-1]
+                if target_when is None:
+                    continue
+                withdrawn.update(
+                    position
+                    for position, plan_when, predicate in earlier
+                    if plan_when is not None
+                    and _same_retraction_date(plan_when, target_when, basis)
+                    and _same_plan_action(predicate, target_action)
+                )
+                continue
+            if when is not None and alias is not None:
+                paired_date = _paired_plan_date(when, alias, basis)
+                if paired_date is None:
+                    continue
+                _, when = paired_date
+            withdrawn.update(
+                position
+                for position, plan_when, predicate in earlier
+                if plan_when is not None
+                and (when is None or _same_retraction_date(plan_when, when, basis))
+                and _retraction_matches_action(predicate, action)
+            )
+
+        for position, binding in candidates:
+            if position not in withdrawn:
+                return binding
+        return None
+
+
+def _plan_words(text: str) -> str:
+    return "".join(character for character in normalize("NFKC", text) if character.isalnum())
+
+
+def _plan_action_text(text: str) -> str:
+    action = _PLAN_MODIFIERS.sub("", text, count=1).rstrip("呢呀啊啦哈")
+    if action.startswith("准备") and _PLAN_ACTION.match(action[2:]):
+        return action[2:]
+    return action
+
+
+def _matches_plan_action(predicate: str, core: str) -> bool:
+    return predicate == core or matches_destination_prefix(predicate, core)
+
+
+def _retraction_action(raw_action: str) -> str:
+    words = _plan_words(raw_action).rstrip("吧呢呀啊啦哈")
+    return _plan_action_text(words.removesuffix("不了").rstrip("了"))
+
+
+def _same_plan_action(predicate: str, action: str) -> bool:
+    return predicate == action or (
+        (destination := movement_destination(predicate)) is not None
+        and destination == movement_destination(action)
+    )
+
+
+def _retraction_matches_action(predicate: str, action: str) -> bool:
+    if not action:
+        return True
+    if _MOVEMENT.fullmatch(action):
+        return _MOVEMENT.match(predicate) is not None
+    action_head = _PLAN_ACTION.match(predicate)
+    if action_head is not None and action == action_head[0]:
+        return True
+    return _same_plan_action(predicate, action)
+
+
+def _same_retraction_date(plan_date: str, when: str, basis: datetime | None) -> bool:
+    plan_period = "晚上" if plan_date == "今晚" else _explicit_plan_period(plan_date)
+    retracted_period = "晚上" if when == "今晚" else _explicit_plan_period(when)
+    if plan_period is not None and retracted_period is not None and plan_period != retracted_period:
+        return False
+    # Calendar comparison is independent of the deadline configured for the date phrase.
+    if basis is not None:
+        plan_day = resolve_calendar_day(plan_date, basis)
+        retracted_day = resolve_calendar_day(when, basis)
+        if plan_day is not None and retracted_day is not None:
+            return plan_day == retracted_day
+    return _day_words(when) == _day_words(plan_date)
+
+
+def _day_words(when: str) -> str:
+    words = _plan_words(when)
+    if words.endswith(DAY_PERIODS):
+        words = words[:-2]
+    return "今天" if words == "今晚" else words
+
+
+def _explicit_plan_period(phrase: str) -> str | None:
+    return phrase[-2:] if phrase.endswith(DAY_PERIODS) else None
+
+
+def _paired_plan_date(primary: str, alias: str, basis: datetime | None) -> tuple[date, str] | None:
+    if basis is None:
+        return None
+    primary_period, alias_period = _explicit_plan_period(primary), _explicit_plan_period(alias)
+    if primary_period is not None and alias_period is not None and primary_period != alias_period:
+        return None
+    period = primary_period or alias_period
+    if "今晚" in (primary, alias) and period not in (None, "晚上"):
+        return None
+    day = resolve_calendar_day(primary, basis)
+    if day is None or day != resolve_calendar_day(alias, basis):
+        return None
+    effective = (
+        alias if alias_period is not None or (period is None and alias == "今晚") else primary
+    )
+    return day, effective
+
+
+def _bind_plan_date(
+    when_text: str,
+    primary: str,
+    alias: str | None,
+    paired_date: tuple[date, str] | None,
+    rules: PromiseDateRules | None,
+    recover_legacy_period: bool,
+) -> PlanBinding | None:
+    when = _plan_words(when_text)
+    if alias is None:
+        return PlanBinding(when_text) if when == primary else None
+    if paired_date is None or rules is None or when not in (primary, alias):
+        return None
+    day, effective_when = paired_date
+    if effective_when == "今晚" and when != "今晚":
+        return None
+    period = _explicit_plan_period(effective_when)
+    if _explicit_plan_period(when) == period:
+        return PlanBinding(when_text, day)
+    if recover_legacy_period and period == "晚上" and "".join(when_text.split()) == "今晚":
+        # Old receipts can arrive after the configured evening time, even if the send did too.
+        hour, minute = divmod(rules.evening_minute_of_day, 60)
+        return PlanBinding(effective_when, day, datetime.combine(day, time(hour, minute), TZ))
+    return None
 
 
 class PromiseDraft(BaseModel):
@@ -118,6 +445,7 @@ _CHAT_EXAMPLE: JsonDict = {
     "new_details": [],
     "promises": [],
     "due_promises": [],
+    "future_plans": [],
 }
 
 
@@ -126,6 +454,7 @@ class ChatOutput(BaseModel):
         extra="forbid",
         json_schema_extra={"example": _CHAT_EXAMPLE},
     )
+    _validation_snapshot: ClassVar[PromiseSnapshot | None] = None
 
     reply: ReplyChoice
     later_minutes: Annotated[int, Field(gt=0, le=_MAX_CALENDAR_MINUTES, strict=True)] | None = None
@@ -134,6 +463,7 @@ class ChatOutput(BaseModel):
     new_details: list[NewDetail] = Field(default_factory=list)
     promises: list[PromiseDraft] = Field(default_factory=list)
     due_promises: list[DuePromiseDecision] = Field(default_factory=list)
+    future_plans: list[FuturePlanDraft] = Field(default_factory=list)
 
     @field_validator("messages", mode="before")
     @classmethod
@@ -162,6 +492,32 @@ class ChatOutput(BaseModel):
                 raise ValueError("new_details 的 message_key 必须指向一条消息。")
             if len(drafts[detail.message_key]) > MAX_MESSAGE_LENGTH:
                 raise ValueError(f"绑定新细节的消息最多 {MAX_MESSAGE_LENGTH} 个字。")
+            if detail.state_kind is not None or detail.state_value is not None:
+                if not any(
+                    (anchor.kind, anchor.value) == (detail.state_kind, detail.state_value)
+                    for anchor in message_anchors(drafts[detail.message_key])
+                ):
+                    raise ValueError("自身状态必须与所绑定消息里明确说出的当下地点或活动一致。")
+        snapshot = self._validation_snapshot
+        for plan in self.future_plans:
+            if self.reply != "now" or not _is_short_draft(drafts, plan.message_key):
+                raise ValueError(
+                    f"future_plans 要绑定一条不超过 {MAX_MESSAGE_LENGTH} 字的发送消息。"
+                )
+            binding = plan.bind_message(
+                drafts[plan.message_key],
+                basis=snapshot.validation_basis if snapshot is not None else None,
+                date_rules=snapshot.date_rules if snapshot is not None else None,
+            )
+            if binding is None:
+                raise ValueError(
+                    "future_plans 的日期、动作和地点提示必须符合所绑定的原话中的自身打算。"
+                )
+            if (
+                snapshot is not None
+                and binding.resolve(snapshot.validation_basis, snapshot.date_rules) is None
+            ):
+                raise ValueError("future_plans 的 when_text 需要明确、能换算成未来时刻。")
         return self
 
 
@@ -181,12 +537,14 @@ def chat_output_for(snapshot: PromiseSnapshot) -> type[ChatOutput]:
                 {"handle": handle, "asked": index == 0, "message_key": "m1" if index == 0 else None}
                 for index, handle in enumerate(handles)
             ],
+            "future_plans": [],
         }
     else:
         example = _CHAT_EXAMPLE
 
     class SnapshotChatOutput(ChatOutput):
         model_config = ConfigDict(json_schema_extra={"example": example})
+        _validation_snapshot = snapshot
 
         @model_validator(mode="after")
         def _validate_promises(self) -> Self:
@@ -199,7 +557,6 @@ def chat_output_for(snapshot: PromiseSnapshot) -> type[ChatOutput]:
                     is None
                 ):
                     raise ValueError("promises 的 when_text 需要明确、能换算成未来时刻。")
-
             actual = {decision.handle for decision in self.due_promises}
             if actual != set(handles) or len(self.due_promises) != len(handles):
                 raise ValueError("due_promises 必须恰好包含所有已到点的编号，各写一次。")

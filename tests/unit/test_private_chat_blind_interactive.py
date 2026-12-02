@@ -272,7 +272,7 @@ class _BlindHarness:
 
     async def probe(self, *, route, model, output, messages, trace_id, on_dispatched):
         assert route == "chat"
-        role = "candidate" if output is ChatOutput else "peer"
+        role = "candidate" if issubclass(output, ChatOutput) else "peer"
         if role == "peer":
             assert output is interactive.PeerOutput and model == PEER
         call = _Probe(

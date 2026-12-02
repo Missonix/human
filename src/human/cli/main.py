@@ -1,9 +1,10 @@
 """humanctl command-line entry point."""
 
 import asyncio
+from collections import defaultdict
 from collections.abc import Coroutine, Iterator
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from math import isfinite
 from pathlib import Path
 from re import fullmatch
@@ -26,7 +27,7 @@ from human.core.rng import Rng
 from human.llm import diagnostics
 from human.llm.provider import Provider
 from human.llm.service import open_ledger
-from human.persona import load_character
+from human.persona import CharacterPackError, load_character
 from human.runtime.blind import run_blind
 from human.runtime.blind_group import DEFAULT_MEMBER_MODEL, run_blind_group
 from human.runtime.blind_interactive import DEFAULT_PEER_MODEL, run_blind_interactive
@@ -36,10 +37,16 @@ from human.store.chat import Inbound, Mode
 from human.store.events import append_event
 from human.store.migrate import migrate, migration_status
 from human.store.provision import clean_test_databases, create_database
+from human.store.world import initialize_world
+from human.store.world_timeline import Timeline, read_timeline, timeline_at
+from human.world.fast_forward import WORLD_RULES_VERSION, advance_world, initial_world_state
+from human.world.seed import MAX_WORLD_SEED, configured_world_seed
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_show_locals=False)
 db = typer.Typer(no_args_is_help=True)
 app.add_typer(db, name="db")
+world_commands = typer.Typer(no_args_is_help=True)
+app.add_typer(world_commands, name="world")
 llm_commands = typer.Typer(no_args_is_help=True)
 app.add_typer(llm_commands, name="llm")
 
@@ -68,6 +75,10 @@ def _config(ctx: typer.Context, local: Path | None) -> Config:
     return load_config(local or cast(Path | None, ctx.find_root().obj))
 
 
+def _run_command[T](operation: Coroutine[object, object, T]) -> T:
+    return asyncio.run(operation)
+
+
 @contextmanager
 def _command_errors() -> Iterator[None]:
     try:
@@ -88,6 +99,18 @@ def _command_errors() -> Iterator[None]:
 def _beijing_time(value: datetime) -> str:
     local = value.astimezone(TZ)
     return f"{local:%Y-%m-%d} {_WEEKDAYS[local.weekday()]} {local:%H:%M}"
+
+
+def _world_cutoff(value: str) -> datetime:
+    try:
+        if fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            return datetime.combine(date.fromisoformat(value), time(8), TZ)
+        parsed = datetime.fromisoformat(value)
+        if parsed.utcoffset() is None:
+            return parsed.replace(tzinfo=TZ)
+        return parsed.astimezone(TZ)
+    except (ValueError, OverflowError):
+        raise ConfigError("请提供 YYYY-MM-DD 或 ISO 日期时间。") from None
 
 
 async def _show_status(config: Config) -> None:
@@ -124,13 +147,19 @@ def status(ctx: typer.Context, config: ConfigOption = None) -> None:
 def db_create(
     ctx: typer.Context,
     config: ConfigOption = None,
+    as_of: Annotated[str | None, typer.Option(help="沙盒建库时的日期或 ISO 日期时间")] = None,
     confirm_production: Annotated[bool, typer.Option(help="确认初始化正式数据库")] = False,
 ) -> None:
     """创建并初始化一个环境数据库。"""
     with _command_errors():
         settings = _config(ctx, config)
-        asyncio.run(
-            create_database(settings, for_test=False, confirm_production=confirm_production)
+        _run_command(
+            create_database(
+                settings,
+                for_test=False,
+                confirm_production=confirm_production,
+                as_of=None if as_of is None else _world_cutoff(as_of),
+            )
         )
         typer.echo(f"数据库已初始化（{settings.database.name}）。")
 
@@ -161,6 +190,103 @@ def db_migrate(ctx: typer.Context, config: ConfigOption = None) -> None:
     with _command_errors():
         applied = asyncio.run(_migrate_environment(_config(ctx, config)))
         typer.echo(f"已执行 {len(applied)} 项迁移。" if applied else "没有待执行的迁移。")
+
+
+async def _init_world(config: Config) -> bool:
+    pack = config.character_pack
+    with RealClock().no_park("初始化世界"):
+        async with startup.check(config) as conn, conn.transaction():
+            character_id, _, _, _ = await startup.character_state(conn, config.character)
+            return await initialize_world(
+                conn, character_id, pack, seed=configured_world_seed(config.random.seed)
+            )
+
+
+@world_commands.command("init")
+def world_init(ctx: typer.Context, config: ConfigOption = None) -> None:
+    """为已迁移的数据库补建世界历史。"""
+    with _command_errors():
+        initialized = _run_command(_init_world(_config(ctx, config)))
+        typer.echo("已初始化世界。" if initialized else "世界已经初始化。")
+
+
+async def _database_timeline(config: Config, cutoff: datetime | None) -> Timeline:
+    with RealClock().no_park("读取世界时间线"):
+        async with startup.check(config) as conn:
+            return await read_timeline(conn, config.character, cutoff)
+
+
+def _preview_timeline(character: str, cutoff: datetime, seed: int) -> Timeline:
+    try:
+        pack = load_character(character)
+    except CharacterPackError as error:
+        raise ConfigError(str(error)) from None
+    if cutoff < pack.origin_at:
+        raise ConfigError(f"预览时刻不能早于角色起点 {pack.origin_at.isoformat()}。")
+    origin = initial_world_state(pack, world_seed=seed, rules_version=WORLD_RULES_VERSION)
+    state = advance_world(origin, cutoff, pack=pack).state
+    alarm = state.next_alarm
+    return timeline_at(
+        state,
+        pack.voice.display_name,
+        cutoff,
+        None if alarm is None else (alarm.kind, alarm.at, alarm.effect_key),
+    )
+
+
+def _show_timeline(view: Timeline, *, preview: bool) -> None:
+    typer.echo(f"模式：{'离线预览' if preview else '库内记录'}")
+    typer.echo(f"角色：{view.display_name}（{view.slug}）")
+    typer.echo(f"北京时间截点：{view.cutoff.astimezone(TZ).isoformat(sep=' ')}")
+    typer.echo("已生效关键事实")
+    for fact in sorted(view.facts, key=lambda item: item.fact_key):
+        typer.echo(f"  {fact.fact_key} = {fact.value} · {fact.statement} [{fact.source_event_key}]")
+    typer.echo("故事线当前节点")
+    for phase in sorted(view.storylines, key=lambda item: item.key):
+        typer.echo(f"  {phase.key}/{phase.stage} · {phase.statement}")
+    schedules: dict[date, list[str]] = defaultdict(list)
+    for block in view.blocks:
+        start, end = block.start_at.astimezone(TZ), block.end_at.astimezone(TZ)
+        schedules[block.wake_date].append(f"{start:%H:%M}–{end:%H:%M} {block.title}")
+    events: dict[date, list[str]] = defaultdict(list)
+    for event in view.events:
+        at = event.at.astimezone(TZ)
+        events[at.date()].append(f"{at:%H:%M} {event.summary}")
+    typer.echo("每日日程与事件")
+    for day in sorted(schedules.keys() | events.keys()):
+        typer.echo(f"  {day} 日程：{'；'.join(schedules.get(day, [])) or '无'}")
+        typer.echo(f"  {day} 事件：{'；'.join(events.get(day, [])) or '无'}")
+    if view.alarm is None:
+        typer.echo("下一个待执行闹钟：无")
+    else:
+        kind, due, key = view.alarm
+        local = due.astimezone(TZ).isoformat(sep=" ")
+        typer.echo(f"下一个待执行闹钟：{local} {kind} [{key or kind}]")
+
+
+@app.command()
+def timeline(
+    ctx: typer.Context,
+    config: ConfigOption = None,
+    preview: Annotated[bool, typer.Option(help="离线快进世界后预览")] = False,
+    date_text: Annotated[str | None, typer.Option("--date", help="日期或 ISO 日期时间")] = None,
+    character: Annotated[str | None, typer.Option(help="离线预览角色 slug")] = None,
+    seed: Annotated[int | None, typer.Option(min=1, max=MAX_WORLD_SEED)] = None,
+) -> None:
+    """核查角色的事实、故事线、日程和待执行闹钟。"""
+    with _command_errors():
+        cutoff = None if date_text is None else _world_cutoff(date_text)
+        if preview:
+            if cutoff is None:
+                raise ConfigError("--preview 需要提供 --date。")
+            if config is not None or ctx.find_root().obj is not None:
+                raise ConfigError("--preview 不能与 --config 同时使用。")
+            view = _preview_timeline(character or "jiang-haiyi", cutoff, seed or 1)
+        else:
+            if character is not None or seed is not None:
+                raise ConfigError("--character 和 --seed 仅用于 --preview。")
+            view = _run_command(_database_timeline(_config(ctx, config), cutoff))
+        _show_timeline(view, preview=preview)
 
 
 @db.command("clean-tests")
@@ -489,7 +615,7 @@ def blind(
         if not allow_spend:
             raise ConfigError("此命令会产生模型费用，请显式提供 --allow-spend。")
         script_ids = None if scripts is None else [name.strip() for name in scripts.split(",")]
-        _run_blind_command(
+        _run_command(
             run_blind(
                 _config(ctx, config),
                 [name.strip() for name in models.split(",")],
@@ -519,7 +645,7 @@ def blind_interactive(
         if not allow_spend:
             raise ConfigError("此命令会产生模型费用，请显式提供 --allow-spend。")
         script_ids = None if scripts is None else [name.strip() for name in scripts.split(",")]
-        _run_blind_command(
+        _run_command(
             run_blind_interactive(
                 _config(ctx, config),
                 [name.strip() for name in models.split(",")],
@@ -530,10 +656,6 @@ def blind_interactive(
             )
         )
         typer.echo(f"已生成动态盲评材料：{out}")
-
-
-def _run_blind_command(operation: Coroutine[object, object, None]) -> None:
-    asyncio.run(operation)
 
 
 @app.command()
@@ -558,7 +680,7 @@ def blind_group(
         if not allow_spend:
             raise ConfigError("此命令会产生模型费用，请显式提供 --allow-spend。")
         script_ids = None if scripts is None else [name.strip() for name in scripts.split(",")]
-        _run_blind_command(
+        _run_command(
             run_blind_group(
                 _config(ctx, config),
                 [name.strip() for name in models.split(",")],

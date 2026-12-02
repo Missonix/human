@@ -3,7 +3,7 @@ from datetime import timedelta
 import pytest
 from test_promises import _QUESTION, _STATE, _THURSDAY, _ask, _promise, _register, _scenario
 
-from human.channels.base import Receipt
+from human.channels.base import Receipt, SendFailed, SendUncertain
 from human.channels.cli_sim import CliSim, SendStep
 
 pytestmark = pytest.mark.asyncio
@@ -77,3 +77,38 @@ async def test_early_recovery_preserves_the_scheduled_reconciliation_until_confi
         ) == [("sent",)]
         assert [row for row in await restarted.history() if row.kind == "message"] == delivered
         assert restarted.provider.requests == []
+
+
+async def test_definitive_failure_after_uncertainty_reschedules_the_promise(
+    sandbox_database,
+    monkeypatch,
+) -> None:
+    send = CliSim.send
+
+    async def uncertain_question(phone, conversation, text, client_ref):
+        if text == _QUESTION:
+            raise SendUncertain()
+        return await send(phone, conversation, text, client_ref)
+
+    async def definitive_failure(phone, conversation, text, after, client_ref):
+        assert text == _QUESTION
+        raise SendFailed()
+
+    monkeypatch.setattr(CliSim, "send", uncertain_question)
+    monkeypatch.setattr(CliSim, "find_sent", definitive_failure)
+    async with _scenario(sandbox_database, _promise(), _ask()) as life:
+        await _register(life)
+        await life.clock.advance_to(_THURSDAY + timedelta(seconds=8))
+        assert await life.select(_STATE) == [("awaiting", 1, 0, 0)]
+        [(status, due)] = await life.select(_PENDING_LOOKUP)
+        assert status == "pending"
+
+        await life.clock.advance_to(due)
+        assert await life.select(_STATE) == [("pending", 2, 1, 0)]
+        assert await life.select(_PENDING_LOOKUP) == [("done", due)]
+        assert await life.select(
+            "SELECT status FROM public.outbox WHERE fulfills_promise_id IS NOT NULL"
+        ) == [("failed",)]
+        assert await life.select(
+            "SELECT due_world_time FROM public.mailbox WHERE kind='promise_due' AND status='pending'"
+        ) == [(due + timedelta(minutes=life.config.runtime.promise_retry_minutes),)]

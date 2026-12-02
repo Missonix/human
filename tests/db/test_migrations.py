@@ -104,7 +104,7 @@ async def test_llm_migrations_preserve_existing_calls_and_create_nullable_runner
                 (fresh_id, character_id),
             )
         ).fetchone() == (True, "abandoned")
-        assert await migrate(conn) == (3, 4, 5)
+        assert await migrate(conn) == (3, 4, 5, 6)
         assert await (
             await conn.execute("SELECT status, runner_id FROM public.llm_calls ORDER BY status")
         ).fetchall() == [("abandoned", None), ("ok", None)]

@@ -16,6 +16,7 @@ from human.core.ids import new_id
 from human.core.rng import Rng
 from human.expression.chat import first_send_time, next_send_time, split_messages, typing_time
 from human.mind.chat import ChatOutput, PromiseSnapshot, chat_output_for
+from human.persona import check_key_facts
 from human.promises.store import (
     CancellationReason,
     advance_pending,
@@ -33,6 +34,17 @@ from human.store.chat import (
     fail_thought,
     load_thought,
 )
+from human.store.world import self_facts_at
+from human.store.world_commitments import (
+    anchors_to_reserve,
+    confirm_anchors,
+    confirm_plans,
+    plans_can_send,
+)
+from human.world.anchors import message_anchor_spans
+
+_RECONCILE_LOOKUP_LIMIT = 12
+_RECONCILE_BACKOFF_SECONDS = 60 * 60
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +144,12 @@ async def process_thought_done(tx: ChatTransaction, item: Mail, rng: Rng) -> boo
                 )
             output_type = chat_output_for(snapshot) if snapshot is not None else ChatOutput
             output = output_type.model_validate(thought.result["output"])
+            if output.future_plans and snapshot is None:
+                failure = "InvalidChatOutput"
+            if output.reply == "now" and await _has_fact_conflicts(
+                tx, [message.text for message in output.messages], thought_id=thought.id
+            ):
+                failure = "KeyFactConflict"
             if thought.trigger != "promise" and output.later_minutes is not None:
                 later_at = (tx.now + timedelta(minutes=output.later_minutes)).astimezone(UTC)
     except (OverflowError, ValidationError):
@@ -162,6 +180,32 @@ async def process_thought_done(tx: ChatTransaction, item: Mail, rng: Rng) -> boo
     return bool(questions)
 
 
+async def _has_fact_conflicts(
+    tx: ChatTransaction,
+    messages: Sequence[str],
+    *,
+    thought_id: UUID | None = None,
+    outbox_id: UUID | None = None,
+) -> bool:
+    facts = await self_facts_at(tx.conn, tx.character_id, tx.now)
+    keys = sorted(
+        {
+            violation.fact_key
+            for message in messages
+            for violation in check_key_facts(message, facts)
+        }
+    )
+    if not keys:
+        return False
+    await tx.event(
+        EventType.KEY_FACT_CONFLICT,
+        fact_keys=keys,
+        thought_id=str(thought_id) if thought_id is not None else None,
+        outbox_id=str(outbox_id) if outbox_id is not None else None,
+    )
+    return True
+
+
 async def _record_decision(tx: ChatTransaction, thought: Thought, output: ChatOutput) -> UUID:
     assert thought.result is not None and thought.input_snapshot is not None
     decision_id = new_id()
@@ -186,7 +230,7 @@ async def _record_decision(tx: ChatTransaction, thought: Thought, output: ChatOu
             Jsonb(thought.input_snapshot),
             Jsonb(output.model_dump(mode="json")),
             thought.result.get("persona_version", "m2a-provisional"),
-            "m2a-chat",
+            "m3b-chat",
             "m2a-runtime",
             thought.result["model"],
             [UUID(value) for value in call_ids],
@@ -234,6 +278,14 @@ async def _plan_batch(
     assert thought.finished_at is not None
     planned_at = thought.finished_at
     ids_by_key: dict[str, UUID] = {}
+    reservations: list[tuple[UUID, str, dict[str, object]]] = []
+    draft_spans = {draft.key: message_anchor_spans(draft.text) for draft in output.messages}
+    annotated: dict[str, set[tuple[object, object]]] = {}
+    for detail in output.new_details:
+        if detail.state_kind is not None:
+            annotated.setdefault(detail.message_key, set()).add(
+                (detail.state_kind, detail.state_value)
+            )
     for index, part in enumerate(split_messages(output), start=1):
         question = questions.get(part.source_message_key)
         outbox_id = question.outbox_id if question is not None else new_id()
@@ -269,25 +321,48 @@ async def _plan_batch(
                 question.promise_id if question is not None else None,
             ),
         )
-    reservations: list[tuple[str, str, dict[str, object]]] = [
-        ("detail", detail.message_key, {"text": detail.text}) for detail in output.new_details
-    ]
-    if output.promises:
+        reservations.extend(
+            (outbox_id, "self_anchor", {"state_kind": anchor.kind, "state_value": anchor.value})
+            for anchor in anchors_to_reserve(
+                part.text,
+                annotated.get(part.source_message_key, ()),
+                draft_spans=draft_spans[part.source_message_key],
+                piece_start=part.start,
+            )
+        )
+    reservations.extend(
+        (ids_by_key[detail.message_key], "detail", {"text": detail.text})
+        for detail in output.new_details
+    )
+    if output.promises or output.future_plans:
         assert snapshot is not None
+        date_rules = snapshot.date_rules.model_dump(mode="json")
         reservations.extend(
             (
+                ids_by_key[promise.message_key],
                 "promise",
-                promise.message_key,
                 {
                     "topic": promise.topic,
                     "when_text": promise.when_text,
                     "validation_basis": snapshot.validation_basis.isoformat(),
-                    "date_rules": snapshot.date_rules.model_dump(mode="json"),
+                    "date_rules": date_rules,
                 },
             )
             for promise in output.promises
         )
-    for kind, key, payload in reservations:
+        reservations.extend(
+            (
+                ids_by_key[plan.message_key],
+                "plan",
+                {
+                    **plan.model_dump(mode="json"),
+                    "date_rules": date_rules,
+                    "validation_basis": snapshot.validation_basis.isoformat(),
+                },
+            )
+            for plan in output.future_plans
+        )
+    for outbox_id, kind, payload in reservations:
         await tx.conn.execute(
             """
             INSERT INTO public.reservations
@@ -298,7 +373,7 @@ async def _plan_batch(
                 new_id(),
                 tx.character_id,
                 batch_id,
-                ids_by_key[key],
+                outbox_id,
                 kind,
                 Jsonb(payload),
             ),
@@ -395,6 +470,8 @@ async def load_outbox(tx: ChatTransaction, outbox_id: UUID) -> OutboxEntry:
 
 async def begin_send(tx: ChatTransaction, outbox_id: UUID) -> Delivery | None:
     entry = await load_outbox(tx, outbox_id)
+    if entry.status != "planned":
+        return None
     room = await tx.room(entry.conversation_id)
     first = entry.started_version is None
     if tx.mode != "normal" or (first and room.version != entry.based_on_version):
@@ -404,6 +481,22 @@ async def begin_send(tx: ChatTransaction, outbox_id: UUID) -> Delivery | None:
             "pause" if tx.mode != "normal" else "version",
             rethink_unstarted=room.version == entry.based_on_version,
         )
+        await tx.advance_progress()
+        return None
+    failure = None
+    if await _has_fact_conflicts(tx, [entry.content], outbox_id=entry.id):
+        failure = "KeyFactConflict"
+    elif not await plans_can_send(tx, entry.id):
+        failure = "PlanDateUnresolved"
+    if failure is not None:
+        await cancel_batch(tx, entry.batch_id, "earlier_entry")
+        row = await (
+            await tx.conn.execute(
+                "SELECT thought_id FROM public.batches WHERE batch_id = %s", (entry.batch_id,)
+            )
+        ).fetchone()
+        assert row is not None
+        await fail_thought(tx, await load_thought(tx, row[0]), failure)
         await tx.advance_progress()
         return None
     if first:
@@ -421,8 +514,11 @@ async def begin_send(tx: ChatTransaction, outbox_id: UUID) -> Delivery | None:
 
 async def fail_send(tx: ChatTransaction, entry: OutboxEntry, *, uncertain: bool) -> None:
     changed = await tx.conn.execute(
-        "UPDATE public.outbox SET status = %s WHERE outbox_id = %s AND status = 'sending'",
-        ("unverified" if uncertain else "failed", entry.id),
+        """
+        UPDATE public.outbox SET status = %s WHERE outbox_id = %s
+          AND (status = 'sending' OR (NOT %s AND status = 'unverified'))
+        """,
+        ("unverified" if uncertain else "failed", entry.id, uncertain),
     )
     if changed.rowcount != 1:
         return
@@ -482,7 +578,8 @@ async def confirm_sent(
         ),
     )
     await _commit_details(tx, entry.id)
-    # M2b commits promise reservations here, in this transaction.
+    await confirm_anchors(tx, entry.id, receipt.delivered_world_time)
+    await confirm_plans(tx, entry.id, receipt.delivered_world_time)
     registered = await commit_reservations(
         tx, entry.id, entry.conversation_id, receipt.delivered_world_time
     )
@@ -549,9 +646,14 @@ async def recover_outbox(tx: ChatTransaction) -> tuple[UUID, ...]:
     rows = await (
         await tx.conn.execute(
             """
-            UPDATE public.outbox SET status = 'unverified'
-            WHERE character_id = %s AND status IN ('sending', 'unverified')
-            RETURNING outbox_id, conversation_id
+            UPDATE public.outbox AS o SET status = 'unverified'
+            WHERE o.character_id = %s AND o.status IN ('sending', 'unverified')
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.mailbox AS m
+                  WHERE m.conversation_id = o.conversation_id AND m.kind = 'reconcile'
+                    AND m.ref = o.outbox_id::text AND m.status <> 'pending'
+              )
+            RETURNING o.outbox_id, o.conversation_id
             """,
             (tx.character_id,),
         )
@@ -613,16 +715,34 @@ async def mark_reconcile_unmatched(tx: ChatTransaction, outbox_id: UUID) -> None
         await settle_outbox(tx, entry.fulfills_promise_id, entry.id, "uncertain")
 
 
-async def finish_reconcile(
-    tx: ChatTransaction, outbox_id: UUID, *, lookup_at: datetime, confirmed: bool = False
-) -> None:
+async def finish_reconcile(tx: ChatTransaction, outbox_id: UUID, *, lookup_at: datetime) -> None:
     # An early startup lookup must leave the scheduled retry available on a miss.
-    await tx.conn.execute(
-        """
-        UPDATE public.mailbox SET status = 'done'
-        WHERE character_id = %s AND kind = 'reconcile' AND ref = %s AND status = 'pending'
-            AND (%s OR due_world_time <= %s)
-        """,
-        (tx.character_id, str(outbox_id), confirmed, lookup_at),
-    )
+    pending = await (
+        await tx.conn.execute(
+            """
+            SELECT m.mailbox_id, m.due_world_time, m.reconcile_attempts, o.status
+            FROM public.mailbox m JOIN public.outbox o
+                ON o.character_id = m.character_id AND o.outbox_id = %s
+            WHERE m.character_id = %s AND m.kind = 'reconcile'
+                AND m.ref = %s AND m.status = 'pending'
+                AND (o.status <> 'unverified' OR m.due_world_time <= %s)
+            """,
+            (outbox_id, tx.character_id, str(outbox_id), lookup_at),
+        )
+    ).fetchone()
+    if pending is not None:
+        item_id, due, attempts, status = pending
+        attempts += int(due <= lookup_at)
+        retry = status == "unverified" and attempts < _RECONCILE_LOOKUP_LIMIT
+        if retry:
+            base = tx.config.runtime.reconcile_seconds
+            delay = min(base * 2**attempts, max(base, _RECONCILE_BACKOFF_SECONDS))
+            due = tx.now + timedelta(seconds=delay)
+        await tx.conn.execute(
+            """
+            UPDATE public.mailbox SET status = %s, due_world_time = %s, reconcile_attempts = %s
+            WHERE mailbox_id = %s
+            """,
+            ("pending" if retry else "done", due, attempts, item_id),
+        )
     await tx.advance_progress()

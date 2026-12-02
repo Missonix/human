@@ -53,7 +53,9 @@ from human.mind.chat import (
 )
 from human.persona import load_character
 from human.promises.dates import PromiseDateRules
+from human.runtime.world_jobs import Perception, run_world_job
 from human.store.llm_ledger import CallOutcome, CallRequest, LedgerEvent, LLMLedger, Reservation
+from human.store.world import WorldJob
 from human.world.fast_forward import advance_world, initial_world_state
 
 
@@ -155,6 +157,50 @@ def rig(settings: LLMConfig, *steps: Response | BaseException | FakeStep, soft_l
 def image_messages(*urls: str) -> list[Message]:
     parts: list[ImagePart] = [{"type": "image_url", "image_url": {"url": url}} for url in urls]
     return [{"role": "user", "content": [*parts]}]
+
+
+@pytest.mark.asyncio
+async def test_world_workers_use_shared_llm_with_structured_purpose_specific_requests() -> None:
+    config = load_config(Path("config/sandbox.toml"), read_dotenv=False)
+    clock = SimClock(START)
+    ledger = MemoryLedger()
+    provider = FakeProvider(
+        clock,
+        [OK],
+        by_request={
+            ("life_detail", "elaborate_block"): [
+                Response('{"detail_text":"正在给笔记补目录"}', "stop")
+            ],
+            ("life_detail", "block_summary"): [Response('{"summary":"目录写完了"}', "stop")],
+        },
+    )
+    service = LLM(config.llm, clock, Rng(5), provider, cast(LLMLedger, ledger))
+    await clock.advance(timedelta())
+    try:
+        summary = clock.spawn(
+            run_world_job(service, config, WorldJob(new_id(), "block_summary", {}), Perception()),
+            name="summary",
+        )
+        detail = clock.spawn(
+            run_world_job(service, config, WorldJob(new_id(), "elaborate_block", {}), Perception()),
+            name="detail",
+        )
+        chat = clock.spawn(
+            service.call(route="chat", messages=MESSAGES, output=Output), name="chat"
+        )
+        await clock.advance(timedelta())
+        assert summary.result()["summary"] == "目录写完了"
+        assert detail.result() == {"detail_text": "正在给笔记补目录"}
+        assert chat.result().output.reply == "你好呀"
+        assert {request.purpose for request in provider.requests} == {
+            "elaborate_block",
+            "block_summary",
+            None,
+        }
+        assert len(ledger.requests) == 3
+    finally:
+        await service.close()
+        await clock.close()
 
 
 @pytest.mark.asyncio

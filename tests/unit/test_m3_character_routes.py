@@ -176,13 +176,17 @@ async def test_lin_provision_ingress_decision_and_cli_signature(tmp_path, monkey
     conn = SimpleNamespace(execute=AsyncMock(), transaction=transaction)
     monkeypatch.setattr(provision, "initialize_schema", AsyncMock())
     monkeypatch.setattr(provision, "append_event", AsyncMock())
-    await provision._initialize(conn, config)
+    seed_world = AsyncMock()
+    monkeypatch.setattr(provision, "seed_world", seed_world)
+    world = provision._world_at_creation(config, None)
+    await provision._initialize(conn, config, world)
     (_, slug, display_name) = next(
         args[1]
         for args, _ in conn.execute.await_args_list
         if "INSERT INTO public.characters" in args[0]
     )
     assert (slug, display_name) == ("lin-su", "林素")
+    assert seed_world.await_args.args[-1].state.character_slug == "lin-su"
 
     room_id = UUID(int=2)
     conn.execute.return_value = SimpleNamespace(fetchone=AsyncMock(return_value=(room_id,)))
@@ -251,7 +255,7 @@ class _Ledger:
 
 
 @pytest.mark.asyncio
-async def test_lin_life_turn_reaches_provider_with_origin_facts(tmp_path, monkeypatch):
+async def test_lin_life_turn_reaches_provider_with_committed_world_context(tmp_path, monkeypatch):
     config = _config(tmp_path, "sandbox")
     at = datetime.fromisoformat("2028-11-23T10:45:00+08:00")
     clock = SimClock(at)
@@ -261,7 +265,9 @@ async def test_lin_life_turn_reaches_provider_with_origin_facts(tmp_path, monkey
 
     @asynccontextmanager
     async def transaction(clock, reason):
-        yield SimpleNamespace(now=clock.now())
+        yield SimpleNamespace(
+            now=clock.now(), conn=object(), character_id=UUID(int=1), config=config
+        )
 
     promises = PromiseSnapshot(
         due_promises=[], validation_basis=at, date_rules=config.runtime.promise_dates
@@ -269,12 +275,26 @@ async def test_lin_life_turn_reaches_provider_with_origin_facts(tmp_path, monkey
     await clock.advance(timedelta())
     runtime = life.Life(clock, None, SimpleNamespace(config=config, transaction=transaction), rng)
     complete = AsyncMock()
+    world_context = AsyncMock(return_value="你最近的近况\n你现在 25 岁。今天轮白班。")
+    active = SimpleNamespace(
+        provisional=False,
+        detail_status="ready",
+        block=SimpleNamespace(title="整理书架", can_elaborate=True),
+    )
+    monkeypatch.setattr(life.world, "chat_world_context", world_context)
     monkeypatch.setattr(life, "prepare_thought", AsyncMock(return_value=(promises, {})))
     monkeypatch.setattr(life, "complete_thought", complete)
-    thought = SimpleNamespace(watermark=1, trigger="read", trace_id="m3-lin")
+    thought = SimpleNamespace(id=UUID(int=2), watermark=1, trigger="read", trace_id="m3-lin")
     turn = chat.ThoughtInput(thought, "周宁", (ChatLine(at, _CUE, 1),), ())
+
+    async def run_turn():
+        async with transaction(clock, "拍摄私聊思考快照") as tx:
+            request = await runtime._prepare_thought(tx, turn, active)
+        assert request is not None
+        await runtime._think(llm, request)
+
     try:
-        task = clock.spawn(runtime._think(llm, turn), name="lin-life-turn")
+        task = clock.spawn(run_turn(), name="lin-life-turn")
         await clock.advance(timedelta())
         task.result()
         (request,) = provider.requests
@@ -284,6 +304,7 @@ async def test_lin_life_turn_reaches_provider_with_origin_facts(tmp_path, monkey
         assert "2028年11月23日" in context
         assert "你现在 25 岁" in context and "轮白班" in context
         assert "你此刻在上课" not in context
+        assert world_context.await_args.args[1:] == (UUID(int=1), config.character_pack, at)
         result = complete.await_args.args[2]
         assert ChatOutput.model_validate(result["output"]).reply == "now"
         assert result["persona_version"] == runtime.voice.persona_version

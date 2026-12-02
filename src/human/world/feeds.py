@@ -4,6 +4,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from urllib.parse import unquote, urlsplit
 from xml.etree import ElementTree as ET
 
 import httpx
@@ -27,6 +28,51 @@ _BLOCK_TAGS = {"br", "div", "p", "li"}
 class FeedItem:
     title: str
     summary: str
+
+
+def rsshub_base_url(value: str) -> httpx.URL:
+    """Parse and normalize the absolute HTTP base used to join feed routes."""
+    message = "RSSHub 需使用不含参数或片段的 HTTP 基址"
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+        base = httpx.URL(value)
+        normalized = httpx.URL(str(base).rstrip("/") + "/")
+    except (ValueError, httpx.InvalidURL):
+        raise ValueError(message) from None
+    if (
+        parts.scheme not in {"http", "https"}
+        or not parts.hostname
+        or port == 0
+        or any(
+            char in "?#\\" or char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value
+        )
+    ):
+        raise ValueError(message)
+    return normalized
+
+
+def rsshub_route_url(route: str) -> httpx.URL:
+    """Parse a route that stays inside the configured RSSHub base."""
+    parts = urlsplit(route)
+    path = unquote(parts.path)
+    if (
+        parts.scheme
+        or parts.netloc
+        or "#" in route
+        or not path.strip("/")
+        or route.startswith("//")
+        or path.startswith("//")
+        or "\\" in path
+        or any(segment in {".", ".."} for segment in path.split("/"))
+        or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in route)
+        or any(ord(char) < 32 or ord(char) == 127 for char in path)
+    ):
+        raise ValueError("RSSHub 路由必须位于配置的基址内")
+    try:
+        return httpx.URL(route)
+    except httpx.InvalidURL as error:
+        raise ValueError("RSSHub 路由必须位于配置的基址内") from error
 
 
 class _NoDTD(ET.TreeBuilder):
@@ -128,10 +174,7 @@ class RSSHubFeedProvider:
         timeout_seconds: float = 5.0,
         transport: httpx.MockTransport | None = None,
     ) -> None:
-        base = httpx.URL(base_url)
-        if base.scheme not in {"http", "https"} or not base.host or base.query or base.fragment:
-            raise ValueError("RSSHub 需使用不含参数或片段的 HTTP 基址")
-        self._base = httpx.URL(str(base).rstrip("/") + "/")
+        self._base = rsshub_base_url(base_url)
         self._http = ExternalHTTP(
             clock,
             clock_mode=clock_mode,
@@ -141,21 +184,14 @@ class RSSHubFeedProvider:
         )
 
     async def fetch(self, route: str) -> tuple[FeedItem, ...]:
-        relative = httpx.URL(route)
-        if (
-            relative.scheme
-            or relative.host
-            or relative.fragment
-            or "\\" in relative.path
-            or ".." in relative.path.split("/")
-        ):
-            raise ValueError("RSSHub 路由必须位于配置的基址内")
-        url = self._base.join(str(relative).lstrip("/"))
-        if url.netloc != self._base.netloc or not url.path.startswith(self._base.path):
-            raise ValueError("RSSHub 路由必须位于配置的基址内")
+        relative = rsshub_route_url(route)
         try:
+            # Keep escaped path segments and query bytes under the existing base authority.
+            url = self._base.copy_with(
+                raw_path=self._base.raw_path + relative.raw_path.lstrip(b"/")
+            )
             return parse_feed(await self._http.read(url))
-        except (httpx.HTTPError, TimeoutError, ValueError):
+        except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, ValueError):
             return ()
 
     async def close(self) -> None:

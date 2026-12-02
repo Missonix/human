@@ -9,7 +9,7 @@ import pytest
 from human.channels.base import Conversation
 from human.channels.cli_sim import CliSim
 from human.cli import main as cli
-from human.config import Config, DurationRange
+from human.config import DurationRange
 from human.core.clock import TZ, SimClock
 from human.runtime.life import switch_mode
 from human.store.db import connect
@@ -163,14 +163,7 @@ async def _invoke_cli(config, *args, inputs=b"", launcher=_SCRIPTED_CLI, launche
 
 
 async def _monday_sandbox(database_factory):
-    sandbox = await database_factory()
-    assert sandbox.config.clock.start is not None
-    sandbox.path.write_text(
-        sandbox.path.read_text(encoding="utf-8").replace(
-            sandbox.config.clock.start.isoformat(), _MONDAY_START.isoformat()
-        ),
-        encoding="utf-8",
-    )
+    sandbox = await database_factory(as_of=_MONDAY_START)
     await _invoke_cli(sandbox.path, "mode", "normal")
     return sandbox
 
@@ -210,11 +203,11 @@ async def test_chat_pipe_delivers_a_thursday_follow_up(database_factory):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("exit_line", [None, "/quit"], ids=["eof", "quit"])
 async def test_chat_shutdown_saves_last_elapsed_time_without_starting_more_work(
-    sandbox_database: Config, monkeypatch: pytest.MonkeyPatch, exit_line: str | None
+    database_factory, monkeypatch: pytest.MonkeyPatch, exit_line: str | None
 ) -> None:
+    sandbox_database = (await database_factory(as_of=_MONDAY_START)).config
     config = sandbox_database.model_copy(
         update={
-            "clock": sandbox_database.clock.model_copy(update={"start": _MONDAY_START}),
             "runtime": sandbox_database.runtime.model_copy(
                 update={
                     "free_glance_seconds": DurationRange(minimum=50, maximum=50),
