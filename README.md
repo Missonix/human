@@ -1,8 +1,30 @@
-# 姜海怡
+# human
 
-## 本地运行
+**English** | [简体中文](README.zh-CN.md)
 
-准备 uv 管理的 CPython 3.12、Docker 和本机的 `pgvector/pgvector:0.8.2-pg16` 镜像。按 `.env.example` 为本地 `.env` 设置 PostgreSQL 管理员、沙盒和排练账号的密码。调用真模型还需要设置 `OPENDESIGN_API_KEY`。
+A human-like life simulation and conversational agent runtime with a three-layer multi-character persona foundation, continuous world simulation, durable PostgreSQL state, and deterministic simulation-clock testing.
+
+- **Current Release**: `v0.2.0` (Milestones M0–M3 completed)
+- **Previous Release**: `v0.1.0` (Milestones M0–M2 foundation, LLM routing, private chat, promises, and lightweight group-chat verification)
+
+## Highlights (`v0.2.0`)
+
+- **Three-layer multi-character persona base**:
+  1. Universal human-like chat baseline (`src/human/characters/_base/chat_manner.yaml`)
+  2. Packable per-character YAML bundles (`src/human/characters/jiang-haiyi/`, loaded via `importlib.resources`)
+  3. Parameterized private & group chat prompt engines with byte-locked static prefixes for cache reuse
+- **Continuous world simulation**:
+  - Physical body model (fatigue/sleep debt, hunger, cold, period, illness)
+  - Wake-day schedules (`[start_at, end_at)`), director event pacing & cooldowns, 5 storylines, NPCs, Open-Meteo weather, and RSSHub feeds (with strict offline guards in `SIM` mode)
+  - Single-writer `Life` runtime with `world_jobs`, lock-free concurrent block elaboration, reconciliation backoff, crash recovery, closed-whitelist shared self-anchors, span-aligned split-message attribution, and commitment tracking
+- **Dated provisioning & timeline inspection**:
+  - `humanctl db create --as-of <YYYY-MM-DD|ISO>` for sandbox time-anchored databases
+  - Idempotent `humanctl world init` for upgrading existing `0005` databases
+  - `humanctl timeline` (strict DB read mode with historical `--date` lookup + `--preview` offline fast-forward)
+
+## Local Setup
+
+Prepare `uv`-managed CPython 3.12, Docker, and the local `pgvector/pgvector:0.8.2-pg16` image. Configure passwords in `.env` following `.env.example` (PostgreSQL admin, sandbox, and rehearsal accounts). Calling live models also requires `OPENDESIGN_API_KEY`.
 
 ```sh
 make install
@@ -11,17 +33,35 @@ uv run humanctl db create --config config/sandbox.toml
 uv run humanctl status
 ```
 
-用 `make db-down` 停库并保留数据卷。用 `--config` 或 `HUMAN_CONFIG` 选择环境，默认使用沙盒。
+Use `make db-down` to stop PostgreSQL while preserving data volumes. Select an environment via `--config` or `HUMAN_CONFIG` (defaults to sandbox).
 
-## 测试
+### Dated Provisioning, Upgrade & Timeline
 
-`make test-fast` 运行单元测试。启动数据库后，`make test` 运行单元、数据库和场景测试。数据库测试使用独立的 `human_test_` 库和账号。`make test-db-clean` 清理测试中断后的残留。
+```sh
+# Create a sandbox database fast-forwarded to a specific Beijing date/time
+uv run humanctl db create --config config/sandbox.toml --as-of 2026-12-13
 
-`make lint` 运行静态检查，`make fmt` 格式化代码。`make test-live` 会调用 OpenDesign 并产生费用，录制结果保存在 `tests/cassettes/live_smoke.json`，单元测试离线回放这份记录。
+# Upgrade an existing 0005 database and idempotently seed world tables
+uv run humanctl db migrate --config config/sandbox.toml
+uv run humanctl world init --config config/sandbox.toml
 
-## 模型调用
+# Inspect persisted world timeline (read-only DB mode; errors on DB failure)
+uv run humanctl timeline --config config/sandbox.toml --date 2026-12-13
 
-`config/llm.toml` 配置路由、备用模型、价格、预算和熔断。环境配置的 `llm_config` 可指定同目录下的其他配置文件。业务通过 `human.llm.service.LLM` 提交路由、消息和带有 JSON 样例的 Pydantic 输出模型。
+# Offline fast-forward preview without touching any database
+uv run humanctl timeline --preview --date 2027-02-21 --character jiang-haiyi --seed 42
+```
+
+## Testing & Quality
+
+- `make test-fast` runs unit tests (seconds).
+- `make test` runs unit, database, and scenario tests against real PostgreSQL (requires `make db-up`). Database tests create isolated `human_test_` databases and roles; `make test-db-clean` removes leftovers from interrupted runs.
+- `make lint` runs `ruff check`, `ruff format --check`, and `mypy src/human` (strict). `make fmt` formats code.
+- `make test-live` calls OpenDesign (incurs API cost) and records cassettes in `tests/cassettes/live_smoke.json` for offline unit replay.
+
+## LLM Routing
+
+`config/llm.toml` configures routes, fallbacks, pricing, budgets, and circuit breakers. An environment config's `llm_config` can point to an alternate file in the same directory. Application code invokes models through `human.llm.service.LLM`.
 
 ```sh
 uv run humanctl db migrate --config config/rehearsal.toml
@@ -29,19 +69,21 @@ uv run humanctl --config config/rehearsal.toml llm ping --route chat --model dee
 uv run humanctl --config config/rehearsal.toml llm purge
 ```
 
-`ping` 发出一次请求。`bench` 使用 `--prefix-file` 和 `--prefix-chars` 指定共同前缀，最多发出 100 次请求，并发最多 3，需显式提供 `--allow-spend`。两条命令都需要真实时钟。`purge` 删除已到保留期限的请求和回复。用量账本保留。
+`ping` sends a single request. `bench` uses `--prefix-file` and `--prefix-chars` to test shared prompt prefixes (up to 100 requests, concurrency up to 3, requires `--allow-spend`). Both require a real clock. `purge` removes expired request/response payloads while keeping the usage ledger.
 
-## 私聊
+## Private Chat & Rehearsal
 
-沙盒默认使用假模型，模拟时间以 60 倍速运行。新库默认暂停，进入终端后用 `/mode normal` 开始聊天。每行是一条消息，也可以从管道输入。
+Sandbox uses a fake model with `60x` simulated time by default. Newly created databases start in `paused` mode; enter `/mode normal` inside the terminal chat to begin.
 
 ```sh
 uv run humanctl chat --config config/sandbox.toml --as 小周
 ```
 
-`/time +30m`、`/time +3h`、`/time +2d` 和 `/time 2026-11-30 20:00` 可在沙盒快进。用 `/quit` 或 EOF 退出。排练库的 `humanctl run --config config/rehearsal.toml` 使用真实时钟和真模型。独立的 `humanctl mode normal|paused` 可切换对应环境的模式。
+In sandbox mode, `/time +30m`, `/time +3h`, `/time +2d`, and `/time 2026-11-30 20:00` fast-forward the simulated clock. Exit with `/quit` or EOF. `humanctl run --config config/rehearsal.toml` runs with a real clock and live models. Switch modes externally with `humanctl mode normal|paused`.
 
-排练库的 `humanctl blind` 通过 `--models` 接收 2–26 个不同的候选模型，通过 `--out` 指定 `var/` 下的输出目录，并要求显式提供 `--allow-spend`。可用 `--scripts` 指定要跑的脚本 ID，省略时运行全部脚本。模型名和脚本 ID 均以逗号分隔。命令生成盲评稿、版本答案和用量统计。
+### Private Blind Evaluation
+
+`humanctl blind` evaluates 2–26 candidate models in rehearsal mode, writing outputs under `var/` (requires `--allow-spend`). Omit `--scripts` to run all scripts.
 
 ```sh
 uv run humanctl blind --config config/rehearsal.toml \
@@ -50,7 +92,7 @@ uv run humanctl blind --config config/rehearsal.toml \
   --out var/blind/example --allow-spend
 ```
 
-`humanctl blind-interactive` 在排练环境运行动态双向盲评。候选模型扮演姜海怡，固定对手模型跟随各版本实际发出的消息开场或回应。时间线记录主动发起、等待未回和晚点复议。`--peer-model` 默认 `deepseek-v4-pro`，省略 `--scripts` 会运行全部动态脚本。`--out` 必须是 `var/blind/` 下的直接子目录。
+`humanctl blind-interactive` runs dynamic two-way blind evaluation with a fixed peer model (`--peer-model`, default `deepseek-v4-pro`). `--out` must be a direct subdirectory under `var/blind/`.
 
 ```sh
 uv run humanctl blind-interactive --config config/rehearsal.toml \
@@ -59,11 +101,11 @@ uv run humanctl blind-interactive --config config/rehearsal.toml \
   --out var/blind/interactive-example --allow-spend
 ```
 
-把 `review.html` 或 `review.md` 交给评委。HTML 支持整段读、按节拍并排和评分导出。`answers.json` 用于解盲，`statistics.json` 分别记录候选和对手的用量，并标记因对手故障中止的版本。
+Share `review.html` or `review.md` with reviewers (`answers.json` maps anonymous versions; `statistics.json` tracks candidate and peer usage).
 
-## 群聊盲评
+### Group-Chat Blind Evaluation
 
-`humanctl blind-group` 在排练环境运行熟人约饭群和毕业班活动群两份跨日脚本。候选模型扮演姜海怡，固定群演模型按节拍扮演指定群友。省略 `--scripts` 会运行两份脚本，`--out` 使用 `var/blind/` 下的新批次目录。
+`humanctl blind-group` runs multi-day group-chat scripts (`g01`, `g02`) in rehearsal mode with fixed role-playing group members.
 
 ```sh
 uv run humanctl blind-group --config config/rehearsal.toml \
@@ -72,10 +114,14 @@ uv run humanctl blind-group --config config/rehearsal.toml \
   --out var/blind/group-example --allow-spend
 ```
 
-公开的 `review.html` 和 `review.md` 显示群成员、引用和正式提醒，只有姜海怡参与评分。私有的 `statistics.json` 分别记录发言率和已读不回率。旁聊和公开话题按相应剧本节拍有群友发言统计，点名以实际结构化提醒为准。比例按实际出现且取得有效决策的机会计算，技术失败与待复议结果分列。候选和群演各记正式定向、格式归一化及费用。`answers.json` 用于解盲。
+## Directory Layout
 
-## 目录
+- `config/` — Configurations for the four environments (`sandbox`, `rehearsal`, `qq_acceptance`, `production`), `llm.toml`, and `runtime.toml`.
+- `src/human/` — Core clock/events, persona packs (`characters/`), body & world engines, private/group chat minds, LLM layer, runtime `Life` loop, PostgreSQL store & migrations (`0001`–`0006`), and `humanctl` CLI.
+- `tests/` — Stratified into `unit/`, `db/`, `scenario/`, `live/`, and `fixtures/`.
+- `docs/` — Architecture, product specs, character sheets, research notes, and milestone archives (`docs/archive/`).
 
-- `config/` 存放四个环境的配置。
-- `src/human/` 存放命令行、时钟、启动校验和数据库代码。
-- `tests/` 按单元、数据库、场景和真模型分层。
+## Releases
+
+- **`v0.2.0`** (latest) — Milestone M3: Three-layer multi-character persona foundation, world simulation domain & PostgreSQL persistence (`0006_world.sql`), single-writer runtime alarms & world jobs, commitment & anchor attribution, dated provisioning, `0005` upgrade (`world init`), and `humanctl timeline`.
+- **`v0.1.0`** — Milestones M0–M2: Core clock & database foundation, LLM routing/ledger/circuit-breaker, private chat runtime, promises & alarms, voice/manner blind-evaluation tuning, and lightweight group-chat verification.
