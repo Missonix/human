@@ -6,7 +6,9 @@ from enum import StrEnum
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, AwareDatetime, BaseModel, ConfigDict, Field
+
+from human.core.relationship import SignalKind
 
 
 class VisibilityScope(StrEnum):
@@ -294,6 +296,14 @@ class CommitmentChangeDraft(_MemoryOutput):
     when_text: _NonEmptyText | None = None
 
 
+class RelationshipSignalDraft(_MemoryOutput):
+    source_id: UUID = Field(validation_alias=AliasChoices("source_id", "source_message_id"))
+    kind: SignalKind = Field(validation_alias=AliasChoices("kind", "signal_kind"))
+    reason: Annotated[str, Field(max_length=240)] | None = None
+    busy_until: AwareDatetime | None = None
+    busy_mode: Literal["merge", "replace"] = "merge"
+
+
 class DigestOutput(_MemoryOutput):
     episodes: tuple[EpisodeDraft, ...] = ()
     facts: tuple[FactDraft, ...] = ()
@@ -301,6 +311,7 @@ class DigestOutput(_MemoryOutput):
     person_mentions: tuple[PersonMentionDraft, ...] = ()
     commitments: tuple[CommitmentDraft, ...] = ()
     commitment_updates: tuple[CommitmentChangeDraft, ...] = ()
+    relationship_signals: tuple[RelationshipSignalDraft, ...] = ()
 
 
 class ImpressionDraft(_MemoryOutput):

@@ -36,6 +36,10 @@ class AudienceChangedRejected(SendFailed):
     default_message = "会话受众已变更，渠道拒绝送达。"
 
 
+class RomanticExclusivityRejected(SendFailed):
+    default_message = "感情专一位置已变化，渠道拒绝送达暧昧消息。"
+
+
 class KeyFactChangedRejected(SendFailed):
     default_message = "投递时的关键事实与消息冲突，渠道拒绝送达。"
 

@@ -487,6 +487,13 @@ def test_regular_block_needs_delivered_warning_and_new_harm() -> None:
 
     comfort = apply_relationship_signal(warned, SignalKind.APOLOGY, later, CONFIG)
     assert comfort.card.stage == RelationshipStage.DISGUSTED
+    simultaneous = apply_relationship_signal(
+        warned, SignalKind.BOUNDARY_PUSH, later, CONFIG, event_time=START
+    )
+    assert simultaneous.card.stage == RelationshipStage.DISGUSTED
+    assert simultaneous.change is not None
+    assert simultaneous.change.applied_world_time == later
+
     repeated = apply_relationship_signal(warned, SignalKind.BOUNDARY_PUSH, later, CONFIG)
     assert repeated.card.stage == RelationshipStage.BLOCKED
 

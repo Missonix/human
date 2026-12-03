@@ -36,7 +36,7 @@ from human.store import memory
 from human.store.chat import ChatTransaction, Room, Thought, current_members
 from human.store.world import self_facts_at, self_facts_at_delivery
 
-RESTRICTED_SOURCES_VERSION = 1
+RESTRICTED_SOURCES_VERSION = 2
 
 
 class _DisclosureReservation(BaseModel):
@@ -294,10 +294,14 @@ async def _validate_blank_facts(
     # An answer supported by a private source cannot become a shared self fact.
     input_snapshot = thought.input_snapshot or {}
     frozen = input_snapshot.get("restricted_sources")
-    if (
-        input_snapshot.get("restricted_sources_version") != RESTRICTED_SOURCES_VERSION
-        or not isinstance(frozen, list)
-    ) and any(detail.fact_value != committed.get(detail.fact_slot) for detail in details):
+    version = input_snapshot.get("restricted_sources_version")
+    # Version 1 is complete for M4, which never showed relationship imprints or mood reasons.
+    complete = version == RESTRICTED_SOURCES_VERSION or (
+        version == 1 and input_snapshot.get("prompt_version") != "m5-chat"
+    )
+    if (not complete or not isinstance(frozen, list)) and any(
+        detail.fact_value != committed.get(detail.fact_slot) for detail in details
+    ):
         raise BlankFactConflict("空白背景新增值缺少完整的来源快照")
     restricted_text = [
         source["text"]

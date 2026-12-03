@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from importlib.util import find_spec
-from typing import Literal
+from typing import Literal, cast
 from uuid import UUID
 
 from httpx import MockTransport
@@ -16,6 +16,7 @@ from human.channels.base import (
     Channel,
     Conversation,
     KeyFactChangedRejected,
+    RomanticExclusivityRejected,
     SendFailed,
     SendUncertain,
 )
@@ -40,17 +41,27 @@ from human.llm.service import LLM
 from human.memory.models import AudiencePolicy
 from human.memory.privacy import intersect_audiences, is_visible_to
 from human.memory.tokenizer import ChineseTokenizer
-from human.mind.chat import PromiseSnapshot, build_chat_prompt, chat_output_for
+from human.mind.chat import PromiseSnapshot, build_chat_prompt, chat_output_for, supports_m4
 from human.persona import CharacterVoice
 from human.promises.store import list_due
 from human.runtime.memory_jobs import run_memory_job
+from human.runtime.social_jobs import (
+    OffenseJob,
+    OffenseResult,
+    apply_offense_result,
+    dispatch_social_alarm,
+    review_offense,
+    screen_offense,
+    take_offense_job,
+)
 from human.runtime.world_jobs import (
     Perception,
     open_perception,
     run_world_job,
     world_job_uses_model,
 )
-from human.store import memory, memory_guards, memory_jobs, world
+from human.social.offense import RuleOffenseCheck, resolve_offense_verdict
+from human.store import memory, memory_guards, memory_jobs, social, world
 from human.store.chat import (
     ChatStore,
     ChatTransaction,
@@ -87,6 +98,7 @@ from human.store.chat_outbox import (
     prepare_reconcile,
     process_thought_done,
     recover_outbox,
+    reject_romantic_delivery,
 )
 from human.world.fast_forward import check_world_gap
 
@@ -150,9 +162,10 @@ type MailboxAction = (
     | Reconciliation
     | world.WorldJob
     | memory_jobs.MemoryWork
+    | OffenseJob
 )
 type WorkerKind = Literal[
-    "thought", "lookup", "model_world", "local_world", "memory_model", "memory_local"
+    "thought", "lookup", "model_world", "local_world", "memory_model", "memory_local", "offense"
 ]
 
 
@@ -190,9 +203,11 @@ class Life:
         self._max_model_slots = self.store.config.llm.provider.max_concurrency
         self._workers: dict[TaskHandle[None], WorkerKind] = {}
         self._lookups: deque[LookupResult] = deque()
+        self._offense_results: deque[OffenseResult] = deque()
         self._memory_requests: deque[ClockEvent] = deque()
         self._active_memory_calls = 0
         self._active_world_model_calls = 0
+        self._active_offense_calls = 0
         self._model_slot_released = self.clock.event()
         self._tokenizer = ChineseTokenizer()
 
@@ -271,6 +286,7 @@ class Life:
                 await world.recover_jobs(
                     tx.conn, tx.character_id, tx.now, pack=tx.config.character_pack
                 )
+                await social.recover_social(tx)
                 await reset_thoughts(tx)
                 unresolved = await recover_outbox(tx)
                 await tx.advance_progress()
@@ -335,7 +351,7 @@ class Life:
             elif isinstance(action, world.WorldJob):
                 allow_model = not (
                     action.kind in ("schedule", "block_summary")
-                    and self._active_memory_calls > 0
+                    and self._active_memory_calls + self._active_offense_calls > 0
                     and not self._model_slot_available()
                 )
                 uses_model = allow_model and world_job_uses_model(llm, action, perception)
@@ -353,6 +369,17 @@ class Life:
                 self._workers[worker] = (
                     "memory_local" if action.job.kind == "embed_backfill" else "memory_model"
                 )
+            elif isinstance(action, OffenseJob):
+                rule = screen_offense(action, config.social)
+                if rule.requires_model:
+                    worker = self.clock.spawn(
+                        self._review_offense(llm, action, rule), name=f"offense-{action.id}"
+                    )
+                    self._workers[worker] = "offense"
+                else:
+                    self._offense_results.append(
+                        OffenseResult(action, resolve_offense_verdict(rule))
+                    )
             elif isinstance(action, Delivery):
                 await self._send(action)
             elif isinstance(action, ReadReceipt):
@@ -377,7 +404,7 @@ class Life:
     def _observe_finished_workers(self) -> None:
         for handle in tuple(self._workers):
             if handle.done():
-                if self._workers.pop(handle) == "thought":
+                if self._workers.pop(handle) in ("thought", "model_world"):
                     self._notify_model_slot_released()
                 handle.result()
 
@@ -398,7 +425,34 @@ class Life:
         return self._foreground_model_count() + self._active_memory_calls < self._max_model_slots
 
     def _foreground_model_count(self) -> int:
-        return sum(kind in ("thought", "model_world") for kind in self._workers.values())
+        return self._active_offense_calls + sum(
+            kind in ("thought", "model_world") for kind in self._workers.values()
+        )
+
+    @asynccontextmanager
+    async def _offense_model_turn(self) -> AsyncIterator[None]:
+        # One contextual check can be in the provider while other rooms continue.
+        while self._active_offense_calls or not self._model_slot_available():
+            await self._model_slot_released.wait()
+        self._active_offense_calls += 1
+        try:
+            yield
+        finally:
+            self._active_offense_calls -= 1
+            self._notify_model_slot_released()
+
+    async def _review_offense(self, llm: LLM, job: OffenseJob, rule: RuleOffenseCheck) -> None:
+        self._offense_results.append(
+            await review_offense(
+                llm,
+                self.clock,
+                job,
+                rule,
+                self.store.config.runtime.social,
+                model_turn=self._offense_model_turn,
+            )
+        )
+        self.wake()
 
     async def _foreground_thought_pending(self, tx: ChatTransaction) -> bool:
         if self._lookups or "lookup" in self._workers.values():
@@ -461,10 +515,11 @@ class Life:
     ) -> None:
         # Wait outside the LLM so its deadline does not run behind the active memory bucket.
         if uses_model:
-            while self._active_memory_calls > 0 and (
+            while self._active_memory_calls + self._active_offense_calls > 0 and (
                 self._active_world_model_calls
                 + sum(kind == "thought" for kind in self._workers.values())
                 + self._active_memory_calls
+                + self._active_offense_calls
                 >= self._max_model_slots
             ):
                 await self._model_slot_released.wait()
@@ -476,7 +531,6 @@ class Life:
         finally:
             if uses_model:
                 self._active_world_model_calls -= 1
-                self._notify_model_slot_released()
         async with self.store.transaction(self.clock, "保存世界作业结果") as tx:
             await world.finish_world_job(tx.conn, job.job_id, result, tx.now)
             self._check("before_world_result_commit")
@@ -508,13 +562,21 @@ class Life:
             # Checking on each iteration covers a clock jump while the process remains alive.
             if tx.now > progress:
                 check_world_gap(progress, tx.now)
-            if await world.apply_world_job(tx.conn, tx.character_id, pack, tx.now):
+            if self._offense_results:
+                await apply_offense_result(tx, self._offense_results.popleft())
+                return MailboxStep(after_commit_hook="after_offense_apply")
+            social_config = tx.config.runtime.social
+            if await world.apply_world_job(
+                tx.conn, tx.character_id, pack, tx.now, social_config=social_config
+            ):
                 self._check("before_world_apply_commit")
                 return MailboxStep(after_commit_hook="after_world_apply_commit")
             next_world = None
             current = None
             if tx.mode != "paused":
-                if await world.dispatch_world_alarm(tx.conn, tx.character_id, pack, tx.now):
+                if await world.dispatch_world_alarm(
+                    tx.conn, tx.character_id, pack, tx.now, social_config=social_config
+                ):
                     self._check("before_world_alarm_commit")
                     return MailboxStep(after_commit_hook="after_world_alarm_commit")
                 job = await world.claim_world_job(tx.conn, tx.character_id, tx.now, pack=pack)
@@ -524,6 +586,14 @@ class Life:
                 if tx.mode == "normal":
                     current = await world.active_schedule_block(tx.conn, tx.character_id, tx.now)
             await world.update_world_progress(tx.conn, tx.character_id, tx.now)
+            if tx.mode == "normal":
+                offense = await take_offense_job(tx)
+                if offense is not None:
+                    return MailboxStep(action=offense, after_commit_hook="after_offense_claim")
+                alarm = await social.take_social_alarm(tx, include_proactive=False)
+                if alarm is not None:
+                    await dispatch_social_alarm(tx, alarm, current)
+                    return MailboxStep(after_commit_hook="after_social_alarm_apply")
             work = await next_work(
                 tx,
                 world_ready=current is not None and not current.provisional,
@@ -536,6 +606,13 @@ class Life:
                         action=await self._finish_thought_lookup(tx, result, current)
                     )
             if work is None or work.due > tx.now:
+                next_social = None
+                if tx.mode == "normal":
+                    alarm = await social.take_social_alarm(tx)
+                    if alarm is not None:
+                        await dispatch_social_alarm(tx, alarm, current)
+                        return MailboxStep(after_commit_hook="after_social_alarm_apply")
+                    next_social = await social.next_social_due(tx)
                 if tx.mode == "normal" and await memory_jobs.apply_memory_job(
                     tx,
                     embedding_fingerprint=self._embedding_fingerprint,
@@ -564,7 +641,9 @@ class Life:
                         tx, enable_backfill=enable_backfill
                     )
                 deadlines = [
-                    due for due in (next_world, work.due if work else None, memory_due) if due
+                    due
+                    for due in (next_world, work.due if work else None, memory_due, next_social)
+                    if due is not None
                 ]
                 return MailboxStep(
                     idle=True,
@@ -763,7 +842,7 @@ class Life:
         if audience is None or not is_visible_to(audience, inputs.room.kind, inputs.members):
             await discard_thought(tx, intent, inputs.room, retry_ordinary=False)
             return None
-        restricted = [*inputs.restricted_sources]
+        restricted = [*cast(list[dict[str, object]], snapshot["restricted_sources"])]
         restricted.extend(
             restricted_source(text, policy)
             for text, policy in dict.fromkeys([*recalled.restricted_sources, *scoped_text])
@@ -790,7 +869,7 @@ class Life:
             inputs.history,
             read_watermark_seq=intent.watermark,
             due_promises=promises.due_promises,
-            proactive=intent.trigger == "promise",
+            proactive=intent.promise_ref is not None or intent.proactive_impulse_id is not None,
             voice=self.voice,
             world_context=context,
             active_promises=promises.active_promises,
@@ -800,7 +879,9 @@ class Life:
             ],
             disclosure_context=disclosures,
             stickers=[(asset.asset_id, asset.description) for asset in stickers],
-            m4=True,
+            m4=supports_m4(promises.prompt_version),
+            social_context=cast(str | None, snapshot.get("social_context")),
+            proactive_cue=cast(str | None, snapshot.get("proactive_cue")),
             group=inputs.room.kind == "group",
         )
         return ThoughtRequest(intent, prompt, promises, snapshot)
@@ -852,6 +933,9 @@ class Life:
                     delivery.entry.content,
                     client_ref=delivery.entry.id,
                 )
+        except RomanticExclusivityRejected:
+            async with self.store.transaction(self.clock, "取消违反感情专一的投递") as tx:
+                await reject_romantic_delivery(tx, delivery.entry)
         except (TimeoutError, SendFailed, SendUncertain) as error:
             async with self.store.transaction(self.clock, "记录发送失败") as tx:
                 if isinstance(error, KeyFactChangedRejected):
@@ -900,6 +984,11 @@ class Life:
             return
         except (TimeoutError, SendUncertain):
             receipts = ()
+            confirmed_missing = False
+        else:
+            # CliSim reads the durable delivery log. A successful empty lookup
+            # is distinct from a failed lookup or ambiguous matching receipts.
+            confirmed_missing = isinstance(self.channel, CliSim) and not receipts
         registered = False
         async with self.store.transaction(self.clock, "提交对账结果") as tx:
             receipt = await matching_receipt(
@@ -912,7 +1001,9 @@ class Life:
                 await mark_reconcile_unmatched(tx, entry_id)
             else:
                 registered = confirmation.registered_promise
-            await finish_reconcile(tx, entry_id, lookup_at=lookup_at)
+            await finish_reconcile(
+                tx, entry_id, lookup_at=lookup_at, confirmed_missing=confirmed_missing
+            )
         if registered:
             self._check("after_promise_registration")
 

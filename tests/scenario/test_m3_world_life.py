@@ -360,7 +360,7 @@ async def test_period_pain_slows_phone_glance(database_factory: DatabaseFactory,
         await clock.advance(timedelta(seconds=89))
         assert provider.requests == []
         assert await _rows(db.config, "SELECT * FROM public.cli_sim_deliveries") == []
-        await clock.advance(timedelta(seconds=45))
+        await clock.advance(timedelta(seconds=60))
         assert await _delivered(life) == [("同学", "刚看到你消息")]
         [request] = provider.requests
         assert "生理期头两天" in _content(request)

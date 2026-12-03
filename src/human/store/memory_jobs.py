@@ -54,12 +54,19 @@ from human.store.memory import (
     revise_fact_timeline,
 )
 from human.store.memory_evolution import apply_bedtime_evolution, apply_digest_evolution
+from human.store.social import apply_message_signal
 
 type _Connection = AsyncConnection[TupleRow]
 
 _COOLDOWN = timedelta(hours=6)
 _MAX_ATTEMPTS = 5
 _ACTIVE_JOB = "status IN ('queued', 'running', 'done')"
+_BLOCKED_ROOM = """
+    SELECT 1 FROM public.conversations c JOIN public.relationships r
+      ON r.character_id = c.character_id AND r.person_id = c.peer_person_id
+    WHERE c.character_id = %s AND c.conversation_id = %s
+      AND c.kind = 'private' AND r.stage = 'blocked'
+"""
 _SENDER_REFERENCES = frozenset(
     ("对方", "用户", "发言人", "发送者", "发送人", "发信人", "sender", "speaker", "user")
 )
@@ -147,6 +154,8 @@ async def refresh_digest_alarm(tx: ChatTransaction, conversation_id: UUID) -> No
 async def _refresh_digest_alarm(
     conn: _Connection, character_id: UUID, conversation_id: UUID, now: datetime
 ) -> None:
+    if await _delete_blocked_digest_alarm(conn, character_id, conversation_id):
+        return
     await conn.execute(
         """
         INSERT INTO public.conversation_digest_cursors (character_id, conversation_id)
@@ -211,6 +220,19 @@ async def _refresh_digest_alarm(
         """,
         (character_id, conversation_id, due),
     )
+
+
+async def _delete_blocked_digest_alarm(
+    conn: _Connection, character_id: UUID, conversation_id: UUID
+) -> bool:
+    params = (character_id, conversation_id)
+    if await (await conn.execute(_BLOCKED_ROOM, params)).fetchone() is None:
+        return False
+    await conn.execute(
+        "DELETE FROM public.memory_alarms WHERE character_id = %s AND conversation_id = %s",
+        params,
+    )
+    return True
 
 
 def _has_result_vectors(kind: str, result: Mapping[str, Any]) -> bool:
@@ -403,6 +425,8 @@ async def _digest_commitment_handles(
 
 
 async def _queue_digest(tx: ChatTransaction, conversation_id: UUID) -> None:
+    if await _delete_blocked_digest_alarm(tx.conn, tx.character_id, conversation_id):
+        return
     row = await (
         await tx.conn.execute(
             """
@@ -863,17 +887,32 @@ async def _apply_digest_products(
             senders,
             mentioned,
         )
-    await apply_digest_commitments(
-        tx,
-        conversation_id,
-        output.commitments,
-        output.commitment_updates,
-        {UUID(row["message_id"]) for row in messages},
-        {
-            handle: (UUID(row["promise_id"]), row["run_seq"])
-            for handle, row in payload["commitment_handles"].items()
-        },
-    )
+    if (output.commitments or output.commitment_updates) and (
+        await (await tx.conn.execute(_BLOCKED_ROOM, (tx.character_id, conversation_id))).fetchone()
+        is None
+    ):
+        await apply_digest_commitments(
+            tx,
+            conversation_id,
+            output.commitments,
+            output.commitment_updates,
+            {UUID(row["message_id"]) for row in messages},
+            {
+                handle: (UUID(row["promise_id"]), row["run_seq"])
+                for handle, row in payload["commitment_handles"].items()
+            },
+        )
+    for signal in output.relationship_signals:
+        await apply_message_signal(
+            tx,
+            conversation_id,
+            signal.source_id,
+            signal.kind,
+            inbound_ids,
+            reason=signal.reason,
+            busy_until=signal.busy_until,
+            busy_mode=signal.busy_mode,
+        )
 
 
 async def _apply_digest_facts(

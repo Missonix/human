@@ -37,8 +37,8 @@ _QUOTED_SPEECH = re.compile(r"""“[^“”]*”|‘[^‘’]*’|「[^「」]*�
 _REPORT_CONTEXT = re.compile(
     r"(?:[他她]|有人|别人|对方|室友|群里|同学|朋友|网友).{0,24}?(?:说|讲|骂|写|发|喊)"
     r"|(?:转述|引用|引述|复述|原话|我听到|我听见|我看到|被骂|告诉我)"
-    r"|(?:说|讲|骂|写|发|喊)(?:过|了|道|着)?(?:[我你他她]|:|$)"
 )
+_INLINE_SPEECH_CUE = re.compile(r"(?:说|讲|骂|写|发|喊)(?:过|了|道|着)?(?:[我你他她]|:|$)")
 _TRAILING_LAUGHTER = re.compile(r"(?:哈{2,}|[😂🤣🤭]+)+$")
 _PARTICLES = frozenset({"啊", "呀", "吧", "啦", "呢", "吗"})
 
@@ -116,12 +116,16 @@ def rule_offense_check(
     normalized = normalize("NFKC", text)
     clauses = _clauses(normalized)
     visible = _clauses(_QUOTED_SPEECH.sub("〈引文〉", normalized))
-    # A reporting cue can apply to several clauses after the introduction.
+    # A bare speech verb can introduce a quote within one message. Across
+    # messages, require an attribution or explicit indication of reported speech.
     if any(_standalone_phrase(clause, severe) for clause in visible):
         prior = visible_history[-1] if visible_history else None
         lead_in = _compact(prior.text) if prior is not None and prior.author == "peer" else ""
         if not (
-            any(_REPORT_CONTEXT.search(clause) for clause in visible)
+            any(
+                _REPORT_CONTEXT.search(clause) or _INLINE_SPEECH_CUE.search(clause)
+                for clause in visible
+            )
             or bool(_REPORT_CONTEXT.search(lead_in))
         ):
             return RuleOffenseCheck(OffenseCategory.SEVERE_ABUSE, "rule_direct_abuse")

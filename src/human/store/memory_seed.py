@@ -5,14 +5,34 @@ from uuid import UUID
 from psycopg import AsyncConnection
 from psycopg.rows import TupleRow
 
+from human.config import SocialConfig
 from human.memory.tokenizer import slang_seed_terms
 from human.persona.pack import CharacterPack
+from human.store.social import ensure_relationship
 
 
 async def seed_memory(
-    conn: AsyncConnection[TupleRow], character_id: UUID, pack: CharacterPack
+    conn: AsyncConnection[TupleRow],
+    character_id: UUID,
+    pack: CharacterPack,
+    *,
+    social_config: SocialConfig | None = None,
 ) -> None:
+    await conn.execute(
+        "SELECT mode FROM public.character_state WHERE character_id = %s FOR UPDATE",
+        (character_id,),
+    )
     await conn.execute("SELECT public.seed_memory_npcs(%s)", (character_id,))
+    npcs = await (
+        await conn.execute(
+            "SELECT person_id, npc_key FROM public.people WHERE character_id = %s AND origin = 'seed'",
+            (character_id,),
+        )
+    ).fetchall()
+    for person_id, npc_key in npcs:
+        await ensure_relationship(
+            conn, character_id, person_id, pack.origin_at, npc_key=npc_key, config=social_config
+        )
     terms = slang_seed_terms(pack.slang, pack.voice.slug, origin_at=pack.origin_at)
     async with conn.cursor() as cursor:
         await cursor.executemany(

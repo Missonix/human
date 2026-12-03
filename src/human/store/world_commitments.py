@@ -224,7 +224,11 @@ async def confirm_plans(tx: ChatTransaction, outbox_id: UUID, delivered_at: date
         needs_replan |= result.rowcount == 1 and not deferred
     if needs_replan:
         await replan_confirmed_intentions(
-            tx.conn, tx.character_id, tx.config.character_pack, tx.now
+            tx.conn,
+            tx.character_id,
+            tx.config.character_pack,
+            tx.now,
+            social_config=tx.config.runtime.social,
         )
 
 

@@ -27,8 +27,10 @@ from pydantic import (
 from pydantic.config import JsonDict
 
 from human.core.clock import TZ
+from human.core.relationship import RomanticIntent
 from human.llm.provider import Message
 from human.memory.consistency import BlankFactSlot
+from human.memory.models import RelationshipSignalDraft
 from human.memory.promises_logic import PromiseKind
 from human.persona import CharacterVoice, load_character, render_world_context
 from human.promises.dates import (
@@ -39,6 +41,11 @@ from human.promises.dates import (
     resolve_calendar_day,
 )
 from human.promises.topics import validate_promise_topic
+from human.social.vocabulary import (
+    BUSY_NOTICE_GUIDANCE,
+    CHAT_ALLOWED_SIGNAL_KINDS,
+    describe_signal_kinds,
+)
 from human.world.anchors import (
     CLEFT_PREDICATE,
     ClausePosition,
@@ -54,6 +61,21 @@ from human.world.anchors import (
 from human.world.fast_forward import WORLD_RULES_VERSION, WorldState, initial_world_state
 
 MAX_MESSAGE_LENGTH = 40
+_CHAT_SIGNAL_EXAMPLE = {
+    "reply": "seen_no_reply",
+    "inner_thought": "先记住对方这几天要忙",
+    "relationship_signals": [
+        {
+            "source_id": "00000000-0000-0000-0000-000000000001",
+            "kind": "busy_notice",
+            "reason": "对方报备会忙到周五晚上",
+            "busy_until": "2026-12-04T23:00:00+08:00",
+            "busy_mode": "merge",
+        }
+    ],
+    "romantic_intent": "none",
+    "romantic_tone": False,
+}
 _HISTORY_LIMIT = 30
 _HISTORY_GAP_THRESHOLD = timedelta(minutes=30)
 _MAX_CALENDAR_MINUTES = (datetime.max - datetime.min) // timedelta(minutes=1)
@@ -489,7 +511,11 @@ class PromiseSnapshot(BaseModel):
     validation_basis: AwareDatetime
     date_rules: PromiseDateRules
     active_promises: list[DuePromise] = Field(default_factory=list)
-    prompt_version: Literal["m2a", "m2a-chat", "m3b", "m3b-chat", "m4-chat"] = "m3b-chat"
+    prompt_version: Literal["m2a", "m2a-chat", "m3b", "m3b-chat", "m4-chat", "m5-chat"] = "m3b-chat"
+
+
+def supports_m4(prompt_version: object) -> bool:
+    return prompt_version in ("m4-chat", "m5-chat")
 
 
 _CHAT_EXAMPLE: JsonDict = {
@@ -522,6 +548,10 @@ class ChatOutput(BaseModel):
     cares: list[CareDraft] = Field(default_factory=list)
     commitment_updates: list[CommitmentUpdate] = Field(default_factory=list)
     fact_claims: list[KeyFactClaim] = Field(default_factory=list)
+    relationship_signals: list[RelationshipSignalDraft] = Field(default_factory=list)
+    romantic_intent: RomanticIntent = "none"
+    romantic_tone: StrictBool = False
+    dissatisfaction_message_key: NonEmptyText | None = None
 
     @field_validator("messages", mode="before")
     @classmethod
@@ -545,6 +575,11 @@ class ChatOutput(BaseModel):
         drafts = {message.key: message.text for message in self.messages}
         if len(drafts) != len(self.messages):
             raise ValueError("每条消息的 key 必须唯一。")
+        dissatisfaction = self.dissatisfaction_message_key
+        if dissatisfaction is not None and (
+            self.reply != "now" or not _is_short_draft(drafts, dissatisfaction)
+        ):
+            raise ValueError(f"表达不满须绑定一条不超过 {MAX_MESSAGE_LENGTH} 字的发送消息。")
         for care in self.cares:
             if care.message_key is not None and (
                 self.reply != "now" or not _is_short_draft(drafts, care.message_key)
@@ -802,6 +837,7 @@ def build_chat_prompt(
     stickers: Sequence[tuple[UUID, str]] = (),
     group: bool = False,
     m4: bool = False,
+    social_context: str | None = None,
 ) -> list[Message]:
     if history_limit <= 0:
         raise ValueError("history_limit 必须是正整数。")
@@ -837,6 +873,29 @@ def build_chat_prompt(
     ]
     if relationship is not None:
         context.append(f"你们的关系：{relationship}。")
+    if social_context is not None:
+        context.append(social_context)
+        signal_guidance = (
+            "原话有明确依据时可填 relationship_signals，"
+            "source_id 必须原样使用下方「本轮入站来源」给出的 UUID"
+            "（没有新的入站来源时留空 []，绝不自行编造 ID），可附简短 reason。"
+            f"kind 只能使用以下英文取值：{describe_signal_kinds(CHAT_ALLOWED_SIGNAL_KINDS)}。"
+            "冒犯由独立流程裁决。"
+            f"{BUSY_NOTICE_GUIDANCE}"
+            "romantic_intent 取 none（维持现状，默认）、decline（明确拒绝）、"
+            "accept_ambiguous（愿意进入暧昧）或 accept_dating（愿意确认恋爱）。"
+            "如果要发的话带暧昧意味，romantic_tone 写 true，否则写 false。"
+            "如果其中一条明确表达不满，可用 dissatisfaction_message_key 指向那条 "
+            f"不超过 {MAX_MESSAGE_LENGTH} 字的原话。"
+        )
+        if memory_sources or not proactive:
+            signal_guidance += (
+                "\n没有到期承诺时的 JSON 示例（source_id 换成本轮实际消息 ID）："
+                f"{dumps(_CHAT_SIGNAL_EXAMPLE, ensure_ascii=False)}"
+            )
+        context.append(signal_guidance)
+        if proactive:
+            context.append("主动联系时绝不说让对方内疚的话，也不要催对方回消息。")
     for promise in active_promises:
         kind = "答应" if promise.kind == "promise" else "关心"
         context.append(

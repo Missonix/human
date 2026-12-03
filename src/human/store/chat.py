@@ -41,13 +41,16 @@ from human.mind.chat import ChatLine, PromiseSnapshot
 from human.persona import CharacterPack
 from human.promises.store import advance_pending, get_pending, list_active, list_due
 from human.runtime.schedule import character_phone_available_at
-from human.store import world
+from human.social.models import RelationshipStage
+from human.social.mood import describe_mood_for_peer, mood_glance_multiplier, reply_message_budget
+from human.social.prompt import render_social_context
+from human.store import social, world
 from human.store.db import connect
 from human.store.events import append_event
 from human.world.feeds import PublicMediaObservation
 
 type Mode = Literal["normal", "paused"]
-type Trigger = Literal["read", "later", "rethink", "promise"]
+type Trigger = Literal["read", "later", "rethink", "promise", "proactive"]
 type MailKind = Literal[
     "read", "later", "rethink", "read_receipt", "reconcile", "thought_done", "promise_due"
 ]
@@ -142,6 +145,13 @@ class Thought:
     result: dict[str, object] | None
     input_snapshot: dict[str, object] | None
     skip_reason: SkipReason | None
+    exclusivity_retries: int = 0
+    proactive_impulse_id: UUID | None = None
+    promise_retry_ref: str | None = None
+
+    @property
+    def promise_ref(self) -> str | None:
+        return self.trigger_ref if self.trigger == "promise" else self.promise_retry_ref
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,7 +196,10 @@ async def read_recovery_times(
                 (SELECT max(finished_world_time) FROM public.world_jobs WHERE character_id = s.character_id),
                 (SELECT max(applied_world_time) FROM public.world_jobs WHERE character_id = s.character_id),
                 (SELECT max(finished_world_time) FROM public.memory_jobs WHERE character_id = s.character_id),
-                (SELECT max(applied_world_time) FROM public.memory_jobs WHERE character_id = s.character_id)),
+                (SELECT max(applied_world_time) FROM public.memory_jobs WHERE character_id = s.character_id),
+                (SELECT max(finished_world_time) FROM public.social_jobs WHERE character_id = s.character_id),
+                (SELECT max(applied_world_time) FROM public.social_jobs WHERE character_id = s.character_id),
+                (SELECT max(completed_world_time) FROM public.social_alarms WHERE character_id = s.character_id)),
                 s.world_progress_at
             FROM public.character_state s WHERE s.character_id = %s
             """,
@@ -326,9 +339,10 @@ class ChatTransaction:
                 UPDATE public.thoughts
                 SET status = 'discarded', skip_reason = 'paused', waiting_job_id = NULL,
                     finished_world_time = %s
-                WHERE character_id = %s AND status = 'waiting_world' AND trigger_kind = 'promise'
+                WHERE character_id = %s AND status = 'waiting_world'
+                  AND (trigger_kind = 'promise' OR promise_retry_ref IS NOT NULL)
                   AND decision_id IS NULL
-                RETURNING conversation_id, trigger_ref
+                RETURNING conversation_id, COALESCE(promise_retry_ref, trigger_ref)
                 """,
                 (self.now, self.character_id),
             )
@@ -418,8 +432,11 @@ async def _next_read_time(
         else settings.free_glance_seconds
     )
     body = await world.body_at(tx.conn, tx.character_id, pack, tx.now)
+    mood = await social.current_mood(tx)
     glance = tx.now + timedelta(
-        seconds=rng.uniform(interval.minimum, interval.maximum) * phone_interval_factor(body)
+        seconds=rng.uniform(interval.minimum, interval.maximum)
+        * phone_interval_factor(body)
+        * mood_glance_multiplier(mood, settings.social)
     )
     due = max(glance, quiet_until)
     upcoming = await world.active_schedule_block(tx.conn, tx.character_id, due)
@@ -594,6 +611,9 @@ async def channel_person(
             """,
             (new_id(), tx.character_id, person_id, channel, account_key),
         )
+        await social.ensure_relationship(
+            tx.conn, tx.character_id, person_id, tx.now, config=tx.config.runtime.social
+        )
     else:
         person_id = account[0]
     return person_id
@@ -696,6 +716,10 @@ async def save_inbound(tx: ChatTransaction, item: Inbound, rng: Random) -> bool:
     )
     if not inserted.rowcount:
         return False
+    if room.kind == "private" and sender is not None:
+        if not await social.record_inbound(tx, room.id, message_id, sender, tx.now):
+            await tx.advance_progress()
+            return True
     if sender is not None and policy != UNKNOWN_AUDIENCE:
         await tx.conn.execute(
             """
@@ -746,6 +770,15 @@ async def next_work(
                 FROM public.batches
                 WHERE character_id = %(char)s AND status IN ('planned', 'sending')
                 ORDER BY conversation_id, batch_seq
+            ), due_commitment AS (
+                SELECT conversation_id FROM public.mailbox
+                WHERE character_id = %(char)s AND status = 'pending'
+                  AND kind = 'promise_due' AND due_world_time <= %(now)s
+                UNION ALL
+                SELECT conversation_id FROM public.thoughts
+                WHERE character_id = %(char)s
+                  AND (trigger_kind = 'promise' OR promise_retry_ref IS NOT NULL)
+                  AND status IN ('queued', 'waiting_world', 'running')
             ), ready_work AS (
                 SELECT 'mail' kind, mailbox_id id, due_world_time due, 0 priority, mailbox_seq seq
                 FROM public.mailbox WHERE character_id = %(char)s AND status = 'pending'
@@ -760,13 +793,24 @@ async def next_work(
                     ORDER BY seq_in_batch LIMIT 1
                 ) next WHERE next.status = 'planned'
                 UNION ALL
-                SELECT 'thought', t.thought_id, %(now)s, 2, t.thought_seq
+                SELECT 'thought', t.thought_id, %(now)s,
+                    CASE WHEN t.proactive_impulse_id IS NOT NULL THEN 3 ELSE 2 END, t.thought_seq
                 FROM public.thoughts t WHERE t.character_id = %(char)s AND t.status = 'queued'
                 AND %(world_ready)s AND %(thought_slot_available)s
                 AND NOT EXISTS (
                     SELECT 1 FROM public.thoughts active
                     WHERE active.conversation_id = t.conversation_id AND active.status = 'running'
                 )
+                AND NOT EXISTS (
+                    SELECT 1 FROM public.social_jobs j JOIN public.messages m
+                      ON m.character_id = j.character_id AND m.message_id = j.message_id
+                    WHERE j.character_id = t.character_id AND j.conversation_id = t.conversation_id
+                      AND j.kind = 'offense_check' AND j.status <> 'applied'
+                      AND m.channel_seq <= t.read_watermark_seq
+                )
+                AND (t.proactive_impulse_id IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM due_commitment due WHERE due.conversation_id = t.conversation_id
+                ))
             )
             SELECT kind, id, due FROM ready_work ORDER BY due, priority, seq, id LIMIT 1
             """,
@@ -790,13 +834,18 @@ async def _queue_thought(
     watermark: int,
     read_at: datetime,
     retries: int = 0,
+    *,
+    exclusivity_retries: int = 0,
+    proactive_impulse_id: UUID | None = None,
+    promise_retry_ref: str | None = None,
 ) -> None:
     await tx.conn.execute(
         """
         INSERT INTO public.thoughts (
             thought_id, character_id, conversation_id, trigger_kind, trigger_ref,
-            based_on_version, read_watermark_seq, read_world_time, retry_count, trace_id, status
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'queued')
+            based_on_version, read_watermark_seq, read_world_time, retry_count, trace_id,
+            exclusivity_retries, proactive_impulse_id, promise_retry_ref, status
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'queued')
         ON CONFLICT (conversation_id, trigger_kind, trigger_ref) DO NOTHING
         """,
         (
@@ -810,8 +859,53 @@ async def _queue_thought(
             read_at,
             retries,
             new_trace_id(),
+            exclusivity_retries,
+            proactive_impulse_id,
+            promise_retry_ref,
         ),
     )
+
+
+async def peer_is_blocked(tx: ChatTransaction, room: Room) -> bool:
+    card = await social.current_relationship(tx, room.peer_person_id)
+    return card is not None and card.stage == RelationshipStage.BLOCKED
+
+
+async def queue_proactive_thought(tx: ChatTransaction, room_id: UUID, impulse_id: UUID) -> None:
+    room = await tx.room(room_id)
+    await _queue_thought(
+        tx,
+        room.id,
+        "proactive",
+        str(impulse_id),
+        room.version,
+        room.read_watermark,
+        tx.now,
+        proactive_impulse_id=impulse_id,
+    )
+
+
+async def queue_exclusivity_retry(tx: ChatTransaction, thought: Thought, room: Room) -> bool:
+    if (
+        thought.exclusivity_retries >= 2
+        or room.version != thought.version
+        or await peer_is_blocked(tx, room)
+    ):
+        return False
+    await _queue_thought(
+        tx,
+        room.id,
+        "rethink",
+        str(thought.id),
+        thought.version,
+        thought.watermark,
+        thought.read_at,
+        thought.retries,
+        exclusivity_retries=thought.exclusivity_retries + 1,
+        proactive_impulse_id=thought.proactive_impulse_id,
+        promise_retry_ref=thought.promise_ref,
+    )
+    return True
 
 
 async def read_inbound(tx: ChatTransaction, item: Mail, *, rng: Random) -> bool:
@@ -823,6 +917,9 @@ async def read_inbound(tx: ChatTransaction, item: Mail, *, rng: Random) -> bool:
         await tx.defer_mail(item, available_at)
         return False
     room = await tx.room(item.conversation_id)
+    if await peer_is_blocked(tx, room):
+        await tx.finish_mail(item, superseded=True)
+        return False
     row = await (
         await tx.conn.execute(
             """
@@ -870,6 +967,9 @@ async def process_promise_due(tx: ChatTransaction, item: Mail) -> bool:
 
 async def deliver_read_receipt(tx: ChatTransaction, item: Mail, *, ok: bool) -> None:
     room = await tx.room(item.conversation_id)
+    if await peer_is_blocked(tx, room):
+        await tx.finish_mail(item, superseded=True)
+        return
     if ok:
         await tx.conn.execute(
             """
@@ -891,7 +991,8 @@ async def load_thought(tx: ChatTransaction, thought_id: UUID) -> Thought:
             """
             SELECT conversation_id, trigger_kind, trigger_ref, based_on_version, read_watermark_seq,
                    read_world_time, finished_world_time, retry_count, trace_id, status, result,
-                   input_snapshot, skip_reason
+                   input_snapshot, skip_reason, exclusivity_retries, proactive_impulse_id,
+                   promise_retry_ref
             FROM public.thoughts WHERE character_id = %s AND thought_id = %s
             """,
             (tx.character_id, thought_id),
@@ -905,7 +1006,8 @@ async def queue_retry(tx: ChatTransaction, item: Mail) -> None:
     assert item.kind in ("later", "rethink")
     previous = await load_thought(tx, UUID(item.ref))
     room = await tx.room(item.conversation_id)
-    if room.version != previous.version:
+    if room.version != previous.version or await peer_is_blocked(tx, room):
+        await social.mark_impulse(tx, previous.proactive_impulse_id, "expired")
         await tx.finish_mail(item, superseded=True)
         return
     await _queue_thought(
@@ -917,6 +1019,8 @@ async def queue_retry(tx: ChatTransaction, item: Mail) -> None:
         previous.watermark,
         previous.read_at,
         previous.retries + int(previous.status == "failed"),
+        exclusivity_retries=previous.exclusivity_retries,
+        proactive_impulse_id=previous.proactive_impulse_id,
     )
     await tx.finish_mail(item)
 
@@ -1181,7 +1285,7 @@ async def confirm_selected_sticker(tx: ChatTransaction, outbox_id: UUID) -> None
 
 
 async def _trigger_inbound_ids(tx: ChatTransaction, thought: Thought) -> tuple[UUID, ...]:
-    if thought.trigger == "promise":
+    if thought.promise_ref is not None:
         return ()
     rows = await (
         await tx.conn.execute(
@@ -1206,6 +1310,7 @@ async def _trigger_inbound_ids(tx: ChatTransaction, thought: Thought) -> tuple[U
             )
             SELECT m.message_id FROM public.messages m CROSS JOIN bounds
             WHERE m.character_id = %(char)s AND m.conversation_id = %(room)s
+              AND m.direction = 'inbound'
               AND m.channel_seq > bounds.lower_seq AND m.channel_seq <= bounds.upper_seq
             ORDER BY m.channel_seq
             """,
@@ -1277,6 +1382,20 @@ async def start_thought(
         )
         or UNKNOWN_AUDIENCE
     )
+    if thought.proactive_impulse_id is not None:
+        impulse = await social.read_impulse(tx, thought.proactive_impulse_id)
+        if (
+            impulse is None
+            or impulse.status != "queued"
+            or impulse.conversation_id != room.id
+            or impulse.person_id != room.peer_person_id
+            or not is_visible_to(impulse.audience, room.kind, members)
+        ):
+            audience = UNKNOWN_AUDIENCE
+        else:
+            audience = intersect_audiences((audience, impulse.audience)) or UNKNOWN_AUDIENCE
+            if not impulse.audience.is_general:
+                restricted.append(restricted_source(impulse.cue, impulse.audience))
     if mark_running:
         await tx.conn.execute(
             "UPDATE public.thoughts SET status = 'running' WHERE thought_id = %s", (thought.id,)
@@ -1301,15 +1420,17 @@ async def discard_thought(
     await tx.conn.execute(
         "UPDATE public.thoughts SET status = 'discarded' WHERE thought_id = %s", (thought.id,)
     )
-    if thought.trigger == "promise":
+    if (promise_ref := thought.promise_ref) is not None:
         paused = (
             tx.mode != "normal"
             or thought.skip_reason == "paused"
             or (thought.result or {}).get("was_paused")
         )
-        await advance_pending(tx, room.id, thought.trigger_ref, "pause" if paused else "version")
+        await advance_pending(tx, room.id, promise_ref, "pause" if paused else "version")
     elif retry_ordinary and room.version == thought.version:
         await tx.schedule(room.id, "rethink", str(thought.id))
+    else:
+        await social.mark_impulse(tx, thought.proactive_impulse_id, "expired")
 
 
 async def prepare_thought(
@@ -1317,20 +1438,27 @@ async def prepare_thought(
 ) -> tuple[PromiseSnapshot, dict[str, object]] | None:
     thought = inputs.thought
     skip: SkipReason | None = None
-    if thought.trigger == "promise":
-        pending = await get_pending(tx, thought.conversation_id, thought.trigger_ref)
+    card = await social.current_relationship(tx, inputs.room.peer_person_id)
+    if card is not None and card.stage == RelationshipStage.BLOCKED:
+        await discard_thought(tx, thought, inputs.room, retry_ordinary=False)
+        return None
+    promise_ref = thought.promise_ref
+    if promise_ref is not None:
+        pending = await get_pending(tx, thought.conversation_id, promise_ref)
         due = [pending] if pending is not None else []
         if pending is None:
             skip = "stale"
-    else:
+    elif thought.proactive_impulse_id is None:
         due = await list_due(tx, thought.conversation_id)
+    else:
+        due = []
     if skip is None and (tx.mode != "normal" or (thought.result or {}).get("was_paused")):
         skip = "paused"
     promises = PromiseSnapshot(
         due_promises=due,
         validation_basis=tx.now,
         date_rules=tx.config.runtime.promise_dates,
-        prompt_version="m4-chat",
+        prompt_version="m5-chat",
         active_promises=await list_active(tx, thought.conversation_id),
     )
     snapshot: dict[str, object] = {
@@ -1339,7 +1467,6 @@ async def prepare_thought(
         "world_time": tx.now.isoformat(),
         "activity": activity,
         "message_ids": [str(value) for value in inputs.message_ids],
-        "restricted_sources": list(inputs.restricted_sources),
         "based_on_version": thought.version,
         "read_watermark_seq": thought.watermark,
         "trigger_inbound_message_ids": [str(value) for value in inputs.trigger_inbound_message_ids],
@@ -1349,12 +1476,51 @@ async def prepare_thought(
         "required_audience_ids": [str(value) for value in inputs.audience.audience_person_ids],
         **promises.model_dump(mode="json"),
     }
+    mood = await social.current_mood(tx)
+    social_config = tx.config.runtime.social
+    social_sources: list[tuple[str, AudiencePolicy]] = []
+    if card is not None:
+        snapshot["social_context"] = render_social_context(
+            card,
+            mood,
+            now=tx.now,
+            target_scene=inputs.room.kind,
+            target_members=inputs.members,
+            config=social_config,
+            imprints=await social.read_imprints(tx, card.person_id),
+            romantic_partner_id=await social.romantic_partner(tx.conn, tx.character_id),
+            exclusivity_retry=thought.exclusivity_retries > 0,
+            restricted=social_sources,
+        )
+    else:
+        mood_text = describe_mood_for_peer(
+            mood, inputs.room.kind, inputs.members, config=social_config, restricted=social_sources
+        )
+        budget = reply_message_budget(mood, RelationshipStage.STRANGER, social_config)
+        snapshot["social_context"] = f"你这会儿{mood_text}\n{budget.guidance}"
+    snapshot["restricted_sources"] = [
+        *inputs.restricted_sources,
+        *(restricted_source(text, audience) for text, audience in social_sources),
+    ]
+    snapshot["exclusivity_retry"] = thought.exclusivity_retries > 0
+    if thought.proactive_impulse_id is not None:
+        impulse = await social.read_impulse(tx, thought.proactive_impulse_id)
+        if impulse is None or not is_visible_to(impulse.audience, inputs.room.kind, inputs.members):
+            await discard_thought(tx, thought, inputs.room, retry_ordinary=False)
+            return None
+        snapshot.update(
+            proactive_impulse_id=str(impulse.id),
+            proactive_cue="你刚冒出个主动联系对方的念头" + f"「{' '.join(impulse.cue.split())}」。",
+            proactive_visibility_scope=impulse.audience.visibility_scope,
+            proactive_source_scene=impulse.audience.source_scene,
+            proactive_audience_ids=[str(value) for value in impulse.audience.audience_person_ids],
+        )
     if skip is not None:
-        if thought.trigger == "promise":
+        if promise_ref is not None:
             await advance_pending(
                 tx,
                 thought.conversation_id,
-                thought.trigger_ref,
+                promise_ref,
                 "pause" if skip == "paused" else "version",
             )
         await complete_thought(tx, thought, {}, snapshot, skip_reason=skip)
@@ -1404,13 +1570,15 @@ async def fail_thought(tx: ChatTransaction, intent: Thought, reason: str) -> Non
         """,
         (intent.id,),
     )
-    if intent.trigger == "promise":
+    if (promise_ref := intent.promise_ref) is not None:
+        await advance_pending(tx, intent.conversation_id, promise_ref, "failed")
         return
     if intent.retries < 2:
         due = tx.now + timedelta(seconds=tx.config.runtime.rethink_seconds)
         await tx.schedule(intent.conversation_id, "rethink", str(intent.id), due)
     else:
         await tx.event(EventType.THOUGHT_GAVE_UP, thought_id=str(intent.id), reason=reason)
+        await social.mark_impulse(tx, intent.proactive_impulse_id, "abandoned")
 
 
 async def reset_thoughts(tx: ChatTransaction) -> None:

@@ -46,9 +46,20 @@ if TYPE_CHECKING:
 
 type PendingOutcome = Literal["pause", "version", "failed"]
 type CancellationReason = Literal[
-    "version", "pause", "restart_unstarted", "earlier_entry", "restart_partial", "commitment_change"
+    "version",
+    "pause",
+    "restart_unstarted",
+    "earlier_entry",
+    "restart_partial",
+    "commitment_change",
+    "romantic_exclusivity",
+    "relationship_blocked",
+    "care_ineligible",
+    "proactive_expired",
 ]
-type OutboxOutcome = CancellationReason | Literal["confirmed", "uncertain", "failed"]
+type OutboxOutcome = (
+    CancellationReason | Literal["confirmed", "uncertain", "failed", "exclusivity_rethink"]
+)
 
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _OUTCOME_TERMS = frozenset(("结果", "情况", "进展"))
@@ -293,6 +304,35 @@ async def settle_outbox(
 ) -> bool:
     if promise_id is None:
         return False
+    if outcome == "exclusivity_rethink":
+        # The rejected outbox cannot be delivered. Its replacement thought owns
+        # the same round, so release the claim without spending an attempt.
+        updated = await tx.conn.execute(
+            """
+            UPDATE public.promises p SET status = 'pending', asking_outbox_id = NULL, asking_run_seq = NULL
+            FROM public.outbox o
+            WHERE p.character_id = %s AND p.promise_id = %s AND p.asking_outbox_id = %s
+                AND p.status = 'asking' AND p.asking_run_seq = p.run_seq
+                AND o.character_id = p.character_id AND o.outbox_id = p.asking_outbox_id
+                AND o.fulfills_promise_run_seq = p.run_seq AND o.status = 'cancelled'
+            """,
+            (tx.character_id, promise_id, outbox_id),
+        )
+        return updated.rowcount == 1
+    if outcome in ("care_ineligible", "relationship_blocked"):
+        updated = await tx.conn.execute(
+            """
+            UPDATE public.promises
+            SET status = CASE WHEN kind = 'care' THEN 'skipped' ELSE 'cancelled' END,
+                asking_outbox_id = NULL, asking_run_seq = NULL
+            WHERE character_id = %s AND promise_id = %s AND asking_outbox_id = %s
+              AND status IN ('asking', 'awaiting') AND asking_run_seq = run_seq
+            """,
+            (tx.character_id, promise_id, outbox_id),
+        )
+        if updated.rowcount:
+            await _remove_alarms(tx, promise_id)
+        return updated.rowcount == 1
     if outcome == "confirmed":
         updated = await tx.conn.execute(
             """
@@ -321,6 +361,25 @@ async def settle_outbox(
         )
         return updated.rowcount == 1
     return await _reschedule(tx, promise_id, outcome, outbox_id=outbox_id)
+
+
+async def care_is_ineligible(tx: ChatTransaction, promise_id: UUID | None) -> bool:
+    if promise_id is None:
+        return False
+    row = await (
+        await tx.conn.execute(
+            """
+            SELECT 1 FROM public.promises p
+            JOIN public.conversations c USING (character_id, conversation_id)
+            JOIN public.people peer
+              ON peer.character_id = c.character_id AND peer.person_id = c.peer_person_id
+            WHERE p.character_id = %s AND p.promise_id = %s AND p.kind = 'care'
+              AND peer.relationship_tier = 'stranger'
+            """,
+            (tx.character_id, promise_id),
+        )
+    ).fetchone()
+    return row is not None
 
 
 async def _reschedule(
@@ -684,6 +743,7 @@ async def _receipt_sources(
                         THEN (d.input_snapshot -> 'trigger_inbound_message_ids') ? source.message_id::text
                         ELSE (d.input_snapshot -> 'message_ids') ? source.message_id::text
                             AND t.trigger_kind <> 'promise'
+                            AND t.promise_retry_ref IS NULL
                             AND source.channel_seq <= t.read_watermark_seq
                             AND source.channel_seq > coalesce((
                                 SELECT max(previous.read_watermark_seq) FROM public.thoughts previous
@@ -876,6 +936,7 @@ async def _register_evidence(
     )
     promise_id = decision.promise_id
     created = False
+    can_schedule = False
     if decision.action == "ambiguous":
         await tx.event(
             EventType.PROMISE_DEDUPLICATION_AMBIGUOUS,
@@ -892,24 +953,36 @@ async def _register_evidence(
                 INSERT INTO public.promises (
                     promise_id, character_id, conversation_id, person_id, topic, topic_key,
                     when_text, due_world_time, status, dedupe_key, kind
-                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'pending',%s,%s)
-                ON CONFLICT (dedupe_key) DO NOTHING RETURNING promise_id
+                ) SELECT %(id)s, %(character)s, %(room)s, %(person)s, %(topic)s, %(topic_key)s,
+                    %(when)s, %(due)s,
+                    CASE
+                        WHEN r.stage = 'blocked' AND %(kind)s = 'promise' THEN 'cancelled'
+                        WHEN r.stage IN ('cold', 'disgusted', 'blocked') AND %(kind)s = 'care'
+                            THEN 'skipped'
+                        ELSE 'pending'
+                    END,
+                    %(dedupe)s, %(kind)s
+                FROM (SELECT 1) AS source
+                LEFT JOIN public.relationships r
+                  ON r.character_id = %(character)s AND r.person_id = %(person)s
+                ON CONFLICT (dedupe_key) DO NOTHING RETURNING promise_id, status
                 """,
-                (
-                    new_id(),
-                    tx.character_id,
-                    conversation_id,
-                    person_id,
-                    topic,
-                    topic_key,
-                    when,
-                    due,
-                    dedupe_key,
-                    kind,
-                ),
+                {
+                    "id": new_id(),
+                    "character": tx.character_id,
+                    "room": conversation_id,
+                    "person": person_id,
+                    "topic": topic,
+                    "topic_key": topic_key,
+                    "when": when,
+                    "due": due,
+                    "dedupe": dedupe_key,
+                    "kind": kind,
+                },
             )
         ).fetchone()
         created = inserted is not None
+        can_schedule = inserted is not None and inserted[1] == "pending"
         if inserted is None:
             inserted = await (
                 await tx.conn.execute(
@@ -920,9 +993,9 @@ async def _register_evidence(
         assert inserted is not None
         promise_id = inserted[0]
     assert promise_id is not None
-    if created:
+    if can_schedule:
         await tx.schedule(conversation_id, "promise_due", f"{promise_id}:1", due)
-    else:
+    if not created:
         await _promote_care(tx, promise_id, kind)
         await tx.event(
             EventType.PROMISE_DEDUPLICATED, promise_id=str(promise_id), source_id=str(source_id)

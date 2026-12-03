@@ -5,7 +5,7 @@ from datetime import datetime
 from uuid import UUID
 
 from human.config import SocialConfig
-from human.memory.models import TargetScene
+from human.memory.models import AudiencePolicy, TargetScene
 from human.memory.privacy import is_visible_to
 from human.social.models import (
     MoodState,
@@ -44,9 +44,12 @@ def render_social_context(
     proactive: bool = False,
     proactive_cue: ProactiveCandidate | None = None,
     has_due_promise: bool = False,
+    restricted: list[tuple[str, AudiencePolicy]] | None = None,
 ) -> str:
     """Render one peer's social context after filtering source-derived text."""
-    description = describe_mood_for_peer(mood, target_scene, target_members, config=config)
+    description = describe_mood_for_peer(
+        mood, target_scene, target_members, config=config, restricted=restricted
+    )
     budget = reply_message_budget(mood, card.stage, config)
     lines = [
         _RELATIONSHIP_DESCRIPTIONS[card.stage],
@@ -55,7 +58,10 @@ def render_social_context(
     ]
     for imprint in active_imprints(imprints, now):
         if is_visible_to(imprint.audience, target_scene, target_members):
-            lines.append(f"你还记得那时的感受「{' '.join(imprint.text.split())}」。")
+            text = " ".join(imprint.text.split())
+            lines.append(f"你还记得那时的感受「{text}」。")
+            if restricted is not None and not imprint.audience.is_general:
+                restricted.append((text, imprint.audience))
     if romantic_partner_id == card.person_id:
         lines.append("你现在唯一的感情对象就是对方。")
     elif romantic_partner_id is not None:

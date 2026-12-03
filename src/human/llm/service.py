@@ -183,8 +183,16 @@ class LLM:
         output: type[Output],
         trace_id: str | None = None,
         purpose: str | None = None,
+        single_attempt: bool = False,
     ) -> LLMResult[Output]:
-        return await self._call(route, messages, output, trace_id=trace_id, purpose=purpose)
+        return await self._call(
+            route,
+            messages,
+            output,
+            trace_id=trace_id,
+            purpose=purpose,
+            single_attempt=single_attempt,
+        )
 
     async def probe[Output: BaseModel](
         self,

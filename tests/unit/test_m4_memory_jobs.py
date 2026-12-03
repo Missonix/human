@@ -19,6 +19,7 @@ from human.memory.models import (
 )
 from human.memory.privacy import SELF_AUDIENCE
 from human.runtime.memory_jobs import _ConsolidateReply, _DigestReply, run_memory_job
+from human.social import DIGEST_ALLOWED_SIGNAL_KINDS, SignalKind
 from human.store import memory_jobs
 from human.store.chat import ChatTransaction
 
@@ -140,3 +141,33 @@ def test_memory_job_reply_examples_validate_and_show_nested_schemas() -> None:
     assert digest.episodes and digest.facts and digest.terms and digest.person_mentions
     assert digest.commitments and digest.commitment_updates
     assert consolidated.episodes and consolidated.impressions
+
+
+@pytest.mark.asyncio
+async def test_digest_model_receives_the_admitted_relationship_signal_vocabulary() -> None:
+    now = datetime(2026, 12, 3, 10, 10, tzinfo=TZ)
+    llm = Mock(spec=LLM)
+    llm.has_fake_script.return_value = True
+    llm.call.return_value = SimpleNamespace(output=_DigestReply(relationship_signals=()))
+    work = memory_jobs.MemoryWork(
+        MemoryJob(uuid4(), "digest", "digest:test", now, conversation_id=uuid4()),
+        {
+            "audience": memory_jobs.audience_payload(SELF_AUDIENCE),
+            "messages": [],
+            "commitment_handles": {},
+        },
+        "固定角色前缀",
+    )
+
+    await run_memory_job(llm, None, work)
+
+    llm.call.assert_awaited_once()
+    request = llm.call.await_args.kwargs
+    assert request["route"] == request["purpose"] == "digest"
+    text = request["messages"][0]["content"]
+    assert all(f"{kind.value}（" in text for kind in DIGEST_ALLOWED_SIGNAL_KINDS)
+    assert all(kind.value not in text for kind in set(SignalKind) - DIGEST_ALLOWED_SIGNAL_KINDS)
+    assert "busy_until" in text and "busy_mode" in text
+    digest_example = request["output"].model_config["json_schema_extra"]["example"]
+    [signal] = request["output"].model_validate(digest_example).relationship_signals
+    assert signal.kind == SignalKind.BUSY_NOTICE and signal.busy_until is not None

@@ -379,8 +379,8 @@ async def test_migrate_then_world_init_preserves_legacy_history_and_mode(
     await _create_legacy_history(legacy.config, tmp_path / "legacy-migrations", progress)
     migrate_cmd = _invoke("db", "migrate", "--config", str(legacy.path))
     assert migrate_cmd.exit_code == 0, migrate_cmd.output
-    assert "已执行 2 项迁移" in migrate_cmd.output
-    assert await _snapshot_counts(legacy.config) == (2, 0, 0, 0)
+    assert "已执行 3 项迁移" in migrate_cmd.output
+    assert await _snapshot_counts(legacy.config) == (3, 0, 0, 0)
     missing_world = _invoke("timeline", "--config", str(legacy.path))
     assert missing_world.exit_code != 0
     assert "请先运行 humanctl world init" in missing_world.output
@@ -490,7 +490,7 @@ async def test_upgrade_recovers_a_legacy_lookup_that_finished_without_a_receipt(
             )
         ).fetchall()
     async with connect(config) as conn:
-        assert await migrate(conn) == (6, 7)
+        assert await migrate(conn) == (6, 7, 8)
         [(character_id,)] = await (
             await conn.execute("SELECT id FROM public.characters")
         ).fetchall()
@@ -532,7 +532,7 @@ async def test_world_jobs_and_anchors_require_references_from_the_same_character
     other_id = new_id()
     block_id = new_id()
     async with connect(legacy.config) as conn:
-        assert await migrate(conn) == (6, 7)
+        assert await migrate(conn) == (6, 7, 8)
         (character,) = await (await conn.execute("SELECT id FROM public.characters")).fetchall()
         character_id = character[0]
         async with conn.transaction():

@@ -62,8 +62,11 @@ from human.social.scoring import (
     settle_inbound,
     settle_neglect_interval,
 )
+from human.social.vocabulary import CHAT_ALLOWED_SIGNAL_KINDS, DIGEST_ALLOWED_SIGNAL_KINDS
 
 __all__ = [
+    "CHAT_ALLOWED_SIGNAL_KINDS",
+    "DIGEST_ALLOWED_SIGNAL_KINDS",
     "MAX_ACTIVE_IMPRINTS",
     "OFFENSE_SIGNAL_KINDS",
     "MoodState",

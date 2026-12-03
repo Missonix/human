@@ -474,7 +474,13 @@ async def _initialize(conn: _Admin, config: Config, world: AdvanceResult) -> Non
                 """,
                 (character_id, world_time),
             )
-            await seed_world(conn, character_id, world, config.character_pack)
+            await seed_world(
+                conn,
+                character_id,
+                world,
+                config.character_pack,
+                social_config=config.runtime.social,
+            )
             await append_event(
                 conn,
                 character_id=character_id,

@@ -330,7 +330,7 @@ async def test_new_database_seeds_npcs_and_slang_idempotently(
 ) -> None:
     db = await database_factory()
     async with connect(db.config) as conn:
-        assert await migration_status(conn) == (7, 7)
+        assert await migration_status(conn) == (8, 8)
     await _assert_preserves_runtime_state(db)
 
 
@@ -345,7 +345,7 @@ async def test_upgrade_0006_backfills_audiences_and_legacy_promise_rounds(
     assert "db migrate" in blocked.output
     upgraded = _invoke("db", "migrate", "--config", str(db.path))
     assert upgraded.exit_code == 0, upgraded.output
-    assert "已执行 1 项迁移" in upgraded.output
+    assert "已执行 2 项迁移" in upgraded.output
     async with connect(db.config) as conn:
         assert await (
             await conn.execute("SELECT count(*) FROM public.learned_terms")
@@ -423,7 +423,7 @@ async def test_upgrade_0005_then_world_init_seeds_both_layers(
     await _legacy_character(db.config, tmp_path / "0005", 5)
     upgraded = _invoke("db", "migrate", "--config", str(db.path))
     assert upgraded.exit_code == 0, upgraded.output
-    assert "已执行 2 项迁移" in upgraded.output
+    assert "已执行 3 项迁移" in upgraded.output
     async with connect(db.config) as conn:
         assert await (
             await conn.execute(
@@ -617,7 +617,7 @@ async def test_upgrade_0006_removes_other_peers_anchor_from_private_intention_su
                     "sent_at": sent_at,
                 },
             )
-        assert await migrate(conn) == (7,)
+        assert await migrate(conn) == (7, 8)
         summary = f"在{location}{title}。"
         row = await (
             await conn.execute(
@@ -911,7 +911,7 @@ async def test_upgrade_0006_digest_reuses_the_source_of_a_rescheduled_legacy_pro
         db.config, character, original="周四去医院复诊", topic="复诊", read_at=monday, due=thursday
     )
     async with connect(db.config) as conn:
-        assert await migrate(conn) == (7,)
+        assert await migrate(conn) == (7, 8)
         assert await (
             await conn.execute(
                 "SELECT count(*) FROM public.promise_message_sources WHERE promise_id = %s",
@@ -1021,7 +1021,7 @@ async def test_upgrade_0006_pins_legacy_promise_before_reversed_digest_and_repla
         due=thursday,
     )
     async with connect(db.config) as conn:
-        assert await migrate(conn) == (7,)
+        assert await migrate(conn) == (7, 8)
         assert await (
             await conn.execute(
                 """
@@ -1875,8 +1875,8 @@ async def test_upgrade_rebuilds_pending_schedule_without_private_plan_in_model_i
             ),
         )
     async with connect(db.config) as conn:
-        assert await migrate(conn) == (7,)
-        assert await migration_status(conn) == (7, 7)
+        assert await migrate(conn) == (7, 8)
+        assert await migration_status(conn) == (8, 8)
         assert await (
             await conn.execute(
                 """

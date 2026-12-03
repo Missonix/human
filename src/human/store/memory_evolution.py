@@ -32,6 +32,7 @@ from human.memory.privacy import PUBLIC_AUDIENCE
 from human.memory.tokenizer import contains_normalized_term, normalize_term
 from human.store.chat import ChatTransaction
 from human.store.memory import facts_at, policy_from_row, policy_values, read_terms
+from human.store.social import ensure_relationship
 from human.world.feeds import rsshub_source_key
 
 type _Connection = AsyncConnection[TupleRow]
@@ -464,6 +465,9 @@ async def _update_people(tx: ChatTransaction, observations: Sequence[InboundObse
             ),
         )
         if change.event is not None:
+            await ensure_relationship(
+                tx.conn, tx.character_id, profile.person_id, tx.now, config=tx.config.runtime.social
+            )
             await tx.conn.execute(
                 "UPDATE public.people SET status = 'active' WHERE character_id = %s AND person_id = %s",
                 (tx.character_id, profile.person_id),

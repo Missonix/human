@@ -28,9 +28,9 @@ def _baseline(body: BodyState, now: datetime) -> tuple[float, float, float]:
     pain = body.period_pain == "high"
     ill = body.illness is not None and body.illness.started_at <= now < body.illness.expected_end_at
     return (
-        _bounded(-0.20 * fatigue - 0.25 * hunger - 0.15 * cold - 0.18 * pain - 0.22 * ill),
-        _bounded(0.08 * daylight - 0.25 * fatigue - 0.25 * hunger - 0.20 * cold - 0.22 * pain),
-        _bounded(0.28 * daylight - 0.70 * fatigue - 0.12 * hunger - 0.12 * pain - 0.20 * ill),
+        _bounded(-0.10 * fatigue - 0.10 * hunger - 0.08 * cold - 0.14 * pain - 0.22 * ill),
+        _bounded(0.06 * daylight - 0.10 * fatigue - 0.10 * hunger - 0.08 * cold - 0.16 * pain),
+        _bounded(0.08 * daylight - 0.22 * fatigue - 0.04 * hunger - 0.06 * pain - 0.20 * ill),
     )
 
 
@@ -240,6 +240,7 @@ def describe_mood_for_peer(
     target_members: frozenset[UUID] | None,
     *,
     config: SocialConfig | None = None,
+    restricted: list[tuple[str, AudiencePolicy]] | None = None,
 ) -> str:
     settings = config.mood if config is not None else SocialMoodConfig()
 
@@ -260,5 +261,7 @@ def describe_mood_for_peer(
     if mood.reason and is_visible_to(mood.audience, target_scene, target_members):
         reason = " ".join(mood.reason.split())
         if reason:
+            if restricted is not None and not mood.audience.is_general:
+                restricted.append((reason, mood.audience))
             return f"{description}。影响你心情的事是「{reason}」。"
     return f"{description}。"

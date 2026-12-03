@@ -584,7 +584,7 @@ type RequestMatch = tuple[str | None, str | None]
 
 
 class FakeResponseMissing(LLMUnavailable):
-    """The fixture has no script for this world request."""
+    """The fixture has no scripted response for this optional request."""
 
 
 class FakeProvider:
@@ -605,10 +605,14 @@ class FakeProvider:
         key = request.route, request.purpose
         steps = self._by_request.get(key)
         if steps is None:
-            if self.is_world_request(request) or self.is_memory_request(request):
+            if (
+                self.is_world_request(request)
+                or self.is_memory_request(request)
+                or self.is_offense_request(request)
+            ):
                 raise FakeResponseMissing(f"假模型没有 {request.route}/{request.purpose} 的脚本。")
             steps = self._outcomes
-        if not steps and self.is_memory_request(request):
+        if not steps and (self.is_memory_request(request) or self.is_offense_request(request)):
             raise FakeResponseMissing(f"假模型没有剩余的 {request.route}/{request.purpose} 脚本。")
         if not steps:
             raise AssertionError(f"假模型脚本已用尽：{request.route}/{request.purpose}。")
@@ -633,6 +637,10 @@ class FakeProvider:
             ("digest", "digest"),
             ("consolidate", "consolidate"),
         )
+
+    @staticmethod
+    def is_offense_request(request: Request) -> bool:
+        return (request.route, request.purpose) == ("offense_check", "offense_check")
 
     def has_script(self, route: str | None, purpose: str | None) -> bool:
         return (route, purpose) in self._by_request

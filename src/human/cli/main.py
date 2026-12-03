@@ -10,6 +10,7 @@ from pathlib import Path
 from re import fullmatch
 from time import monotonic
 from typing import Annotated, Literal, TypedDict, cast
+from uuid import UUID
 
 import typer
 from psycopg import AsyncConnection, Error
@@ -33,7 +34,8 @@ from human.runtime.blind_group import DEFAULT_MEMBER_MODEL, run_blind_group
 from human.runtime.blind_interactive import DEFAULT_PEER_MODEL, run_blind_interactive
 from human.runtime.fake import TerminalFakeProvider
 from human.runtime.life import Life, TimeJump, start_runtime, switch_mode
-from human.store.chat import Inbound, Mode
+from human.store import social
+from human.store.chat import ChatTransaction, Inbound, Mode, read_recovery_times
 from human.store.events import append_event
 from human.store.memory_seed import seed_memory
 from human.store.migrate import migrate, migration_status
@@ -50,6 +52,8 @@ world_commands = typer.Typer(no_args_is_help=True)
 app.add_typer(world_commands, name="world")
 memory_commands = typer.Typer(no_args_is_help=True)
 app.add_typer(memory_commands, name="memory")
+relationship_commands = typer.Typer(no_args_is_help=True)
+app.add_typer(relationship_commands, name="relationship")
 llm_commands = typer.Typer(no_args_is_help=True)
 app.add_typer(llm_commands, name="llm")
 
@@ -201,7 +205,11 @@ async def _init_world(config: Config) -> bool:
         async with startup.check(config) as conn, conn.transaction():
             character_id, _, _, _ = await startup.character_state(conn, config.character)
             return await initialize_world(
-                conn, character_id, pack, seed=configured_world_seed(config.random.seed)
+                conn,
+                character_id,
+                pack,
+                seed=configured_world_seed(config.random.seed),
+                social_config=config.runtime.social,
             )
 
 
@@ -220,7 +228,9 @@ async def _init_memory(config: Config) -> None:
             if applied != total:
                 raise ConfigError("请先运行 humanctl db migrate，再初始化记忆种子。")
             character_id, _, _, _ = await startup.character_state(conn, config.character)
-            await seed_memory(conn, character_id, config.character_pack)
+            await seed_memory(
+                conn, character_id, config.character_pack, social_config=config.runtime.social
+            )
 
 
 @memory_commands.command("init")
@@ -229,6 +239,99 @@ def memory_init(ctx: typer.Context, config: ConfigOption = None) -> None:
     with _command_errors():
         _run_command(_init_memory(_config(ctx, config)))
         typer.echo("已补齐记忆种子。")
+
+
+async def _relationship_command(
+    config: Config, person: str, action: Literal["show", "explain", "cancel-unfriend"]
+) -> None:
+    clock = RealClock()
+    with clock.no_park("管理关系卡"):
+        async with startup.check(config) as conn, conn.transaction():
+            if action != "cancel-unfriend":
+                await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            character_id, mode, progress, _ = await startup.character_state(conn, config.character)
+            now = progress
+            if action == "cancel-unfriend":
+                await conn.execute(
+                    "SELECT mode FROM public.character_state WHERE character_id = %s FOR UPDATE",
+                    (character_id,),
+                )
+                now, _ = await read_recovery_times(conn, character_id)
+                if config.clock.mode == ClockMode.REAL:
+                    now = max(now, clock.now())
+            tx = ChatTransaction(conn, character_id, config, now, mode)
+            matches = await (
+                await conn.execute(
+                    """
+                    SELECT p.person_id, p.display_name
+                    FROM public.people p JOIN public.relationships r USING (character_id, person_id)
+                    WHERE p.character_id = %s
+                      AND (p.person_id::text = %s OR p.npc_key = %s OR p.display_name = %s)
+                    LIMIT 2
+                    """,
+                    (character_id, person, person, person),
+                )
+            ).fetchall()
+            if not matches:
+                raise ConfigError("找不到对应的关系卡。")
+            if len(matches) > 1:
+                raise ConfigError("有多个同名人物，请使用人物 UUID 或 NPC 键。")
+            person_id: UUID
+            person_id, display_name = matches[0]
+            if action == "cancel-unfriend":
+                changed = await social.cancel_pending_unfriend(tx, person_id)
+                typer.echo("已撤回待执行的删好友。" if changed else "没有可撤回的删好友。")
+                return
+
+            card = await social.current_relationship(tx, person_id)
+            assert card is not None
+            typer.echo(f"{display_name}（{person_id}）  {card.stage.value}")
+            typer.echo(
+                f"熟悉 {card.familiarity:.2f}  好感 {card.affection:.2f}  "
+                f"信任 {card.trust:.2f}/{card.trust_ceiling:.2f}"
+            )
+            typer.echo(
+                f"恋爱资格 {'有' if card.eligible_for_romance else '无'}  "
+                f"习惯联系间隔 {card.baseline_contact_hours:g} 小时  "
+                f"未豁免沉默 {card.unexcused_silent_hours:g} 小时"
+            )
+            for name, at in (
+                ("上次来信", card.last_inbound_at),
+                ("上次送达", card.last_outbound_at),
+                ("表达不满", card.dissatisfaction_warned_at),
+                ("心理拉黑", card.blocked_at),
+                ("待删好友", card.pending_unfriend_at),
+                ("撤回删好友", card.unfriend_cancelled_at),
+                ("已删好友", card.unfriended_at),
+            ):
+                if at is not None:
+                    typer.echo(f"{name}  {_beijing_time(at)}")
+            if action == "explain":
+                for line in await social.explain_relationship(tx, person_id):
+                    typer.echo(line)
+
+
+@relationship_commands.command("show")
+def relationship_show(ctx: typer.Context, person: str, config: ConfigOption = None) -> None:
+    """查看人物关系卡。人物可用 UUID、NPC 键或显示名称。"""
+    with _command_errors():
+        _run_command(_relationship_command(_config(ctx, config), person, "show"))
+
+
+@relationship_commands.command("explain")
+def relationship_explain(ctx: typer.Context, person: str, config: ConfigOption = None) -> None:
+    """按时间查看关系评分、阶段及每项变更的来源。"""
+    with _command_errors():
+        _run_command(_relationship_command(_config(ctx, config), person, "explain"))
+
+
+@relationship_commands.command("cancel-unfriend")
+def relationship_cancel_unfriend(
+    ctx: typer.Context, person: str, config: ConfigOption = None
+) -> None:
+    """撤回仍在等待执行的删好友。"""
+    with _command_errors():
+        _run_command(_relationship_command(_config(ctx, config), person, "cancel-unfriend"))
 
 
 async def _database_timeline(config: Config, cutoff: datetime | None) -> Timeline:
@@ -519,9 +622,10 @@ async def _terminal_line(life: Life, name: str, line: str) -> bool:
 
 def _show_chat_activity(activity: Activity) -> None:
     when = activity.delivered_world_time.astimezone(TZ)
-    content = (
-        f"已读（至第 {activity.up_to_seq} 条）" if activity.kind == "read" else activity.content
-    )
+    content = {
+        "read": f"已读（至第 {activity.up_to_seq} 条）",
+        "unfriend": "删除好友",
+    }.get(activity.kind, activity.content)
     display_name = activity.display_name or load_character().voice.display_name
     typer.echo(f"[{when:%m-%d %H:%M}] {display_name}：{content}")
 

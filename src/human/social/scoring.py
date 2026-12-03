@@ -100,7 +100,7 @@ def romantic_slot_available(person_id: UUID, romantic_slot_person_id: UUID | Non
 def can_enter_blocked(
     card: RelationshipCard,
     kind: SignalKind,
-    now: datetime,
+    event_time: datetime,
     config: SocialConfig,
     *,
     affection_after: float,
@@ -110,7 +110,7 @@ def can_enter_blocked(
     if kind == SignalKind.SEVERE_ABUSE and card.stage in _UNCLOSE_STAGES:
         return True
     warned_at = card.dissatisfaction_warned_at
-    if warned_at is None or warned_at > now:
+    if warned_at is None or event_time <= warned_at:
         return False
     return (card.stage == RelationshipStage.DISGUSTED and kind in _HARM_SIGNALS) or (
         affection_after <= config.stages.blocked_enter_affection
@@ -227,9 +227,11 @@ def _negative_stage(
     now: datetime,
     config: SocialConfig,
     history: tuple[RelationshipChange, ...],
+    *,
+    event_time: datetime,
 ) -> tuple[RelationshipStage, str] | None:
     stage, stages = card.stage, config.stages
-    if can_enter_blocked(before, kind, now, config, affection_after=card.affection):
+    if can_enter_blocked(before, kind, event_time, config, affection_after=card.affection):
         bypass = kind == SignalKind.SEVERE_ABUSE and stage in _UNCLOSE_STAGES
         return RelationshipStage.BLOCKED, "severe_abuse_direct" if bypass else "warned_and_worsened"
     if kind == SignalKind.BREAKUP and stage in ROMANTIC_STAGES:
@@ -304,10 +306,11 @@ def _stage_after(
     config: SocialConfig,
     history: tuple[RelationshipChange, ...],
     *,
+    event_time: datetime,
     romantic_intent: RomanticIntent = "none",
     romantic_slot_person_id: UUID | None = None,
 ) -> tuple[RelationshipStage, str]:
-    negative = _negative_stage(before, card, kind, now, config, history)
+    negative = _negative_stage(before, card, kind, now, config, history, event_time=event_time)
     if negative is not None:
         return negative
 
@@ -352,6 +355,7 @@ def _apply_score(
     scores: tuple[float, float, float],
     history: tuple[RelationshipChange, ...] = (),
     *,
+    event_time: datetime,
     reason: str | None = None,
     weight: float = 1.0,
     romantic_intent: RomanticIntent = "none",
@@ -379,6 +383,7 @@ def _apply_score(
         now,
         config,
         history,
+        event_time=event_time,
         romantic_intent=romantic_intent,
         romantic_slot_person_id=romantic_slot_person_id,
     )
@@ -446,6 +451,7 @@ def apply_relationship_signal(
     now: datetime,
     config: SocialConfig,
     *,
+    event_time: datetime | None = None,
     history: Iterable[RelationshipChange] = (),
     recent_praise_count: int | None = None,
     lifetime_praise_affection: float | None = None,
@@ -457,29 +463,30 @@ def apply_relationship_signal(
 ) -> RelationshipResult:
     """Score a newly admitted signal using the already applied ledger history.
 
-    Call after source authorization (including the sole offense verdict), ledger dedupe
-    and, for busy notices, settlement through the report time. Either praise
-    aggregate may be loaded from the ledger independently of the supplied history.
+    Use `now` for settlement and audit. A signal can only follow a delivered warning
+    if its source event happened after delivery. Either praise aggregate may be
+    loaded from the ledger independently of the supplied history.
     """
-    now = _world_time(now)
+    applied_at = _world_time(now)
+    event_time = applied_at if event_time is None else _world_time(event_time)
     if kind in _SYSTEM_SETTLEMENTS:
         raise ValueError(f"{kind} 必须通过专用的冷落或日结算入口处理。")
     if card.stage == RelationshipStage.BLOCKED:
         return RelationshipResult(card, None)
     if kind == SignalKind.BUSY_NOTICE:
-        return _apply_busy_notice(card, now, busy_mode, busy_until, reason)
+        return _apply_busy_notice(card, applied_at, busy_mode, busy_until, reason)
 
     previous = tuple(
         event
         for event in history
-        if event.person_id == card.person_id and event.applied_world_time <= now
+        if event.person_id == card.person_id and event.applied_world_time <= applied_at
     )
     base: RelationshipSignalScore = getattr(config.signal_scores, kind.value)
     familiarity, affection, trust = base.familiarity, base.affection, base.trust
     weight = 1.0
     if kind == SignalKind.PRAISE_FLATTERY:
         factor, remaining = _flattery(
-            previous, now, config, recent_praise_count, lifetime_praise_affection
+            previous, applied_at, config, recent_praise_count, lifetime_praise_affection
         )
         applied = min(affection * factor, remaining, 100.0 - card.affection)
         weight = applied / affection if affection else 0.0
@@ -490,10 +497,11 @@ def apply_relationship_signal(
     return _apply_score(
         card,
         kind,
-        now,
+        applied_at,
         config,
         (familiarity, affection, trust),
         previous,
+        event_time=event_time,
         reason=reason,
         weight=weight,
         romantic_intent=romantic_intent,
@@ -742,7 +750,9 @@ def decay_affection(
     drift = (baseline - card.affection) * policy.daily_rate
     if drift == 0:
         return RelationshipResult(card, None)
-    return _apply_score(card, SignalKind.AFFECTION_DECAY, now, config, (0.0, drift, 0.0))
+    return _apply_score(
+        card, SignalKind.AFFECTION_DECAY, now, config, (0.0, drift, 0.0), event_time=now
+    )
 
 
 def recover_trust_ceiling(
@@ -791,7 +801,7 @@ def recover_trust_ceiling(
 def explain_relationship(changes: Iterable[RelationshipChange]) -> tuple[str, ...]:
     """Render the applied ledger without recomputing historical scores or stage decisions."""
     return tuple(
-        f"{event.applied_world_time.isoformat()} {event.kind.value} "
+        f"{event.applied_world_time.astimezone(TZ).isoformat()} {event.kind.value} "
         f"{event.stage_before.value} → {event.stage_after.value} "
         f"熟悉 {event.delta_familiarity:+.2f} / 好感 {event.delta_affection:+.2f} / "
         f"信任 {event.delta_trust:+.2f} / 上限 {event.delta_trust_ceiling:+.2f} "

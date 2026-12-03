@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time
 from typing import Any, Literal, cast
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from psycopg import AsyncConnection
 from psycopg.rows import TupleRow
@@ -12,6 +12,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from human.body import BodyState, describe_body, project_body
+from human.config import SocialConfig
 from human.core.clock import TZ
 from human.core.errors import ConfigError
 from human.core.ids import new_id
@@ -21,6 +22,12 @@ from human.persona import CharacterPack, FactEntry, facts_at, render_world_conte
 from human.persona.pack import NpcSpec
 from human.store.events import append_event
 from human.store.memory_seed import seed_memory
+from human.store.social import (
+    StoreSocialContext,
+    apply_event_mood,
+    apply_npc_interaction,
+    seed_mood,
+)
 from human.store.world_commitments import backfill_anchors, render_block_anchors, sync_block_summary
 from human.world.calendar import local_at
 from human.world.director import WorldEvent
@@ -444,11 +451,24 @@ async def _record_effect(conn: Connection, character_id: UUID, key: str, at: dat
     return result.rowcount == 1
 
 
-async def _store_events(
-    conn: Connection, character_id: UUID, events: Sequence[WorldEvent], *, publish: bool
+async def record_world_events(
+    conn: Connection,
+    character_id: UUID,
+    events: Sequence[WorldEvent],
+    *,
+    publish: bool,
+    social_config: SocialConfig | None = None,
+    applied_at: datetime | None = None,
 ) -> None:
     from human.store.memory_jobs import record_episode_source
 
+    if not events:
+        return
+    await conn.execute(
+        "SELECT mode FROM public.character_state WHERE character_id = %s FOR UPDATE",
+        (character_id,),
+    )
+    social_config = social_config or SocialConfig()
     for event in events:
         if not await _record_effect(conn, character_id, event.effect_key, event.at):
             continue
@@ -460,6 +480,29 @@ async def _store_events(
             """,
             (character_id, event.effect_key, event.at, event.source, event.summary, _json(event)),
         )
+        social = StoreSocialContext(conn, character_id, social_config, applied_at or event.at)
+        if event.valence != "neutral":
+            await apply_event_mood(social, event, SELF_AUDIENCE)
+        if event.npc_key is not None and event.relationship_signal is not None:
+            npc = await (
+                await conn.execute(
+                    "SELECT person_id FROM public.people WHERE character_id = %s AND npc_key = %s",
+                    (character_id, event.npc_key),
+                )
+            ).fetchone()
+            if npc is not None:
+                signal = event.relationship_signal
+                await apply_npc_interaction(
+                    social,
+                    npc[0],
+                    signal.kind,
+                    "world_event",
+                    uuid5(character_id, f"world:{event.effect_key}"),
+                    social.now,
+                    event_time=event.at,
+                    romantic_intent=signal.romantic_intent,
+                    reason=signal.reason or event.summary,
+                )
         if event.source in ("calendar", "storyline_milestone", "director", "browse"):
             await record_episode_source(
                 conn,
@@ -583,6 +626,7 @@ async def _store_state(
     previous: WorldState | None = None,
     source: str,
     now: datetime,
+    social_config: SocialConfig | None = None,
 ) -> None:
     old_blocks = {} if previous is None else {block.key: block for block in previous.blocks}
     new_blocks = {block.key: block for block in state.blocks}
@@ -673,14 +717,6 @@ async def _store_state(
                 if phase not in old_phases
             ],
         )
-        if previous is None:
-            await cursor.executemany(
-                """
-                INSERT INTO public.world_npcs (character_id, npc_key, data)
-                VALUES (%s, %s, %s)
-                """,
-                [(character_id, n.key, _json(n)) for n in state.npcs],
-            )
         await cursor.executemany(
             """
             UPDATE public.planned_intentions SET data = %s, status = %s
@@ -693,11 +729,13 @@ async def _store_state(
             ],
         )
     old_events = set() if previous is None else {event.effect_key for event in previous.events}
-    await _store_events(
+    await record_world_events(
         conn,
         character_id,
         [e for e in state.events if e.effect_key not in old_events],
         publish=previous is not None,
+        social_config=social_config,
+        applied_at=now if previous is not None else None,
     )
     await conn.execute(
         """
@@ -751,11 +789,35 @@ async def seed_world(
     character_id: UUID,
     advance: AdvanceResult,
     pack: CharacterPack,
+    *,
+    social_config: SocialConfig | None = None,
 ) -> None:
     state = advance.state
     at = state.world_progress_at
-    await _store_state(conn, character_id, state, source="offline", now=at)
-    await seed_memory(conn, character_id, pack)
+    async with conn.cursor() as cursor:
+        await cursor.executemany(
+            """
+            INSERT INTO public.world_npcs (character_id, npc_key, data)
+            VALUES (%s, %s, %s) ON CONFLICT DO NOTHING
+            """,
+            [(character_id, npc.key, _json(npc)) for npc in state.npcs],
+        )
+        await cursor.executemany(
+            """
+            INSERT INTO public.body_states (character_id, effective_at, data) VALUES (%s, %s, %s)
+            ON CONFLICT (character_id, effective_at) DO NOTHING
+            """,
+            [
+                (character_id, effective_at, _json(body))
+                for effective_at, body in advance.body_history
+                if effective_at < at
+            ],
+        )
+    await seed_memory(conn, character_id, pack, social_config=social_config)
+    await seed_mood(conn, character_id, pack.origin_at)
+    await _store_state(
+        conn, character_id, state, source="offline", now=at, social_config=social_config
+    )
     await conn.execute(
         """
         UPDATE public.character_state
@@ -784,17 +846,6 @@ async def seed_world(
     async with conn.cursor() as cursor:
         await cursor.executemany(
             """
-            INSERT INTO public.body_states (character_id, effective_at, data) VALUES (%s, %s, %s)
-            ON CONFLICT (character_id, effective_at) DO NOTHING
-            """,
-            [
-                (character_id, effective_at, _json(body))
-                for effective_at, body in advance.body_history
-                if effective_at < at
-            ],
-        )
-        await cursor.executemany(
-            """
             INSERT INTO public.alarms (
                 alarm_id, character_id, kind, due_world_time, dedupe_key, created_world_time,
                 fired_world_time, status
@@ -806,7 +857,12 @@ async def seed_world(
 
 
 async def initialize_world(
-    conn: Connection, character_id: UUID, pack: CharacterPack, seed: int
+    conn: Connection,
+    character_id: UUID,
+    pack: CharacterPack,
+    seed: int,
+    *,
+    social_config: SocialConfig | None = None,
 ) -> bool:
     row = await (
         await conn.execute(
@@ -825,7 +881,7 @@ async def initialize_world(
         raise ConfigError(f"库内世界时间早于角色起点 {pack.origin_at.isoformat()}。")
     initial = initial_world_state(pack, world_seed=seed, rules_version=WORLD_RULES_VERSION)
     advance = advance_world(initial, row[0], pack=pack)
-    await seed_world(conn, character_id, advance, pack)
+    await seed_world(conn, character_id, advance, pack, social_config=social_config)
     await backfill_anchors(conn, character_id, row[0])
     return True
 
@@ -1063,6 +1119,8 @@ async def _commit_core_alarm(
     alarm: _Alarm,
     now: datetime,
     result: Mapping[str, object] | None = None,
+    *,
+    social_config: SocialConfig | None = None,
 ) -> None:
     previous = await load_world(conn, character_id)
     state = previous
@@ -1110,6 +1168,7 @@ async def _commit_core_alarm(
         previous=previous,
         source=advance.schedule_source or "template",
         now=now,
+        social_config=social_config,
     )
     # The continuous watermark stays behind an outstanding summary even though the
     # body and calendar can keep progressing and the next core alarm is ready.
@@ -1263,7 +1322,12 @@ async def next_world_due(conn: Connection, character_id: UUID) -> datetime | Non
 
 
 async def dispatch_world_alarm(
-    conn: Connection, character_id: UUID, pack: CharacterPack, now: datetime
+    conn: Connection,
+    character_id: UUID,
+    pack: CharacterPack,
+    now: datetime,
+    *,
+    social_config: SocialConfig | None = None,
 ) -> bool:
     row = await (
         await conn.execute(
@@ -1294,7 +1358,7 @@ async def dispatch_world_alarm(
         )
         return True
     if alarm.payload.get("core"):
-        await _commit_core_alarm(conn, character_id, pack, alarm, now)
+        await _commit_core_alarm(conn, character_id, pack, alarm, now, social_config=social_config)
     if alarm.kind == "block_start":
         active = await active_schedule_block(conn, character_id, alarm.due)
         if active is not None and not active.provisional and active.block.kind == "sleep":
@@ -1422,7 +1486,12 @@ async def _record_browse_items(
 
 
 async def apply_world_job(
-    conn: Connection, character_id: UUID, pack: CharacterPack, now: datetime
+    conn: Connection,
+    character_id: UUID,
+    pack: CharacterPack,
+    now: datetime,
+    *,
+    social_config: SocialConfig | None = None,
 ) -> bool:
     row = await (
         await conn.execute(
@@ -1448,7 +1517,9 @@ async def apply_world_job(
         ):
             await _rebuild_schedule_job(conn, character_id, pack, job_id, alarm.due)
             return True
-        await _commit_core_alarm(conn, character_id, pack, alarm, now, result)
+        await _commit_core_alarm(
+            conn, character_id, pack, alarm, now, result, social_config=social_config
+        )
         # Outbound delivery keeps running while the day's plan is in flight.
         await backfill_anchors(conn, character_id, now, since=alarm.due)
     elif kind == "browse":
@@ -1462,7 +1533,9 @@ async def apply_world_job(
                 source="browse",
                 summary=summary,
             )
-            await _store_events(conn, character_id, (event,), publish=True)
+            await record_world_events(
+                conn, character_id, (event,), publish=True, social_config=social_config
+            )
     else:
         await _apply_block_job(conn, character_id, job_id, kind, payload, result, now)
         if kind == "elaborate_block":
@@ -1511,7 +1584,12 @@ async def update_world_progress(conn: Connection, character_id: UUID, now: datet
 
 
 async def replan_confirmed_intentions(
-    conn: Connection, character_id: UUID, pack: CharacterPack, now: datetime
+    conn: Connection,
+    character_id: UUID,
+    pack: CharacterPack,
+    now: datetime,
+    *,
+    social_config: SocialConfig | None = None,
 ) -> None:
     if await world_progress(conn, character_id) is None:
         return
@@ -1521,7 +1599,15 @@ async def replan_confirmed_intentions(
         return
     # Re-select the next core alarm because a previously planned meal can move.
     advanced = advance_world(state, state.world_progress_at, pack=pack).state
-    await _store_state(conn, character_id, advanced, previous=before, source="template", now=now)
+    await _store_state(
+        conn,
+        character_id,
+        advanced,
+        previous=before,
+        source="template",
+        now=now,
+        social_config=social_config,
+    )
     if before.next_alarm != advanced.next_alarm and before.next_alarm is not None:
         await conn.execute(
             """

@@ -6,14 +6,23 @@ from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta
 from typing import Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from human.core.clock import TZ
+from human.core.relationship import RomanticIntent, SignalKind
 from human.world.seed import effect_number
 
 type EventSource = Literal["calendar", "storyline_milestone", "director", "planning", "browse"]
 type Severity = Literal["minor", "medium", "major"]
 type Valence = Literal["neutral", "positive", "negative"]
+
+
+class WorldRelationshipSignal(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    kind: SignalKind
+    romantic_intent: RomanticIntent = "none"
+    reason: str | None = Field(default=None, max_length=240)
 
 
 class WorldEvent(BaseModel):
@@ -26,6 +35,8 @@ class WorldEvent(BaseModel):
     severity: Severity | None = None
     valence: Valence = "neutral"
     illness_kind: str | None = None
+    npc_key: str | None = None
+    relationship_signal: WorldRelationshipSignal | None = None
 
     @model_validator(mode="after")
     def validate_source(self) -> WorldEvent:
@@ -35,6 +46,8 @@ class WorldEvent(BaseModel):
             self.source != "director" or self.valence != "negative"
         ):
             raise ValueError("生病由负面导演事件触发")
+        if self.relationship_signal is not None and not self.npc_key:
+            raise ValueError("世界事件的关系信号必须绑定 NPC。")
         return self
 
 

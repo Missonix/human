@@ -23,7 +23,7 @@ async def test_migration_creates_schema_and_rerun_preserves_ledger(empty_databas
     async with connect(empty_database) as conn:
         applied, total = await migration_status(conn)
         assert applied == 0
-        assert await migrate(conn) == (1, 2, 3, 4, 5, 6, 7)
+        assert await migrate(conn) == (1, 2, 3, 4, 5, 6, 7, 8)
 
         tables = await conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
         assert {
@@ -31,6 +31,7 @@ async def test_migration_creates_schema_and_rerun_preserves_ledger(empty_databas
             "alarms",
             "batches",
             "character_state",
+            "character_mood_states",
             "characters",
             "cli_sim_deliveries",
             "conversations",
@@ -41,6 +42,7 @@ async def test_migration_creates_schema_and_rerun_preserves_ledger(empty_databas
             "llm_calls",
             "mailbox",
             "messages",
+            "message_offense_verdicts",
             "outbox",
             "pending_consolidations",
             "people",
@@ -49,9 +51,14 @@ async def test_migration_creates_schema_and_rerun_preserves_ledger(empty_databas
             "promise_sources",
             "promise_update_evidences",
             "promises",
+            "proactive_impulses",
+            "relationships",
+            "relationship_imprints",
             "reservations",
             "schema_migrations",
             "self_facts",
+            "social_alarms",
+            "social_jobs",
             "thoughts",
         } <= {name for (name,) in await tables.fetchall()}
         assert await (
@@ -112,7 +119,7 @@ async def test_llm_migrations_preserve_existing_calls_and_create_nullable_runner
                 (fresh_id, character_id),
             )
         ).fetchone() == (True, "abandoned")
-        assert await migrate(conn) == (3, 4, 5, 6, 7)
+        assert await migrate(conn) == (3, 4, 5, 6, 7, 8)
         assert await (
             await conn.execute("SELECT status, runner_id FROM public.llm_calls ORDER BY status")
         ).fetchall() == [("abandoned", None), ("ok", None)]

@@ -5,9 +5,10 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from enum import StrEnum
 from math import isfinite
-from typing import Literal
 from uuid import UUID
 
+from human.core.relationship import RomanticIntent as RomanticIntent
+from human.core.relationship import SignalKind as SignalKind
 from human.memory.models import AudiencePolicy
 from human.memory.privacy import UNKNOWN_AUDIENCE
 from human.memory.promises_logic import RelationshipTier
@@ -30,32 +31,6 @@ NEGATIVE_STAGES = frozenset(
     {RelationshipStage.COLD, RelationshipStage.DISGUSTED, RelationshipStage.BLOCKED}
 )
 FRIEND_OR_CLOSER = ROMANTIC_STAGES | {RelationshipStage.FRIEND, RelationshipStage.CLOSE_FRIEND}
-
-type RomanticIntent = Literal["none", "decline", "accept_ambiguous", "accept_dating"]
-
-
-class SignalKind(StrEnum):
-    REMEMBERED_HER = "remembered_her"
-    COMPANIONSHIP = "companionship"
-    EMPATHY_SUPPORT = "empathy_support"
-    SHARED_EXPERIENCE = "shared_experience"
-    HUMOR_CLICK = "humor_click"
-    PROMISE_FULFILLED = "promise_fulfilled"
-    PRAISE_FLATTERY = "praise_flattery"
-    APOLOGY = "apology"
-    BUSY_NOTICE = "busy_notice"
-    PERFUNCTORY = "perfunctory"
-    NEGLECT = "neglect"
-    PROMISE_BROKEN = "promise_broken"
-    BOUNDARY_PUSH = "boundary_push"
-    MINOR_OFFENSE = "minor_offense"
-    SEVERE_ABUSE = "severe_abuse"
-    BETRAYAL = "betrayal"
-    ROMANTIC_ADVANCE = "romantic_advance"
-    MUTUAL_SPARK = "mutual_spark"
-    BREAKUP = "breakup"
-    AFFECTION_DECAY = "affection_decay"
-    TRUST_RECOVERY = "trust_recovery"
 
 
 @dataclass(frozen=True, slots=True)

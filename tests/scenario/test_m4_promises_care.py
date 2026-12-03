@@ -1119,7 +1119,7 @@ async def test_sigkill_within_ten_minutes_of_registration_keeps_m4_promise(
             """,
         )
         assert timedelta() <= sent - received < timedelta(minutes=10)
-        assert version == "m4-chat"
+        assert version == "m5-chat"
         assert await _rows(sandbox.config, _STATE) == [("promise", "pending", 1, None, 0)]
 
     await _invoke_cli(sandbox.path, *_CHAT_ARGS, launcher=_RECOVERY_CLI)

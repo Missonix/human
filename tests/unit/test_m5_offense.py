@@ -91,6 +91,18 @@ def test_report_introduction_in_previous_message_requires_model(prior_text: str)
     assert resolve_offense_verdict(assessment).category is OffenseCategory.NONE
 
 
+def test_ordinary_previous_message_does_not_turn_direct_abuse_into_reported_speech() -> None:
+    assessment = rule_offense_check(
+        "你这个废物",
+        RelationshipStage.DISGUSTED,
+        SocialConfig(),
+        visible_history=(OffenseContextMessage(author="peer", text="还有一句想说"),),
+    )
+
+    assert not assessment.requires_model
+    assert resolve_offense_verdict(assessment).category is OffenseCategory.SEVERE_ABUSE
+
+
 @pytest.mark.parametrize("text", ["弄死你", "我等会儿就打死你", "再过来我就砍死你", "我要杀了你"])
 def test_explicit_threats_are_flagged_for_contextual_review(text: str) -> None:
     assessment = rule_offense_check(text, RelationshipStage.STRANGER, SocialConfig())

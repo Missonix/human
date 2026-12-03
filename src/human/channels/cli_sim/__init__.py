@@ -16,6 +16,7 @@ from human.channels.base import (
     Conversation,
     KeyFactChangedRejected,
     Receipt,
+    RomanticExclusivityRejected,
     SendFailed,
     SendUncertain,
 )
@@ -23,6 +24,8 @@ from human.config import Config
 from human.core.clock import Clock, ClockEvent
 from human.memory.privacy import is_visible_to
 from human.mind.chat import KeyFactClaim
+from human.social.models import RelationshipStage
+from human.store import social
 from human.store.chat import ChatTransaction, audience_from_row, members_at
 from human.store.db import connect
 from human.store.memory_guards import key_fact_violations
@@ -42,7 +45,7 @@ class SendStep:
 class Activity:
     channel_conversation_key: str
     sim_seq: int
-    kind: Literal["message", "read"]
+    kind: Literal["message", "read", "unfriend"]
     delivered_world_time: datetime
     content: str | None = None
     client_ref: UUID | None = None
@@ -127,9 +130,27 @@ class CliSim:
         return receipt
 
     async def mark_read(self, conversation: Conversation, up_to_seq: int) -> None:
-        now = self._clock.now()
         with self._clock.no_park("cli_sim read receipt"):
             async with connect(self._config) as conn, conn.transaction():
+                await conn.execute(
+                    "SELECT mode FROM public.character_state WHERE character_id = %s FOR UPDATE",
+                    (conversation.character_id,),
+                )
+                blocked = await (
+                    await conn.execute(
+                        """
+                        SELECT 1 FROM public.conversations c JOIN public.relationships r
+                          ON r.character_id = c.character_id AND r.person_id = c.peer_person_id
+                        WHERE c.character_id = %s AND c.self_account = %s
+                          AND c.channel_conversation_key = %s AND c.channel = %s
+                          AND r.stage = 'blocked'
+                        """,
+                        (*_address(conversation), conversation.channel),
+                    )
+                ).fetchone()
+                if blocked is not None:
+                    raise AudienceChangedRejected()
+                now = self._clock.now()
                 row = await (
                     await conn.execute(
                         """
@@ -237,7 +258,7 @@ async def _check_delivery_audience(
             SELECT c.conversation_id, c.kind, o.required_visibility_scope,
                    o.required_source_scene, o.required_audience_ids,
                    o.sticker_asset_id, a.visibility_scope, a.source_scene, a.audience_person_ids,
-                   o.source_message_key, d.decision->'fact_claims'
+                   o.source_message_key, d.decision->'fact_claims', o.is_romantic, c.peer_person_id
             FROM public.conversations c
             JOIN public.outbox o
               ON o.character_id = c.character_id AND o.conversation_id = c.conversation_id
@@ -256,7 +277,21 @@ async def _check_delivery_audience(
     now = clock.now()
     if row is None:
         raise AudienceChangedRejected()
-    room_id, kind, scope, scene, ids, sticker, a_scope, a_scene, a_ids, key, claims = row
+    (
+        room_id,
+        kind,
+        scope,
+        scene,
+        ids,
+        sticker,
+        a_scope,
+        a_scene,
+        a_ids,
+        key,
+        claims,
+        romantic,
+        peer,
+    ) = row
     if conversation.conversation_id is not None and conversation.conversation_id != room_id:
         raise AudienceChangedRejected()
     members = await members_at(conn, conversation.character_id, room_id, now)
@@ -267,6 +302,13 @@ async def _check_delivery_audience(
     ):
         raise AudienceChangedRejected()
     tx = ChatTransaction(conn, conversation.character_id, config, now, mode)
+    relationship = await social.current_relationship(tx, peer)
+    if relationship is not None and relationship.stage == RelationshipStage.BLOCKED:
+        raise AudienceChangedRejected()
+    if romantic:
+        partner = await social.romantic_partner(conn, conversation.character_id)
+        if partner is not None and partner != peer:
+            raise RomanticExclusivityRejected()
     try:
         conflicts = await key_fact_violations(
             tx,

@@ -43,6 +43,7 @@ from human.mind.group_chat import (
 )
 from human.persona import load_character
 from human.runtime import blind, blind_group, blind_interactive, life
+from human.social import CHAT_ALLOWED_SIGNAL_KINDS, SignalKind
 from human.store import chat, chat_outbox, provision
 from human.world.weather import fallback_weather
 
@@ -278,7 +279,10 @@ async def test_lin_life_turn_reaches_provider_with_committed_world_context(tmp_p
         )
 
     promises = PromiseSnapshot(
-        due_promises=[], validation_basis=at, date_rules=config.runtime.promise_dates
+        due_promises=[],
+        validation_basis=at,
+        date_rules=config.runtime.promise_dates,
+        prompt_version="m5-chat",
     )
     await clock.advance(timedelta())
     runtime = life.Life(clock, None, SimpleNamespace(config=config, transaction=transaction), rng)
@@ -291,15 +295,37 @@ async def test_lin_life_turn_reaches_provider_with_committed_world_context(tmp_p
         audience=SELF_AUDIENCE,
     )
     monkeypatch.setattr(life.world, "chat_world_context", world_context)
-    monkeypatch.setattr(life, "prepare_thought", AsyncMock(return_value=(promises, {})))
+    monkeypatch.setattr(
+        life,
+        "prepare_thought",
+        AsyncMock(
+            return_value=(
+                promises,
+                {"social_context": "这会儿还算平静。", "restricted_sources": []},
+            )
+        ),
+    )
     monkeypatch.setattr(life, "complete_thought", complete)
     monkeypatch.setattr(life, "visible_stickers", AsyncMock(return_value=()))
     monkeypatch.setattr(
         life.memory, "retrieve_context", AsyncMock(return_value=MemoryContext("", None, (), ()))
     )
     monkeypatch.setattr(life.memory, "recall_episodes", AsyncMock())
-    thought = SimpleNamespace(
-        id=UUID(int=2), watermark=1, trigger="read", trace_id="m3-lin", version=1
+    thought = chat.Thought(
+        id=UUID(int=2),
+        conversation_id=UUID(int=3),
+        trigger="read",
+        trigger_ref="1",
+        version=1,
+        watermark=1,
+        read_at=at,
+        finished_at=None,
+        retries=0,
+        trace_id="m3-lin",
+        status="queued",
+        result=None,
+        input_snapshot=None,
+        skip_reason=None,
     )
     peer = UUID(int=4)
     room = SimpleNamespace(id=UUID(int=3), kind="private", version=1, peer_person_id=peer)
@@ -332,6 +358,19 @@ async def test_lin_life_turn_reaches_provider_with_committed_world_context(tmp_p
         assert "2028年11月23日" in context
         assert "你现在 25 岁" in context and "轮白班" in context
         assert "你此刻在上课" not in context
+        assert all(f"{kind.value}（" in context for kind in CHAT_ALLOWED_SIGNAL_KINDS)
+        assert all(
+            kind.value not in context for kind in set(SignalKind) - CHAT_ALLOWED_SIGNAL_KINDS
+        )
+        assert all(kind.value not in system for kind in CHAT_ALLOWED_SIGNAL_KINDS)
+        assert all(
+            term in context for term in ("accept_ambiguous", "accept_dating", "decline", "none")
+        )
+        example = context.split("source_id 换成本轮实际消息 ID）：", 1)[1].splitlines()[0]
+        assert (
+            ChatOutput.model_validate_json(example).relationship_signals[0].kind
+            == SignalKind.BUSY_NOTICE
+        )
         assert world_context.await_args.args[1:] == (UUID(int=1), config.character_pack, at)
         result = complete.await_args.args[2]
         assert ChatOutput.model_validate(result["output"]).reply == "now"

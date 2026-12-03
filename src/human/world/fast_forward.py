@@ -18,10 +18,11 @@ from human.body import (
     wake_delay_minutes,
 )
 from human.core.clock import TZ
+from human.core.relationship import SignalKind
 from human.persona.facts import FactEntry
 from human.persona.pack import CalendarSpec, CharacterPack, NpcSpec, load_character
 from human.world.calendar import day_context, local_at, scheduled_wake
-from human.world.director import WorldEvent, direct_day
+from human.world.director import WorldEvent, WorldRelationshipSignal, direct_day
 from human.world.schedule import (
     DaySchedule,
     PlannedIntention,
@@ -109,12 +110,23 @@ def check_world_gap(world_progress_at: datetime, now: datetime) -> None:
 def _mandatory_events(
     pack: CharacterPack, phases: Iterable[StorylineState]
 ) -> tuple[WorldEvent, ...]:
+    family_visits = (
+        {"new_years_eve": "grandma", "spring_festival": "grandma"}
+        if pack.voice.slug == "jiang-haiyi" and any(npc.key == "grandma" for npc in pack.npcs)
+        else {}
+    )
     calendar_events = (
         WorldEvent(
             effect_key=f"calendar:{item.key}",
             at=item.start_at,
             source="calendar",
             summary=item.title,
+            npc_key=family_visits.get(item.key),
+            relationship_signal=(
+                WorldRelationshipSignal(kind=SignalKind.SHARED_EXPERIENCE)
+                if item.key in family_visits
+                else None
+            ),
         )
         for item in pack.calendar.events
         if item.start_at >= pack.origin_at
