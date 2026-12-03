@@ -36,3 +36,17 @@ end = "11:55"
 weekdays = [0, 1, 2, 3, 4]
 start = "14:00"
 end = "15:35"
+
+[memory_evolution]
+term_private_adopt_exposures = 3
+term_private_adopt_sessions = 2
+term_public_adopt_sources = 2
+term_weekly_adopt_cap = 3
+term_prompt_max_items = 3
+term_session_gap_minutes = 30
+term_cooldown_hours = 24
+term_fade_days = 30
+term_reactivate_exposures = 2
+person_promote_sessions = 2
+person_promote_mentions = 2
+person_weekly_promote_cap = 10

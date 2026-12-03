@@ -25,6 +25,16 @@ retain_days = 30
 
 [embedder]
 dimension = 1024
+repo_id = "Xenova/bge-m3"
+revision = "4de13258303883538bd53b696b452bf8099f0858"
+model_file = "onnx/model_quantized.onnx"
+output_name = "last_hidden_state"
+pooling = "CLS"
+normalized = true
+fingerprint = "bge-m3:Xenova/bge-m3@4de13258303883538bd53b696b452bf8099f0858:onnx/model_quantized.onnx:cls-l2:1024"
+local_files_only = true
+# cache_dir =
+# specific_model_path =
 
 # 以下价格用于估算，每百万 token 的人民币价格。
 # DeepSeek 采用官方 Flash 空闲时段价格。

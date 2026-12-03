@@ -21,6 +21,16 @@ from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
 
 from human.core.environment import ClockMode, Environment
 from human.core.errors import ConfigError
+from human.llm.embedder import (
+    BGE_M3_DIMENSION,
+    BGE_M3_FINGERPRINT,
+    BGE_M3_MODEL_FILE,
+    BGE_M3_NORMALIZED,
+    BGE_M3_OUTPUT_NAME,
+    BGE_M3_POOLING,
+    BGE_M3_REPO_ID,
+    BGE_M3_REVISION,
+)
 from human.persona import CharacterPack, CharacterPackError, load_character
 from human.promises.dates import PromiseDateRules
 from human.world.feeds import rsshub_base_url, rsshub_route_url
@@ -103,6 +113,25 @@ class ClassWindow(_ConfigModel):
             raise ValueError("课表需要星期和当天有效的北京时间区间。")
 
 
+type PositiveCount = Annotated[int, Field(ge=1, strict=True)]
+type NonnegativeCount = Annotated[int, Field(ge=0, strict=True)]
+
+
+class MemoryEvolutionConfig(_ConfigModel):
+    term_private_adopt_exposures: PositiveCount = 3
+    term_private_adopt_sessions: PositiveCount = 2
+    term_public_adopt_sources: PositiveCount = 2
+    term_weekly_adopt_cap: NonnegativeCount = 3
+    term_prompt_max_items: NonnegativeCount = 3
+    term_session_gap_minutes: PositiveCount = 30
+    term_cooldown_hours: PositiveCount = 24
+    term_fade_days: PositiveCount = 30
+    term_reactivate_exposures: PositiveCount = 2
+    person_promote_sessions: PositiveCount = 2
+    person_promote_mentions: PositiveCount = 2
+    person_weekly_promote_cap: NonnegativeCount = 10
+
+
 class RuntimeConfig(_ConfigModel):
     sleep_at: time = time(1, 30)
     wake_at: time = time(8)
@@ -125,6 +154,7 @@ class RuntimeConfig(_ConfigModel):
     promise_retry_minutes: PositiveSeconds = 30
     promise_interrupt_minutes: PositiveSeconds = 10
     promise_dates: PromiseDateRules = Field(default_factory=PromiseDateRules)
+    memory_evolution: MemoryEvolutionConfig = Field(default_factory=MemoryEvolutionConfig)
 
     @field_validator("rsshub_base_url")
     @classmethod
@@ -190,7 +220,39 @@ class PayloadConfig(_ConfigModel):
 
 
 class EmbedderConfig(_ConfigModel):
-    dimension: int = Field(default=1024, ge=1)
+    dimension: int = Field(default=BGE_M3_DIMENSION, ge=1)
+    repo_id: str = BGE_M3_REPO_ID
+    revision: str = BGE_M3_REVISION
+    model_file: str = BGE_M3_MODEL_FILE
+    output_name: str = BGE_M3_OUTPUT_NAME
+    pooling: str = BGE_M3_POOLING
+    normalized: bool = BGE_M3_NORMALIZED
+    fingerprint: str = BGE_M3_FINGERPRINT
+    cache_dir: Path | None = None
+    local_files_only: bool = True
+    specific_model_path: Path | None = None
+
+    def model_post_init(self, __context: object) -> None:
+        if (
+            self.dimension,
+            self.repo_id,
+            self.revision,
+            self.model_file,
+            self.output_name,
+            self.pooling,
+            self.normalized,
+            self.fingerprint,
+        ) != (
+            BGE_M3_DIMENSION,
+            BGE_M3_REPO_ID,
+            BGE_M3_REVISION,
+            BGE_M3_MODEL_FILE,
+            BGE_M3_OUTPUT_NAME,
+            BGE_M3_POOLING,
+            BGE_M3_NORMALIZED,
+            BGE_M3_FINGERPRINT,
+        ):
+            raise ConfigError("[embedder] 必须使用 M4 锁定的 bge-m3 模型规格和指纹。")
 
 
 class ModelConfig(_ConfigModel):

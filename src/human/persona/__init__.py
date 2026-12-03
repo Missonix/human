@@ -13,6 +13,8 @@ from human.persona.pack import (
     CharacterPack,
     CharacterPackError,
     CharacterVoice,
+    DisclosureStageSpec,
+    DisclosureTopicSpec,
     LocationSpec,
     load_character,
 )
@@ -22,6 +24,8 @@ __all__ = [
     "CharacterPack",
     "CharacterPackError",
     "CharacterVoice",
+    "DisclosureStageSpec",
+    "DisclosureTopicSpec",
     "FactEntry",
     "FactViolation",
     "LocationSpec",

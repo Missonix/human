@@ -9,7 +9,8 @@ import pytest
 
 _ASYNCIO_APIS = (
     "create_task current_task ensure_future TaskGroup gather wait wait_for timeout timeout_at Timeout "
-    "shield sleep Event Semaphore BoundedSemaphore Lock Condition Barrier Queue as_completed Runner "
+    "shield sleep to_thread Event Semaphore BoundedSemaphore Lock Condition Barrier Queue "
+    "as_completed Runner "
     "get_event_loop get_running_loop new_event_loop"
 )
 _SUBMODULE_APIS = {
@@ -18,6 +19,7 @@ _SUBMODULE_APIS = {
     "queues": "Queue",
     "timeouts": "timeout timeout_at Timeout",
     "taskgroups": "TaskGroup",
+    "threads": "to_thread",
 }
 _BANNED_APIS = (
     [f"asyncio.{api}" for api in _ASYNCIO_APIS.split()]
@@ -81,9 +83,17 @@ def test_project_ruff_rules_ban_asyncio_and_system_time(filename: str) -> None:
         "from asyncio.queues import Queue\n\nQueue()\n",
         "from asyncio.timeouts import timeout\n\ntimeout(1)\n",
         "from asyncio.taskgroups import TaskGroup\n\nTaskGroup()\n",
+        "from asyncio.threads import to_thread\n\nto_thread(str)\n",
+        "import asyncio.threads as threads\n\nthreads.to_thread(str)\n",
     ],
 )
 def test_asyncio_submodule_imports_are_banned(source: str) -> None:
     lint = _lint("src/human/runtime/sample.py", source)
     assert lint.returncode == 1, lint.stderr
     assert "TID251" in {diagnostic["code"] for diagnostic in json.loads(lint.stdout)}
+
+
+def test_to_thread_import_is_banned() -> None:
+    lint = _lint("src/human/runtime/sample.py", "from asyncio import to_thread\n\nto_thread(str)\n")
+    assert lint.returncode == 1, lint.stderr
+    assert {diagnostic["code"] for diagnostic in json.loads(lint.stdout)} == {"TID251"}

@@ -9,12 +9,16 @@ from asyncio import (
     Task,
     current_task,
     get_running_loop,
+    shield,
     sleep,
     timeout,
     wait,
+    wrap_future,
 )
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
+from concurrent.futures import Future as ConcurrentFuture
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
@@ -26,6 +30,7 @@ from datetime import UTC, datetime, timedelta
 from heapq import heappop, heappush
 from itertools import count
 from logging import getLogger
+from threading import Lock, Thread, get_ident
 from types import TracebackType
 from typing import Protocol, Self, cast
 from zoneinfo import ZoneInfo
@@ -33,6 +38,37 @@ from zoneinfo import ZoneInfo
 TZ = ZoneInfo("Asia/Shanghai")
 _logger = getLogger(__name__)
 _DEFAULT_CLOSE_TIMEOUT = 10.0
+_blocking_worker_ids: set[int] = set()
+_blocking_worker_owners: dict[int, int] = {}
+_blocking_worker_ids_lock = Lock()
+
+
+def _check_worker_access(operation: str) -> None:
+    with _blocking_worker_ids_lock:
+        active = get_ident() in _blocking_worker_ids
+    if active:
+        raise RuntimeError(f"run_blocking 工作线程不能调用时钟操作 {operation}。")
+
+
+@dataclass(slots=True)
+class _BlockingWorker:
+    ident: int | None = None
+
+    def register(self) -> None:
+        ident = get_ident()
+        with _blocking_worker_ids_lock:
+            self.ident = ident
+            _blocking_worker_ids.add(ident)
+            _blocking_worker_owners[ident] = id(self)
+
+    def unregister(self) -> None:
+        # Thread-local finalizers can call clock APIs until the worker has actually exited.
+        with _blocking_worker_ids_lock:
+            ident = self.ident
+            # Another worker can reuse the native ID before the original drain runs here.
+            if ident is not None and _blocking_worker_owners.get(ident) == id(self):
+                del _blocking_worker_owners[ident]
+                _blocking_worker_ids.remove(ident)
 
 
 class TaskCancelled(Exception):
@@ -88,6 +124,12 @@ class Clock(Protocol):
 
     def no_park(self, reason: str) -> AbstractContextManager[None]: ...
 
+    async def run_blocking[**P, T](
+        self, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
+    ) -> T:
+        """Run synchronous work without parking the participant."""
+        ...
+
     async def close(self) -> None: ...
 
 
@@ -102,6 +144,7 @@ class TaskHandle[T]:
         self.name = name
 
     def done(self) -> bool:
+        _check_worker_access("task.done")
         return self.__task.done()
 
     def cancel(self) -> bool:
@@ -201,7 +244,7 @@ class _ClockBase:
         return handle
 
     def _check_signal(self, operation: str) -> None:
-        pass
+        _check_worker_access(operation)
 
     def _activate(self, task: Task[object]) -> None:
         pass
@@ -225,12 +268,14 @@ class _ClockBase:
         return task.cancel()
 
     def _participant(self, operation: str) -> Task[object]:
+        _check_worker_access(operation)
         task = _caller()
         if task is None:
             raise RuntimeError(f"{operation} 只能在 asyncio 任务里调用")
         return task
 
     def _waiting_task(self, operation: str) -> Task[object]:
+        _check_worker_access(operation)
         if self._closed:
             caller = _caller()
             name = caller.get_name() if caller is not None else "事件循环回调"
@@ -242,6 +287,12 @@ class _ClockBase:
         reasons = self._no_park.get(task)
         if reasons:
             raise RuntimeError(f"no_park({reasons[-1]}) 中不能进入等待点 {operation}")
+        return task
+
+    def _blocking_participant(self) -> Task[object]:
+        task = self._waiting_task("run_blocking")
+        if task not in self._tasks:
+            raise RuntimeError(f"任务 {task.get_name()} 不是参与者，不能调用 run_blocking。")
         return task
 
     @contextmanager
@@ -307,15 +358,18 @@ class _ClockBase:
                 owner.uncancel()
 
     def event(self) -> ClockEvent:
+        _check_worker_access("event")
         return ClockEvent(self)
 
     def semaphore(self, n: int) -> ClockSemaphore:
+        _check_worker_access("semaphore")
         return ClockSemaphore(self, n)
 
     def lock(self) -> ClockSemaphore:
         return self.semaphore(1)
 
     def queue[T](self) -> ClockQueue[T]:
+        _check_worker_access("queue")
         return ClockQueue(self)
 
     async def _close_tasks(self, limit: float | None) -> None:
@@ -355,6 +409,64 @@ class RealClock(_ClockBase):
             raise ValueError("每段睡眠必须大于 0 秒且最多 30 秒")
         self._time_source = time_source
         self._max_sleep = max_sleep
+        self._blocking_executor: ThreadPoolExecutor | None = None
+        self._blocking_worker = _BlockingWorker()
+        self._blocking_shutdown: ConcurrentFuture[None] | None = None
+        self._blocking_cancellations: dict[Task[object], Callable[[], bool]] = {}
+
+    async def run_blocking[**P, T](
+        self, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
+    ) -> T:
+        owner = self._blocking_participant()
+        if self._blocking_executor is None:
+            self._blocking_executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="human-clock",
+                initializer=self._blocking_worker.register,
+            )
+        job = self._blocking_executor.submit(function, *args, **kwargs)
+        future = wrap_future(job)
+        future.add_done_callback(self._observe_blocking_failure)
+        self._blocking_cancellations[owner] = job.cancel
+        try:
+            return await shield(future)
+        except CancelledError:
+            # A running function cannot be stopped. Keep tracking it for close().
+            job.cancel()
+            raise
+        finally:
+            del self._blocking_cancellations[owner]
+
+    def _cancel(self, task: Task[object]) -> bool:
+        if (cancel_job := self._blocking_cancellations.get(task)) is not None:
+            cancel_job()
+        return super()._cancel(task)
+
+    @staticmethod
+    def _observe_blocking_failure[T](future: Future[T]) -> None:
+        if not future.cancelled():
+            future.exception()  # Retrieve errors even if the participant was cancelled.
+
+    def _start_blocking_shutdown(self) -> ConcurrentFuture[None] | None:
+        executor = self._blocking_executor
+        if executor is None or self._blocking_shutdown is not None:
+            return self._blocking_shutdown
+        completion: ConcurrentFuture[None] = ConcurrentFuture()
+        completion.set_running_or_notify_cancel()
+        worker = self._blocking_worker
+
+        def drain() -> None:
+            try:
+                executor.shutdown(wait=True, cancel_futures=True)
+                worker.unregister()
+            except BaseException as error:
+                completion.set_exception(error)
+            else:
+                completion.set_result(None)
+
+        Thread(target=drain, name="human-clock-shutdown", daemon=True).start()
+        self._blocking_shutdown = completion
+        return completion
 
     def _report_failure(self, task: Task[object], error: BaseException, joined: bool) -> None:
         super()._report_failure(task, error, joined)
@@ -366,15 +478,33 @@ class RealClock(_ClockBase):
             _logger.error("参与者 %s 异常结束", task.get_name(), exc_info=error)
 
     async def close(self, timeout: float = _DEFAULT_CLOSE_TIMEOUT) -> None:
+        _check_worker_access("close")
+        if _caller() in self._tasks:
+            raise RuntimeError("参与者不能关闭自己的时钟")
+        if not 0 <= timeout < float("inf"):
+            raise ValueError("关闭时限必须是有限非负数")
+        loop = get_running_loop()
+        deadline = loop.time() + timeout
         try:
-            await self._close_tasks(timeout)
+            await self._close_tasks(max(0.0, deadline - loop.time()))
         finally:
-            if self._closed:
-                for task in tuple(self._unobserved):
-                    self._joiners_drained(task)
+            completion = self._start_blocking_shutdown()
+            for task in tuple(self._unobserved):
+                self._joiners_drained(task)
+        if completion is not None:
+            joined = wrap_future(completion)
+            joined.add_done_callback(self._observe_blocking_failure)
+            try:
+                _, pending = await wait((joined,), timeout=max(0.0, deadline - loop.time()))
+                if pending:
+                    raise TimeoutError("关闭时钟超时，run_blocking 工作线程仍在执行。")
+                joined.result()
+            finally:
+                joined.cancel()
         self._raise_close_failures([], "真实时钟收尾失败")
 
     def now(self) -> datetime:
+        _check_worker_access("now")
         if self._time_source is None:
             return datetime.now(TZ)
         return _to_utc(self._time_source()).astimezone(TZ)
@@ -427,9 +557,18 @@ class SimClock(_ClockBase):
         self._violation: str | None = None
 
     def now(self) -> datetime:
+        _check_worker_access("now")
         return self._now.astimezone(TZ)
 
+    async def run_blocking[**P, T](
+        self, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
+    ) -> T:
+        """Execute quick, deterministic work inline without advancing world time."""
+        self._blocking_participant()
+        return function(*args, **kwargs)
+
     def _participant(self, operation: str) -> Task[object]:
+        _check_worker_access(operation)
         task = _caller()
         if task is None or task not in self._tasks:
             name = task.get_name() if task is not None else "事件循环回调"
@@ -440,6 +579,7 @@ class SimClock(_ClockBase):
         return task
 
     def _check_signal(self, operation: str) -> None:
+        super()._check_signal(operation)
         task = _caller()
         if task is not None and (task is self._driver or task in self._tasks):
             return
@@ -575,6 +715,7 @@ class ClockEvent:
         self._waiters: list[_Waiter[None]] = []
 
     def is_set(self) -> bool:
+        _check_worker_access("event.is_set")
         return self._set
 
     def set(self) -> None:

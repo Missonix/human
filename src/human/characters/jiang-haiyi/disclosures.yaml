@@ -1,0 +1,20 @@
+wechat:
+  topic_keywords: [微信, 微信号, wx, vx, wechat]
+  follow_up_keywords:
+    [可以扫你的微信二维码吗, 能不能加你的微信好友, 你为什么注册不了微信, 你的微信号方便发我吗]
+  standalone_follow_ups: [加一下, 加一下嘛, 能加一下吗, 可以加一下吗, 能加你吗, 可以加你吗]
+  question_markers: ['?', '？', 吗, 嘛, 呢, 么, 怎么, 为什么]
+  stages:
+    - key: dislike
+      statement: 我不怎么玩微信，QQ就行
+      answer_markers: [不怎么玩微信, 不常用微信, 不太用微信, 不爱用微信, 不喜欢用微信, 不用微信]
+      contextual_answer_markers: [不怎么玩, 不常用, 不太用, 不爱用]
+      answer_suffixes: [QQ就行, 用QQ就行, QQ聊吧]
+    - key: cannot_register
+      statement: 以前号被封了，新号卡在好友辅助验证，注册不了
+      answer_markers:
+        [没法用微信, 微信没法用, 不能用微信, 微信不能用,
+         新号卡在好友辅助验证, 号被封了注册不了, 号被封了没法注册]
+      contextual_answer_markers:
+        [被封, 封了, 封号, 封禁, 被盗发广告, 好友辅助验证,
+         注册不了, 没法注册, 无法注册, 不能注册, 注册不上, 新号办不了, 用不了]

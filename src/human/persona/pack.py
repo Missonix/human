@@ -285,6 +285,47 @@ class SlangSpec(_ResourceModel):
     usage: str
 
 
+class DisclosureStageSpec(_ResourceModel):
+    key: Identifier
+    statement: str
+    answer_markers: tuple[str, ...] = Field(min_length=1)
+    contextual_answer_markers: tuple[str, ...] = ()
+    answer_suffixes: tuple[str, ...] = ()
+
+
+class DisclosureTopicSpec(_ResourceModel):
+    topic_keywords: tuple[str, ...] = Field(min_length=1)
+    follow_up_keywords: tuple[str, ...] = ()
+    standalone_follow_ups: tuple[str, ...] = ()
+    question_markers: tuple[str, ...] = ()
+    stages: tuple[DisclosureStageSpec, DisclosureStageSpec]
+
+    @model_validator(mode="after")
+    def validate_stages(self) -> Self:
+        first, second = self.stages
+        if first.key == second.key:
+            raise ValueError("分阶段口径的阶段键必须唯一")
+        for keyword in (
+            *self.topic_keywords,
+            *self.follow_up_keywords,
+            *self.standalone_follow_ups,
+            *self.question_markers,
+        ):
+            if not keyword.strip():
+                raise ValueError("分阶段口径的关键词不能为空白")
+        for stage in self.stages:
+            if any(
+                not any(char.isalnum() for char in marker)
+                for marker in (
+                    *stage.answer_markers,
+                    *stage.contextual_answer_markers,
+                    *stage.answer_suffixes,
+                )
+            ):
+                raise ValueError("口径识别词必须包含字母或数字")
+        return self
+
+
 class _ChatMannerSpec(_ResourceModel):
     rules: dict[Annotated[str, StringConstraints(pattern=r"^[a-z_]+$")], str]
 
@@ -360,6 +401,7 @@ class CharacterPack(_ResourceModel):
     facts: FactsSpec
     slang: SlangSpec
     data_version: str
+    disclosures: dict[Identifier, DisclosureTopicSpec] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def validate_references(self) -> Self:
@@ -440,6 +482,14 @@ def _load_character(slug: str, character_root: Path | None) -> CharacterPack:
         raw = {
             name: yaml.load(payload, Loader=_ResourceLoader) for name, payload in resources.items()
         }
+        disclosure_file = character.joinpath("disclosures.yaml")
+        disclosures = (
+            TypeAdapter(dict[Identifier, DisclosureTopicSpec]).validate_python(
+                yaml.load(disclosure_file.read_bytes(), Loader=_ResourceLoader)
+            )
+            if disclosure_file.is_file()
+            else {}
+        )
         metadata = _CharacterSpec.model_validate(raw["character"])
         if metadata.slug != slug:
             raise ValueError("角色元数据的 slug 与目录名不一致")
@@ -467,6 +517,7 @@ def _load_character(slug: str, character_root: Path | None) -> CharacterPack:
             facts=FactsSpec.model_validate(raw["facts"]),
             slang=SlangSpec.model_validate(raw["slang"]),
             data_version=_version(resources, "chat_manner", *names),
+            disclosures=disclosures,
         )
     except (OSError, yaml.YAMLError, ValueError) as exc:
         raise CharacterPackError(f"角色包 {slug!r} 无效：{exc}") from exc
