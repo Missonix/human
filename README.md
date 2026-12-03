@@ -2,25 +2,23 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A human-like life simulation and conversational agent runtime with a three-layer multi-character persona foundation, continuous world simulation, durable PostgreSQL state, and deterministic simulation-clock testing.
+A human-like life simulation and conversational agent runtime with a three-layer multi-character persona foundation, continuous world simulation, durable PostgreSQL + pgvector long-term memory, full-path privacy isolation, and deterministic simulation-clock testing.
 
-- **Current Release**: `v0.2.0` (Milestones M0–M3 completed)
-- **Previous Release**: `v0.1.0` (Milestones M0–M2 foundation, LLM routing, private chat, promises, and lightweight group-chat verification)
+- **Current Release**: `v0.3.0` (Milestones M0–M4 completed, plus live-evaluation fixes)
+- **Previous Releases**: `v0.2.0` (M3 living world & multi-character persona base) · `v0.1.0` (M0–M2 foundation, LLM routing, private chat, promises, and group-chat verification)
 
-## Highlights (`v0.2.0`)
+## Highlights (`v0.3.0`)
 
-- **Three-layer multi-character persona base**:
+- **Long-term memory, local `bge-m3` ONNX retrieval & dynamic evolution (M4)**:
+  - Single schema migration (`0007_memory.sql`) for pgvector 1024-dim episodes, append-only bitemporal facts, self notes, scoped person profiles & dual impressions, staged disclosure guards (`disclosures.yaml`), and controlled slang/contact evolution (`[memory_evolution]`)
+  - Hybrid recall combining local quantized `Xenova/bge-m3` ONNX embeddings (optional `[embed]` extra via `fastembed`, pinned SHA-256 + immutable per-DB fingerprint), `rjieba` Chinese tokenization, person/time cues, multi-message batch query fusion, and UTF-8 byte-bounded context assembly
+  - Independent `memory_jobs` state machine (chat-priority Digest, bedtime Consolidate, async vector backfill) decoupled from `world_progress_at`, with idempotent forgetting/deepening and full Beijing-time (`+08:00`) alignment
+  - Full-path privacy isolation across private chats and minimal simulated groups (exact audience snapshots, zero-gap `CliSim.send()` delivery check, scoped schedule-block redaction) plus 9-state `promise` / `care` commitment lifecycle and cross-session blank-fact consistency guard
+- **Three-layer multi-character persona base & continuous world simulation (M3)**:
   1. Universal human-like chat baseline (`src/human/characters/_base/chat_manner.yaml`)
   2. Packable per-character YAML bundles (`src/human/characters/jiang-haiyi/`, loaded via `importlib.resources`)
   3. Parameterized private & group chat prompt engines with byte-locked static prefixes for cache reuse
-- **Continuous world simulation**:
-  - Physical body model (fatigue/sleep debt, hunger, cold, period, illness)
-  - Wake-day schedules (`[start_at, end_at)`), director event pacing & cooldowns, 5 storylines, NPCs, Open-Meteo weather, and RSSHub feeds (with strict offline guards in `SIM` mode)
-  - Single-writer `Life` runtime with `world_jobs`, lock-free concurrent block elaboration, reconciliation backoff, crash recovery, closed-whitelist shared self-anchors, span-aligned split-message attribution, and commitment tracking
-- **Dated provisioning & timeline inspection**:
-  - `humanctl db create --as-of <YYYY-MM-DD|ISO>` for sandbox time-anchored databases
-  - Idempotent `humanctl world init` for upgrading existing `0005` databases
-  - `humanctl timeline` (strict DB read mode with historical `--date` lookup + `--preview` offline fast-forward)
+  - Physical body model (fatigue/sleep debt, hunger, cold, period, illness), wake-day schedules (`[start_at, end_at)`), director event pacing & cooldowns, 5 storylines, NPCs, Open-Meteo weather, RSSHub feeds (offline-guarded in `SIM`), lock-free concurrent block elaboration, reconciliation backoff, crash recovery, dated provisioning (`--as-of`), `humanctl world init`, `humanctl memory init`, and `humanctl timeline`
 
 ## Local Setup
 
@@ -28,6 +26,8 @@ Prepare `uv`-managed CPython 3.12, Docker, and the local `pgvector/pgvector:0.8.
 
 ```sh
 make install
+# Optional: install local ONNX bge-m3 embedding support
+uv sync --extra embed
 make db-up
 uv run humanctl db create --config config/sandbox.toml
 uv run humanctl status
@@ -41,9 +41,10 @@ Use `make db-down` to stop PostgreSQL while preserving data volumes. Select an e
 # Create a sandbox database fast-forwarded to a specific Beijing date/time
 uv run humanctl db create --config config/sandbox.toml --as-of 2026-12-13
 
-# Upgrade an existing 0005 database and idempotently seed world tables
+# Upgrade an existing database and idempotently seed world & memory tables
 uv run humanctl db migrate --config config/sandbox.toml
 uv run humanctl world init --config config/sandbox.toml
+uv run humanctl memory init --config config/sandbox.toml
 
 # Inspect persisted world timeline (read-only DB mode; errors on DB failure)
 uv run humanctl timeline --config config/sandbox.toml --date 2026-12-13
@@ -117,11 +118,12 @@ uv run humanctl blind-group --config config/rehearsal.toml \
 ## Directory Layout
 
 - `config/` — Configurations for the four environments (`sandbox`, `rehearsal`, `qq_acceptance`, `production`), `llm.toml`, and `runtime.toml`.
-- `src/human/` — Core clock/events, persona packs (`characters/`), body & world engines, private/group chat minds, LLM layer, runtime `Life` loop, PostgreSQL store & migrations (`0001`–`0006`), and `humanctl` CLI.
+- `src/human/` — Core clock/events, persona packs (`characters/`), body & world engines, memory domain & retrieval (`memory/`), private/group chat minds, LLM & local ONNX embedder layer, runtime `Life` loop (`world_jobs` / `memory_jobs`), PostgreSQL store & migrations (`0001`–`0007`), and `humanctl` CLI.
 - `tests/` — Stratified into `unit/`, `db/`, `scenario/`, `live/`, and `fixtures/`.
 - `docs/` — Architecture, product specs, character sheets, research notes, and milestone archives (`docs/archive/`).
 
 ## Releases
 
-- **`v0.2.0`** (latest) — Milestone M3: Three-layer multi-character persona foundation, world simulation domain & PostgreSQL persistence (`0006_world.sql`), single-writer runtime alarms & world jobs, commitment & anchor attribution, dated provisioning, `0005` upgrade (`world init`), and `humanctl timeline`.
+- **`v0.3.0`** (latest) — Milestone M4: Long-term memory domain & PostgreSQL/pgvector persistence (`0007_memory.sql`), local quantized `bge-m3` ONNX + `rjieba` hybrid retrieval (with multi-message batch fusion), full-path privacy isolation & zero-gap delivery checks, independent `memory_jobs` (Digest / Consolidate / backfill), 9-state `promise`/`care` lifecycle, staged disclosures, cross-session blank-fact consistency guard, controlled slang/contact evolution, and post-M4 live-evaluation fixes.
+- **`v0.2.0`** — Milestone M3: Three-layer multi-character persona foundation, world simulation domain & PostgreSQL persistence (`0006_world.sql`), single-writer runtime alarms & world jobs, commitment & anchor attribution, dated provisioning, `0005` upgrade (`world init`), and `humanctl timeline`.
 - **`v0.1.0`** — Milestones M0–M2: Core clock & database foundation, LLM routing/ledger/circuit-breaker, private chat runtime, promises & alarms, voice/manner blind-evaluation tuning, and lightweight group-chat verification.

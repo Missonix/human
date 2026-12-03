@@ -2,25 +2,23 @@
 
 [English](README.md) | **简体中文**
 
-面向日常聊天场景的拟人生活模拟与对话系统：包含三层多角色拟人基座、持续演化的世界模拟、PostgreSQL 持久化状态与基于确定性模拟时钟的全链路测试。
+面向日常聊天场景的拟人生活模拟与对话系统：包含三层多角色拟人基座、持续演化的世界模拟、PostgreSQL + pgvector 长期记忆与全路径隐私隔离，以及基于确定性模拟时钟的全链路测试。
 
-- **当前最新版本**：`v0.2.0`（已完成 M0–M3 里程碑）
-- **上一版本**：`v0.1.0`（已完成 M0–M2 地基、AI 调用层、私聊链路、约定与闹钟、说话分寸盲评定案与轻量群聊验证）
+- **当前最新版本**：`v0.3.0`（已完成 M0–M4 里程碑及真模型端到端实战修复）
+- **历史版本**：`v0.2.0`（M3 她的世界与多角色三层拟人基座）· `v0.1.0`（M0–M2 地基、AI 调用层、私聊链路、约定与闹钟、说话分寸盲评定案与轻量群聊验证）
 
-## 核心特性（`v0.2.0`）
+## 核心特性（`v0.3.0`）
 
-- **多角色三层拟人基座**：
+- **长期记忆、本地 `bge-m3` 向量检索与动态演化（M4）**：
+  - 单一迁移（`0007_memory.sql`）落地 pgvector 1024 维经历、纯追加双时态事实、自我叙事、分受众人物档案与双版印象、分阶段口径资源（`disclosures.yaml`）与受控词库/人物演化（`[memory_evolution]`）
+  - 混合检索融合本地量化 `Xenova/bge-m3` ONNX 向量（可选 `[embed]` 依赖组 `fastembed`，锁定 SHA-256 与不可变每库嵌入指纹）、`rjieba` 中文分词、人物/时间线索、多条连发入站批量向量融合与 UTF-8 字节硬限上下文装配
+  - 独立 `memory_jobs` 状态机（前台优先的聊后提炼 Digest、睡前整理 Consolidate 与异步向量补录）与 `world_progress_at` 解耦，支持幂等遗忘衰减/重要加深及全链路北京时间（`+08:00`）对齐
+  - 覆盖私聊与最小模拟群的全路径隐私隔离（按时刻冻结受众快照、`CliSim.send()` 事务内零空窗投递核验、私事日程块按受众脱敏），以及 9 态 `promise`/`care` 生命周期与跨会话空白背景一致性守卫
+- **多角色三层拟人基座与持续世界模拟（M3）**：
   1. 通用拟人聊天底线（`src/human/characters/_base/chat_manner.yaml`）
   2. 可随 wheel 打包的角色专属 YAML 包（`src/human/characters/jiang-haiyi/`，经 `importlib.resources` 加载）
   3. 参数化私聊/群聊思维引擎，姜海怡固定系统前缀跨日逐字节锁定以命中前缀缓存
-- **持续世界模拟与单写者运行时**：
-  - 身体状态机（困倦与睡眠债、饥饿、寒冷、生理期、生病）
-  - 醒来日日程模型（`[start_at, end_at)`）、导演事件上下限与冷却缓冲、5 条故事线、NPC、Open-Meteo 天气与 RSSHub 信息流（`SIM` 模式下严格离线隔离）
-  - 单生命参与者 `Life` 运行时：`world_jobs` 单一状态机、共享 LLM 并发名额、无锁并发“先想细再回答”、对账退避续排、崩溃原子恢复、封闭白名单共享自身锚点、拆条按原文字符跨度精确归属及未来打算兑现
-- **按现实日期建库、存量升级与时间线核查**：
-  - `humanctl db create --as-of <YYYY-MM-DD|ISO>` 按指定现实日期快速建沙盒库
-  - `humanctl world init` 幂等初始化存量 `0005` 库
-  - `humanctl timeline` 显式区分严格只读数据库模式（支持 `--date` 历史截点回溯）与 `--preview` 离线快进预览
+  - 身体状态机、醒来日日程模型、导演事件上下限与冷静缓冲、5 条故事线、NPC、Open-Meteo 天气与 RSSHub 信息流（`SIM` 严格离线隔离）、无锁并发“先想细再回答”、崩溃原子恢复、按现实日期建库（`--as-of`）、`humanctl world init`、`humanctl memory init` 与 `humanctl timeline`
 
 ## 本地运行
 
@@ -28,6 +26,8 @@
 
 ```sh
 make install
+# 可选：安装本地 ONNX bge-m3 向量嵌入支持
+uv sync --extra embed
 make db-up
 uv run humanctl db create --config config/sandbox.toml
 uv run humanctl status
@@ -41,9 +41,10 @@ uv run humanctl status
 # 按指定北京时间创建并快进沙盒库
 uv run humanctl db create --config config/sandbox.toml --as-of 2026-12-13
 
-# 存量 0005 库执行迁移并幂等补种世界表
+# 存量库执行迁移并幂等补种世界与记忆种子
 uv run humanctl db migrate --config config/sandbox.toml
 uv run humanctl world init --config config/sandbox.toml
+uv run humanctl memory init --config config/sandbox.toml
 
 # 严格读库查看时间线（连库失败直接报错，支持历史截点回溯）
 uv run humanctl timeline --config config/sandbox.toml --date 2026-12-13
@@ -119,11 +120,12 @@ uv run humanctl blind-group --config config/rehearsal.toml \
 ## 目录结构
 
 - `config/` — 存放四个环境的配置、`llm.toml` 与 `runtime.toml`。
-- `src/human/` — 核心时钟/事件、角色包（`characters/`）、身体与世界领域引擎、私聊/群聊思维层、LLM 调用层、单写者运行时、PostgreSQL 存储与迁移（`0001`–`0006`）以及 `humanctl` CLI。
+- `src/human/` — 核心时钟/事件、角色包（`characters/`）、身体与世界领域引擎、记忆与检索领域层（`memory/`）、私聊/群聊思维层、LLM 与本地 ONNX 嵌入层、单写者运行时（`world_jobs` / `memory_jobs`）、PostgreSQL 存储与迁移（`0001`–`0007`）以及 `humanctl` CLI。
 - `tests/` — 按 `unit/`、`db/`、`scenario/`、`live/` 与 `fixtures/` 分层。
 - `docs/` — 架构设计、产品文档、人物画像、调研与里程碑归档（`docs/archive/`）。
 
 ## 版本记录
 
-- **`v0.2.0`**（最新）— M3 里程碑：多角色三层拟人基座与角色 YAML 包、世界模拟纯领域引擎与持久化（`0006_world.sql`）、单写者运行时闹钟与世界作业闭环、封闭白名单共享锚点与拆条跨度归属、按现实日期建库、0005 升级初始化（`world init`）与 `humanctl timeline`。
+- **`v0.3.0`**（最新）— M4 里程碑：长期记忆纯领域与 PostgreSQL/pgvector 持久化（`0007_memory.sql`）、本地量化 `bge-m3` ONNX + `rjieba` 混合检索（含多条连发批量融合）、全路径隐私隔离与零空窗投递核验、独立 `memory_jobs`（Digest/Consolidate/向量补录）、9 态答应与关心生命周期、微信分阶段口径、跨会话空白背景守卫、受控动态词库与人物演化及真模型实战检测修复。
+- **`v0.2.0`** — M3 里程碑：多角色三层拟人基座与角色 YAML 包、世界模拟纯领域引擎与持久化（`0006_world.sql`）、单写者运行时闹钟与世界作业闭环、封闭白名单共享锚点与拆条跨度归属、按现实日期建库、0005 升级初始化（`world init`）与 `humanctl timeline`。
 - **`v0.1.0`** — M0–M2 里程碑：时钟与数据库地基、AI 调用层与账本熔断、私聊链路与约定闹钟、说话方式与分寸多模型盲评定案、轻量群聊思维层验证。
