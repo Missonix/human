@@ -1236,6 +1236,52 @@ class _JiebaTokenCounter:
         return len(self.dictionary.cut(text))
 
 
+async def test_fact_recall_uses_best_vector_and_prefers_newer_ties(
+    sandbox_database: Config,
+) -> None:
+    store = await _store(sandbox_database)
+    now = datetime(2026, 12, 2, 11, tzinfo=TZ)
+    tokenizer = ChineseTokenizer()
+    embedder = FakeEmbedder()
+    padding = (0.0,) * (embedder.dimension - 3)
+    primary = (1.0, 0.0, 0.0, *padding)
+    overlapping = (0.6, 0.8, 0.0, *padding)
+    orthogonal = (0.0, 0.0, 1.0, *padding)
+    values = ("旧唱片", "旅行保温杯", "透明文件夹", "皮面笔记本")
+    async with _transaction(store, now) as tx:
+        for index, (value, embedding) in enumerate(
+            zip(values, (overlapping, overlapping, primary, orthogonal), strict=True)
+        ):
+            await memory.revise_fact(
+                tx,
+                BitemporalFact(
+                    UUID(int=index + 1),
+                    "self",
+                    f"收藏品{index}",
+                    value,
+                    SELF_AUDIENCE,
+                    now - timedelta(days=4),
+                    now - timedelta(days=3 - index),
+                ),
+                embedding=embedding,
+                fingerprint=embedder.fingerprint,
+            )
+        result = await memory.retrieve_context(
+            tx,
+            uuid4(),
+            "private",
+            frozenset({uuid4()}),
+            "空间曲率",
+            tokenizer,
+            embedding=primary,
+            extra_embeddings=(overlapping, orthogonal),
+            fingerprint=embedder.fingerprint,
+        )
+    assert [
+        line.partition("：")[2] for line in result.text.splitlines() if line.startswith("- ")
+    ] == [*reversed(values)]
+
+
 async def test_retrieval_applies_the_selected_tokenizer_to_the_fully_rendered_context(
     sandbox_database: Config,
 ) -> None:

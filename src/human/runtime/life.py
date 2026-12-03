@@ -1,7 +1,7 @@
 """Private-chat life process and its single mailbox participant."""
 
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -133,12 +133,13 @@ type Hook = Callable[[str], None]
 class ThoughtLookup:
     inputs: ThoughtInput
     query_text: str
+    query_texts: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
 class LookupResult:
     lookup: ThoughtLookup
-    embedding: list[float] | None
+    embeddings: list[list[float]]
 
 
 type MailboxAction = (
@@ -589,7 +590,9 @@ class Life:
                         (inputs.thought.id,),
                     )
                     await tx.advance_progress()
-                    return MailboxStep(action=ThoughtLookup(inputs, query))
+                    return MailboxStep(
+                        action=ThoughtLookup(inputs, query, self._query_texts(inputs, query))
+                    )
                 return MailboxStep(action=await self._prepare_thought(tx, inputs, current, query))
             if work.kind == "outbox":
                 return MailboxStep(action=await begin_send(tx, work.id))
@@ -617,18 +620,37 @@ class Life:
             return MailboxStep()
 
     @staticmethod
-    def _query_text(inputs: ThoughtInput) -> str:
-        return next(
-            (line.text for line in reversed(inputs.history) if line.inbound_seq is not None), ""
+    def _trigger_texts(inputs: ThoughtInput) -> tuple[str, ...]:
+        trigger_ids = frozenset(inputs.trigger_inbound_message_ids)
+        texts = tuple(
+            line.text
+            for message_id, line in zip(inputs.message_ids, inputs.history, strict=False)
+            if line.inbound_seq is not None and message_id in trigger_ids
         )
+        return texts or next(
+            ((line.text,) for line in reversed(inputs.history) if line.inbound_seq is not None), ()
+        )
+
+    @classmethod
+    def _query_text(cls, inputs: ThoughtInput) -> str:
+        return "\n".join(cls._trigger_texts(inputs))
+
+    @classmethod
+    def _query_texts(cls, inputs: ThoughtInput, query_text: str) -> tuple[str, ...]:
+        recent = tuple(
+            dict.fromkeys(text for text in reversed(cls._trigger_texts(inputs)) if text.strip())
+        )
+        return recent[:4][::-1] or (query_text,)
 
     async def _lookup(self, lookup: ThoughtLookup) -> None:
         assert self.embedder is not None
         try:
-            (embedding,) = await run_embedding(self.embedder.embed_queries, [lookup.query_text])
+            embeddings = await run_embedding(self.embedder.embed_queries, list(lookup.query_texts))
+            if len(embeddings) != len(lookup.query_texts):
+                raise EmbeddingFailure()
         except EmbeddingFailure:
-            embedding = None
-        self._lookups.append(LookupResult(lookup, embedding))
+            embeddings = []
+        self._lookups.append(LookupResult(lookup, embeddings))
         self.wake()
 
     async def _finish_thought_lookup(
@@ -649,6 +671,7 @@ class Life:
             or inputs.members != lookup.inputs.members
             or inputs.message_ids != lookup.inputs.message_ids
             or self._query_text(inputs) != lookup.query_text
+            or self._query_texts(inputs, lookup.query_text) != lookup.query_texts
         ):
             await discard_thought(tx, inputs.thought, inputs.room)
             return None
@@ -658,9 +681,16 @@ class Life:
                 (inputs.thought.id,),
             )
             return None
-        if result.embedding is None:
+        if not result.embeddings:
             await tx.event(EventType.EMBEDDING_QUERY_FAILED, thought_id=str(inputs.thought.id))
-        return await self._prepare_thought(tx, inputs, current, lookup.query_text, result.embedding)
+        return await self._prepare_thought(
+            tx,
+            inputs,
+            current,
+            lookup.query_text,
+            result.embeddings[0] if result.embeddings else None,
+            extra_embeddings=result.embeddings[1:],
+        )
 
     async def _prepare_thought(
         self,
@@ -669,6 +699,8 @@ class Life:
         current: world.ActiveBlock,
         query_text: str,
         embedding: list[float] | None = None,
+        *,
+        extra_embeddings: Sequence[Sequence[float]] = (),
     ) -> ThoughtRequest | None:
         intent = inputs.thought
         if inputs.room.version != intent.version or not is_visible_to(
@@ -707,8 +739,8 @@ class Life:
             inputs.members,
             query_text,
             self._tokenizer,
-            blank_fact_slots=memory_guards.blank_slots_for_triggers(tx, triggers),
             embedding=embedding,
+            extra_embeddings=extra_embeddings,
             fingerprint=self._embedding_fingerprint,
         )
         stickers = await visible_stickers(tx, inputs.room.kind, inputs.members)

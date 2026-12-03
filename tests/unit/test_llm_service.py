@@ -2,7 +2,7 @@ import asyncio
 import json
 from base64 import encodebytes
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import cast
@@ -56,7 +56,7 @@ from human.mind.chat import (
 )
 from human.persona import load_character
 from human.promises.dates import PromiseDateRules
-from human.runtime.memory_jobs import run_memory_job
+from human.runtime.memory_jobs import _DigestReply, run_memory_job
 from human.runtime.world_jobs import Perception, run_world_job
 from human.store.llm_ledger import CallOutcome, CallRequest, LedgerEvent, LLMLedger, Reservation
 from human.store.memory_jobs import MemoryWork, audience_payload
@@ -229,10 +229,13 @@ async def test_memory_workers_send_schema_guidance_and_keep_route_scripts_separa
     await clock.advance(timedelta())
     try:
         embedded = FakeEmbedder()
+        stored_time = START.astimezone(UTC).isoformat()
         source = {
             "audience": audience_payload(SELF_AUDIENCE),
-            "episodes": [{"text": "白天去了咖啡店"}],
+            "episodes": [{"text": "白天去了咖啡店", "occurred_at": stored_time}],
         }
+        messages = [{"text": "昨天去了宁波咖啡店", "sent_world_time": stored_time}]
+        handles = {"A1": {"promise_id": str(new_id()), "due": stored_time}}
         digest_task = clock.spawn(
             run_memory_job(
                 service,
@@ -241,8 +244,8 @@ async def test_memory_workers_send_schema_guidance_and_keep_route_scripts_separa
                     MemoryJob(new_id(), "digest", "digest", START, new_id()),
                     {
                         "audience": source["audience"],
-                        "messages": [{"text": "昨天去了宁波咖啡店"}],
-                        "commitment_handles": {},
+                        "messages": messages,
+                        "commitment_handles": handles,
                     },
                     "固定角色前缀",
                 ),
@@ -290,6 +293,27 @@ async def test_memory_workers_send_schema_guidance_and_keep_route_scripts_separa
                 guidance = request.messages[0]["content"]
                 assert isinstance(guidance, str) and guidance.startswith("固定角色前缀")
                 assert "样例" in guidance
+                content = request.messages[1]["content"]
+                assert isinstance(content, str)
+                prompt = json.loads(content)
+                if request.purpose == "digest":
+                    assert prompt["messages"][0]["sent_world_time"] == START.isoformat()
+                    assert prompt["active_commitments"]["A1"] == {"due": START.isoformat()}
+                    example = json.loads(guidance.rsplit("样例：", 1)[1])
+                    draft = _DigestReply.model_validate(example)
+                    assert draft.episodes and draft.facts and draft.terms and draft.person_mentions
+                    assert {item.kind for item in draft.commitments} == {"care", "promise"}
+                    assert draft.commitment_updates
+                    assert "纯提问、待回忆的内容和一次性寒暄不写入 facts" in guidance
+                    assert '角色本人的事实写 subject="self"' in guidance
+                    assert '当前对话人的事实写 subject="对方"' in guidance
+                    assert "第三方的事实保留原称谓" in guidance and "subject_person_id" in guidance
+                else:
+                    assert prompt["episodes"][0]["occurred_at"] == START.isoformat()
+                    assert "禁止原样复述或照抄单条输入经历" in guidance
+        assert messages[0]["sent_world_time"] == stored_time
+        assert handles["A1"]["due"] == stored_time
+        assert source["episodes"][0]["occurred_at"] == stored_time
     finally:
         await service.close()
         await clock.close()

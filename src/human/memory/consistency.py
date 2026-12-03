@@ -497,11 +497,56 @@ _SLOT_QUESTIONS: Mapping[BlankFactSlot, str] = {
         r"(?:零食|零嘴|小吃)"
     ),
 }
-_PURE_DEFLECTION = re.compile(
-    r"(?:(?:太久了?|都那么久了|小时候的事了?|小学的事了?)\s*)?"
-    r"(?:"
+_DEFLECTION = (
+    r"(?:太久了?|都那么久了|小时候的事了?|小学的事了?|"
     r"(?:我\s*)?(?:(?:实在|真的|真|已经|有点|都|完全)\s*)?"
-    r"(?:记不清(?:楚)?|想不起来|不记得|忘了|给忘了)(?:了|啦|诶|呀|啊|呢)?)?"
+    r"(?:记不清(?:楚)?|想不起来|不记得|忘了|给忘了|得想想)(?:了|啦|诶|呀|啊|呢)?|"
+    r"(?:都)?是(?:幼儿园|小时候|小学|以前)(?:的事|那些事)(?:了|啦|啊)?|"
+    r"[你妳您]呢|"
+    r"(?:你)?问(?:这个|这些)(?:干嘛|干什么|做什么)|"
+    r"你(?:怎么|为啥|为什么)(?:突然)?问(?:这个|这些))"
+)
+_PURE_DEFLECTION = re.compile(rf"{_DEFLECTION}(?:\s*{_DEFLECTION})*")
+_SLOT_REPLY_TOPICS: Mapping[BlankFactSlot, re.Pattern[str]] = {
+    "childhood_best_friend": re.compile(
+        rf"(?:{_SLOT_QUESTIONS['childhood_best_friend']}|最(?:好|要好|亲)的?(?:朋友|玩伴|同学|闺蜜))"
+    ),
+    "elementary_school": re.compile(rf"(?:{_SLOT_QUESTIONS['elementary_school']}|小学)"),
+    "favorite_childhood_snack": re.compile(
+        rf"(?:{_SLOT_QUESTIONS['favorite_childhood_snack']}|最(?:喜欢|爱)的?(?:零食|零嘴|小吃)|零食)"
+    ),
+}
+_ECHO_END = re.compile(r"^\s*(?:叫(?:什么(?:名字)?|啥)|是(?:谁|什么|哪所)|呢|啊|呀|嘛)?\s*")
+_HEDGE = r"(?:好像|应该|可能|大概|貌似)"
+_FRIEND_SUBJECT = r"(?:[他她]|那个人|(?:我(?:的)?|那个)(?:朋友|同学|同桌|闺蜜|玩伴))"
+_SLOT_ANSWER_CUES: Mapping[BlankFactSlot, re.Pattern[str]] = {
+    "childhood_best_friend": re.compile(
+        rf"(?:名字\s*(?:{_HEDGE})?\s*(?:是|叫)|{_HEDGE}\s*(?:也)?叫|"
+        rf"(?:^|[\s了啦吧啊呢]|{_FRIEND_SUBJECT})\s*(?:也|就)?叫(?:做)?)"
+        r"\s*(?![你我他她了醒车个辆])\w"
+        r"|(?:跟|和|与)\s*\w+\s*(?:玩得最好|关系最好|最要好)"
+    ),
+    "elementary_school": re.compile(r"(?:在|念|读|上)\s*\w+?(?:小学|附小)|\w+(?:小学|附小)$"),
+    "favorite_childhood_snack": re.compile(r"最(?:喜欢|爱)吃\s*\w"),
+}
+_BARE_ANSWER = re.compile(
+    rf"(?:{_HEDGE}\s*)?(?:也?是\s*)?(?P<value>[\u3400-\u9fffA-Za-z0-9]{{1,4}}?|"
+    r"[A-Za-z]+(?: [A-Za-z]+){0,2}?)(?:吧|来着|啊|啦|呢|吗)?"
+)
+_BARE_SNACK_ANSWER = re.compile(
+    rf"(?:{_HEDGE}\s*)?(?:也?是\s*)?(?P<value>[\u3400-\u9fffA-Za-z0-9]{{1,8}}?)(?:吧|来着|啊|啦|呢|吗)?"
+)
+_SNACK_NON_ANSWER = re.compile(
+    r"[我你他她它没不哪啥怎为谁吗？?]|"
+    r"(?:今天|明天|后天|今晚|明晚|周[末一二三四五六日天]|下周|这周|本周|"
+    r"上次|下次|刚才|现在|已经|打算|准备|要去|想去|那些事|那时候|干嘛|加油|收到|知道)"
+)
+_PLAN_DAY = r"(?:[这本下]周|[这本下]?周[末一二三四五六日天]|今天|明天|后天|今晚|明晚)"
+_PLAN_MOVE = r"(?:不回(?:去|来)?|回(?:家|宿舍|去|来)|去(?:学校|超市|宿舍))"
+_OTHER_SHORT_REPLY = re.compile(
+    r"(?:[嗯哦]+|好(?:的)?|行|收到|没问题|知道了|加油|(?i:ok|okay)|"
+    rf"{_PLAN_DAY}(?:早上|上午|中午|下午|晚上)?[\u3400-\u9fffA-Za-z0-9]*|"
+    rf"(?:我|先)?{_PLAN_MOVE})(?:啊|呀|吧|啦|呢)?"
 )
 _SAFE_VALUES: Mapping[BlankFactSlot, re.Pattern[str]] = {
     "childhood_best_friend": re.compile(r"(?:[\u3400-\u9fff]{1,8}|[A-Za-z]+(?: [A-Za-z]+){0,2})"),
@@ -564,6 +609,16 @@ def _answer_matches(slot: BlankFactSlot, value: str, clause: str) -> bool:
     )
 
 
+def _blank_reply_topic(slots: Iterable[BlankFactSlot], clause: str) -> re.Match[str] | None:
+    clause = re.sub(r"^(?:我(?:的)?|你问(?:我)?)\s*", "", clause)
+    # "小学最好的朋友" echoes the friend slot when both that and school were asked.
+    return max(
+        (match for slot in slots if (match := _SLOT_REPLY_TOPICS[slot].match(clause))),
+        key=lambda match: match.end(),
+        default=None,
+    )
+
+
 def validate_blank_fact_batch(
     question_slots: Iterable[BlankFactSlot],
     messages: Mapping[str, str],
@@ -611,21 +666,65 @@ def validate_blank_fact_batch(
         details_by_message.setdefault(key, []).append(detail)
     if not slots:
         return
+    protected = {name for raw in (*blocked_names, *contact_names) if (name := _entity_key(raw))}
     for key, text in messages.items():
-        pending = set(details_by_message.get(key, ()))
+        message_details = details_by_message.get(key, ())
+        pending = set(message_details)
         clauses = [part.strip() for part in _PARTS.split(text) if part.strip()]
         if not clauses:
             raise BlankFactConflict("空白背景回复缺少正文")
+        slot_context = False
         for clause in clauses:
             if _PURE_DEFLECTION.fullmatch(clause):
+                slot_context = True
                 continue
             bound = {
                 detail
-                for detail in details_by_message.get(key, ())
+                for detail in message_details
                 if _answer_matches(detail.fact_slot, detail.fact_value, clause)
             }
-            if len(bound) != 1:
+            if len(bound) > 1:
                 raise BlankFactConflict("空白背景答复的分条未唯一绑定到一个槽位值")
-            pending.difference_update(bound)
+            if bound:
+                pending.difference_update(bound)
+                slot_context = True
+                continue
+            topic = _blank_reply_topic(slots, clause)
+            if topic is not None:
+                rest = _ECHO_END.sub("", topic.string[topic.end() :])
+                if rest and not _PURE_DEFLECTION.fullmatch(rest):
+                    raise BlankFactConflict("空白背景回复附有未绑定的取值")
+                slot_context = True
+                continue
+            if any(_SLOT_ANSWER_CUES[slot].search(clause) for slot in slots):
+                raise BlankFactConflict("空白背景回复附有未绑定的取值")
+            deflection = _PURE_DEFLECTION.match(clause)
+            tail = clause[deflection.end() :].strip() if deflection else clause
+            tail = tail.strip('“”‘’\u300c\u300d"')
+            bare = _BARE_ANSWER.fullmatch(tail)
+            if (
+                bare is None
+                and "favorite_childhood_snack" in slots
+                and not _SNACK_NON_ANSWER.search(tail)
+            ):
+                bare = _BARE_SNACK_ANSWER.fullmatch(tail)
+            tail_key = _entity_key(tail)
+            candidate = bare["value"] if bare else ""
+            looks_like_slot_value = (
+                bare is not None
+                # Exempt complete replies only, so a schedule fragment cannot hide a value.
+                and not _OTHER_SHORT_REPLY.fullmatch(tail)
+                and any(_SAFE_VALUES[slot].fullmatch(candidate) for slot in slots)
+            )
+            in_slot_context = slot_context or deflection is not None
+            if (
+                looks_like_slot_value
+                or protected.intersection((_entity_key(candidate), tail_key))
+                or (
+                    in_slot_context
+                    and any(len(name) >= 2 and name in tail_key for name in protected)
+                )
+            ):
+                raise BlankFactConflict("空白背景回复附有未绑定的取值")
         if pending:
             raise BlankFactConflict("声明的空白背景值没有原样出现在所绑分条")

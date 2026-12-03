@@ -856,9 +856,14 @@ def build_chat_prompt(
         for message_id, text in memory_sources:
             context.append(f"本轮入站来源 {message_id} {quote_inline(text)}")
         context.append(
-            "来源明确时可写 cares（source_message_id 或 message_key、topic、when_text）或 "
-            "commitment_updates（handle、source_message_id、action、when_text）。"
-            "action 可为 reschedule、cancel、satisfied。已知结果时在 due_promises 写 "
+            "future_plans 仅含 message_key、when_text、plan_text、location_hint。"
+            "plan_text 直接截取该条原话中的自身动作短语，不加 text 字段。"
+            "对方提到明确日期的近期要紧事（答辩、面试、考试、看病等），"
+            "值得事后问一句时写 cares（source_message_id、topic、when_text）。"
+            "自己明确答应到点问或提醒时写 promises（message_key、topic、when_text）。"
+            "对方提前告知结果、改期或取消已有短编号事项时写 commitment_updates"
+            "（handle、source_message_id、action，改期时补 when_text）。"
+            "action 可为 reschedule、cancel、satisfied。到点事项已有结果时在 due_promises 写 "
             "already_satisfied=true 和 asked=false。"
             "有明确的工作或住处陈述可写 fact_claims，绑定 message_key、fact_key、"
             "value 和原文中的 spoken_value。回答自己的空白背景时，new_details 须"

@@ -1,10 +1,10 @@
 """Character-scoped memory persistence and retrieval."""
 
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import replace
 from datetime import datetime
-from math import hypot, isfinite
+from math import hypot, isfinite, sqrt
 from typing import Any, LiteralString
 from uuid import UUID
 
@@ -34,6 +34,7 @@ from human.memory.retrieval import (
     RetrievalQuery,
     TokenCounter,
     assemble_memory_context,
+    cosine_similarity,
     parse_time_hints,
     retrieve_episodes,
 )
@@ -558,7 +559,7 @@ async def _recall_facts(
     members: frozenset[UUID],
     tokens: frozenset[str],
     people: frozenset[UUID],
-    vector: str | None,
+    vectors: Sequence[str],
     slots: tuple[BlankFactSlot, ...],
 ) -> tuple[BitemporalFact, ...]:
     current_audience = room_audience(scene, members)
@@ -580,10 +581,18 @@ async def _recall_facts(
         "people": sorted(people),
         "keys": [key for key, terms in _FACT_TOPIC_TERMS.items() if tokens.intersection(terms)],
         "slots": list(slots),
-        "vector": vector,
+        "vectors": list(vectors),
     }
+    vector_distance = "embedding <=> %(vector)s::vector(1024)"
+    distance = vector_distance
+    lexical_distance = "NULL::double precision"
+    if len(vectors) > 1:
+        distance = lexical_distance = """
+            (SELECT min(embedding <=> query_vector::vector(1024))
+                FROM unnest(%(vectors)s::text[]) AS queries(query_vector))
+        """
     scored: dict[UUID, tuple[float, BitemporalFact]] = {}
-    if vector is not None:
+    for vector in vectors:
         rows = await (
             await tx.conn.execute(
                 f"""
@@ -592,10 +601,10 @@ async def _recall_facts(
                     WHERE character_id = %(character)s AND {_CURRENT_FACT} AND {visible}
                         AND embedding IS NOT NULL
                 )
-                SELECT {_FACT_COLUMNS}, embedding <=> %(vector)s::vector(1024) AS distance
-                FROM visible_facts ORDER BY distance, fact_id LIMIT 30
+                SELECT {_FACT_COLUMNS}, {distance} AS distance FROM visible_facts
+                ORDER BY {vector_distance}, recorded_world_time DESC, fact_id LIMIT 30
                 """,
-                params,
+                {**params, "vector": vector},
             )
         ).fetchall()
         for row in rows:
@@ -617,7 +626,8 @@ async def _recall_facts(
                             cardinality(%(people)s::uuid[]) = 0
                             OR subject_person_id = ANY(%(people)s::uuid[]))
                         AND visibility_scope = 'audience' AND source_scene = %(scene)s
-                        AND audience_person_ids = %(members)s::uuid[], false) AS current_person_match
+                        AND audience_person_ids = %(members)s::uuid[], false) AS current_person_match,
+                    {lexical_distance} AS distance
                 FROM public.memory_facts
                 WHERE character_id = %(character)s AND {_CURRENT_FACT} AND {visible}
                     AND (search_tokens && %(tokens)s::text[] OR fact_key = ANY(%(keys)s::text[])
@@ -632,9 +642,11 @@ async def _recall_facts(
             )
         ).fetchall()
         for row in rows:
-            fact = _fact(row[:-5])
-            matches, key_match, person_match, _, _ = row[-5:]
+            fact = _fact(row[:-6])
+            matches, key_match, person_match, _, _, best_distance = row[-6:]
             score = scored.get(fact.fact_id, (0.0, fact))[0]
+            if best_distance is not None and 1 - best_distance > DEFAULT_MIN_SEMANTIC_SIMILARITY:
+                score = 1 - best_distance
             relevance = score + matches / max(len(tokens), 1) + 0.2 * key_match + 0.3 * person_match
             scored[fact.fact_id] = (relevance, fact)
     ranked = sorted(
@@ -647,6 +659,7 @@ async def _recall_facts(
                 and item[1].audience == current_audience
             ),
             -item[0],
+            -item[1].recorded_world_time.timestamp(),
             item[1].fact_id,
         ),
     )
@@ -713,6 +726,17 @@ def _render_recalled_facts(
         )
 
 
+def _episode_with_max_similarity(
+    episode: Episode, embeddings: Sequence[Sequence[float]]
+) -> Episode:
+    if episode.embedding is None:
+        return episode
+    similarity = max(cosine_similarity(vector, episode.embedding) for vector in embeddings)
+    # With the unit query (1, 0), this unit vector gives the best cosine score to the
+    # existing fusion ranker, which keeps one shared budget for each retrieval route.
+    return replace(episode, embedding=(similarity, sqrt(1 - similarity**2)))
+
+
 async def retrieve_context(
     tx: ChatTransaction,
     conversation_id: UUID,
@@ -723,6 +747,7 @@ async def retrieve_context(
     *,
     blank_fact_slots: tuple[BlankFactSlot, ...] | None = None,
     embedding: Sequence[float] | None = None,
+    extra_embeddings: Sequence[Sequence[float]] = (),
     fingerprint: str | None = None,
     exact_scan_limit: int = 5000,
     counter: TokenCounter | None = None,
@@ -772,13 +797,17 @@ async def retrieve_context(
     hints = parse_time_hints(query_text, tx.now)
     params = (tx.character_id, tx.now, sorted(members), sorted(members), scene)
     candidates: dict[UUID, Episode] = {}
-    vector = vector_literal(embedding) if embedding is not None else None
-    if vector is not None:
+    embeddings = (
+        (embedding, *extra_embeddings) if embedding is not None else tuple(extra_embeddings)
+    )
+    vectors = tuple(map(vector_literal, embeddings))
+    if vectors:
         await _check_fingerprint(tx, fingerprint, write=False)
+    for vector in vectors:
         for row in await _vector_candidates(tx, params, vector, exact_scan_limit):
             candidates[row[0]] = _episode(row)
 
-    columns = _EPISODE_COLUMNS if embedding is not None else _EPISODE_WITHOUT_VECTOR
+    columns = _EPISODE_COLUMNS if vectors else _EPISODE_WITHOUT_VECTOR
 
     async def collect(
         where: LiteralString, order: LiteralString, args: tuple[object, ...], limit: int
@@ -812,9 +841,16 @@ async def retrieve_context(
         )
     for hint in hints:
         await collect("occurred_at >= %s AND occurred_at < %s", "", (hint.start, hint.end), 20)
+    scoring_candidates: Iterable[Episode] = candidates.values()
+    scoring_embedding = tuple(embeddings[0]) if embeddings else None
+    if len(embeddings) > 1:
+        scoring_candidates = (
+            _episode_with_max_similarity(episode, embeddings) for episode in candidates.values()
+        )
+        scoring_embedding = (1.0, 0.0)
     ranked = retrieve_episodes(
-        candidates.values(),
-        RetrievalQuery(query_text, tuple(embedding) if embedding else None, people, tokens, hints),
+        scoring_candidates,
+        RetrievalQuery(query_text, scoring_embedding, people, tokens, hints),
         now=tx.now,
         target_scene=scene,
         current_members=members,
@@ -861,13 +897,14 @@ async def retrieve_context(
             query_text, character_names=(tx.config.character_pack.voice.display_name,)
         )
     fact_people = frozenset(profile.person_id for profile, _ in mentioned_profiles)
-    facts = await _recall_facts(tx, scene, members, tokens, fact_people, vector, slots)
+    facts = await _recall_facts(tx, scene, members, tokens, fact_people, vectors, slots)
     return assemble_memory_context(
         (
             replace(
                 item,
                 episode=replace(
-                    item.episode, text=f"{item.episode.text} [episode_id={item.episode.episode_id}]"
+                    candidates[item.episode.episode_id],
+                    text=f"{item.episode.text} [episode_id={item.episode.episode_id}]",
                 ),
             )
             for item in ranked

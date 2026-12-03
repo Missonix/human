@@ -1,6 +1,9 @@
+from collections import deque
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import pytest
@@ -18,6 +21,8 @@ from human.memory.retrieval import (
     retrieve_episodes,
 )
 from human.memory.tokenizer import ChineseTokenizer
+from human.mind.chat import ChatLine
+from human.runtime.life import Life, ThoughtLookup
 
 pytestmark = pytest.mark.unit
 
@@ -51,6 +56,47 @@ RECORDED_DOCUMENTS = (
     "今天杭州气温八度还下雨，湿冷湿冷的贴了暖宝宝",
     FRIEND,
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("texts", "expected_queries"),
+    [
+        (
+            ("第一条", "第二条", "第三条", "第四条", "第五条", "第二条"),
+            ["第三条", "第四条", "第五条", "第二条"],
+        ),
+        (("猫咪诊费多少", " ", "猫咪诊费多少"), ["猫咪诊费多少"]),
+    ],
+    ids=["recent-four", "one-distinct-text"],
+)
+async def test_life_uses_one_batch_for_the_recent_distinct_visible_trigger_texts(
+    texts, expected_queries
+):
+    history = (
+        ChatLine(NOW, "上一轮消息", 1),
+        ChatLine(NOW, "角色的回复"),
+        *(ChatLine(NOW, text, seq) for seq, text in enumerate(texts, start=2)),
+    )
+    message_ids = tuple(UUID(int=index + 10) for index in range(len(history)))
+    turn = SimpleNamespace(
+        history=history,
+        message_ids=message_ids,
+        trigger_inbound_message_ids=(*message_ids[1:], UUID(int=99)),
+    )
+    query_text = Life._query_text(turn)
+    assert query_text == "\n".join(texts)
+    query_texts = Life._query_texts(turn, query_text)
+    embedder = SimpleNamespace(
+        embed_queries=AsyncMock(return_value=[[1.0]] * len(expected_queries))
+    )
+    runtime = SimpleNamespace(embedder=embedder, _lookups=deque(), wake=Mock())
+    await Life._lookup(runtime, ThoughtLookup(turn, query_text, query_texts))
+    embedder.embed_queries.assert_awaited_once_with(expected_queries)
+
+    turn.trigger_inbound_message_ids = ()
+    assert Life._query_text(turn) == texts[-1]
+    assert Life._query_texts(turn, texts[-1]) == (texts[-1],)
 
 
 @pytest.mark.asyncio

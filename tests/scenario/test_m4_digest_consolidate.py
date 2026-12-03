@@ -141,7 +141,8 @@ async def test_idle_alarm_moves_and_cap_still_uses_last_digest_time(
         await clock.advance_to(_AT - timedelta(seconds=1))
         assert _payloads(provider, "digest") == []
         await clock.advance_to(_AT)
-        assert len(_payloads(provider, "digest")) == 1
+        [first] = _payloads(provider, "digest")
+        assert first["messages"][0]["sent_world_time"] == (_AT - timedelta(minutes=10)).isoformat()
 
         next_arrival = _AT + timedelta(minutes=25)
         await clock.advance_to(next_arrival)
@@ -740,8 +741,14 @@ async def test_second_bedtime_refreezes_only_remaining_episodes_after_first_appl
     ) as (life, clock, provider):
         await clock.advance_to(wake + timedelta(minutes=2))
         [first] = _payloads(provider, "consolidate")
-        assert any(row["text"] == "第一晚专属输入" for row in first["episodes"])
+        [episode] = [row for row in first["episodes"] if row["text"] == "第一晚专属输入"]
+        assert episode["occurred_at"] == start.isoformat()
         first_key = f"consolidate:{wake.astimezone(TZ).date()}"
+        assert await _rows(
+            config,
+            "SELECT payload->>'triggered_at' FROM public.memory_jobs WHERE dedupe_key = %s",
+            (first_key,),
+        ) == [(bedtime.astimezone(TZ).isoformat(),)]
         life.submit(Inbound("小周", "这条在第一晚结束以后才到"))
         [(next_bedtime, next_wake)] = await _rows(
             config,

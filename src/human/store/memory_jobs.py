@@ -12,6 +12,7 @@ from psycopg import AsyncConnection
 from psycopg.rows import TupleRow
 from psycopg.types.json import Jsonb
 
+from human.core.clock import TZ
 from human.core.errors import ConfigError
 from human.core.ids import new_id
 from human.memory.models import (
@@ -93,7 +94,7 @@ class _DigestMessage:
             "message_id": str(self.message_id),
             "direction": self.direction,
             "text": self.text,
-            "sent_world_time": self.sent_world_time.isoformat(),
+            "sent_world_time": self.sent_world_time.astimezone(TZ).isoformat(),
             "sender_person_id": (
                 str(self.sender_person_id) if self.sender_person_id is not None else None
             ),
@@ -609,7 +610,7 @@ async def _queue_next_consolidation(conn: _Connection, character_id: UUID, now: 
         f"consolidate:{wake_day}",
         {
             "wake_day": wake_day.isoformat(),
-            "triggered_at": triggered_at.isoformat(),
+            "triggered_at": triggered_at.astimezone(TZ).isoformat(),
             "episode_ids": [str(row[0]) for row in sources],
             "buckets": [
                 {
@@ -618,7 +619,7 @@ async def _queue_next_consolidation(conn: _Connection, character_id: UUID, now: 
                         {
                             "episode_id": str(eid),
                             "text": body,
-                            "occurred_at": at.isoformat(),
+                            "occurred_at": at.astimezone(TZ).isoformat(),
                             "person_ids": [str(person_id) for person_id in people],
                         }
                         for eid, body, at, people, *_ in episodes
@@ -899,6 +900,13 @@ async def _apply_digest_facts(
     mentioned_ids = set(mentioned.values())
     mentioned_names: defaultdict[str, set[UUID]] = defaultdict(set)
     visible_ids = set(senders)
+    sender_candidates = senders
+    if (
+        not senders
+        and policy.source_scene == SourceScene.PRIVATE
+        and len(policy.audience_person_ids) == 1
+    ):
+        sender_candidates = {policy.audience_person_ids[0]}
     members = frozenset(policy.audience_person_ids)
     scene: TargetScene = "private" if policy.source_scene == SourceScene.PRIVATE else "group"
     for profile_id, display_name, aliases, *audience in rows:
@@ -932,7 +940,7 @@ async def _apply_digest_facts(
                 person_id = mentioned[subject]
             else:
                 candidates = (
-                    senders
+                    sender_candidates
                     if subject in _SENDER_REFERENCES
                     else mentioned_names.get(subject)
                     or same_bucket.get(subject)

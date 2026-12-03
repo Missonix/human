@@ -11,6 +11,7 @@ import pytest
 from human.memory.consistency import (
     BlankFactConflict,
     BlankFactDetail,
+    BlankFactSlot,
     DisclosureProgress,
     InboundDisclosureTrigger,
     StagedDisclosureViolation,
@@ -439,4 +440,118 @@ def test_blank_fact_validates_the_entire_batch_against_inflight_and_legacy_value
                     AudiencePolicy(VisibilityScope.AUDIENCE, SourceScene.PRIVATE, (UUID(int=77),)),
                 )
             },
+        )
+
+
+@pytest.mark.parametrize(
+    ("other_reply", "blank_reply"),
+    [
+        ("周日下午回拱墅 去我外婆家吃饭", "小时候最好的朋友？我都不记得了 你问这个干嘛"),
+        ("周日下午啊，我周末不一定回去", "小时候最好的朋友啊，有点忘了，都是幼儿园那些事"),
+        ("明天答辩加油啊", "我真想不起来了"),
+        ("行 等你答辩完唠", "太久了 我得想想"),
+    ],
+)
+def test_blank_fact_allows_other_topics_and_natural_deflections(
+    other_reply: str, blank_reply: str
+) -> None:
+    validate_blank_fact_batch(
+        recognize_blank_fact_slots("周日下午去哪？你小时候最好的朋友叫啥？"),
+        {"m1": other_reply, "m2": blank_reply},
+        (),
+        private_entities=(),
+        known_contact_names=(),
+    )
+
+
+def test_blank_fact_allows_a_bound_answer_alongside_other_topics() -> None:
+    validate_blank_fact_batch(
+        ("childhood_best_friend", "elementary_school"),
+        {"m1": "周日下午回拱墅，叫陈晨", "m2": "小学啊，我都不记得了"},
+        (BlankFactDetail("m1", "childhood_best_friend", "陈晨"),),
+        private_entities=(),
+        known_contact_names=(),
+    )
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "我记不清了，你呢？",
+        "我记不清了，周日回家",
+        "我记不清了，周日上班",
+        "我记不清了，周日下午回拱墅",
+        "我记不清了，明天答辩加油",
+        "我记不清了，去超市",
+        "我记不清了，这周不回",
+        "你呢？",
+        "你问这个干嘛",
+    ],
+)
+def test_blank_fact_allows_counterquestions_and_other_plans_after_deflection(reply: str) -> None:
+    validate_blank_fact_batch(
+        recognize_blank_fact_slots("你小时候最好的朋友叫啥？周日下午去哪？"),
+        {"m1": reply},
+        (),
+        private_entities=(),
+        known_contact_names=(),
+    )
+
+
+@pytest.mark.parametrize(
+    ("question", "slot", "committed_value", "reply"),
+    [
+        ("你小时候最喜欢吃的零食是什么？", "favorite_childhood_snack", "米饼", "辣条"),
+        ("你小时候最喜欢吃的零食是什么？", "favorite_childhood_snack", "米饼", "QQ糖"),
+        ("你小时候最喜欢吃的零食是什么？", "favorite_childhood_snack", "米饼", "大白兔奶糖"),
+        ("你小时候最好的朋友叫啥？", "childhood_best_friend", "阿沅", "陈晨"),
+        ("你在哪所小学读书？", "elementary_school", "学军小学", "文三街小学"),
+        ("你在哪所小学读书？", "elementary_school", "文三街小学", "学军小学"),
+    ],
+)
+def test_blank_fact_rejects_unbound_bare_values(
+    question: str, slot: BlankFactSlot, committed_value: str, reply: str
+) -> None:
+    with pytest.raises(BlankFactConflict):
+        validate_blank_fact_batch(
+            recognize_blank_fact_slots(question),
+            {"m1": reply},
+            (),
+            private_entities=(),
+            known_contact_names=(),
+            committed={slot: committed_value},
+        )
+
+
+@pytest.mark.parametrize(
+    ("question", "blank_reply"),
+    [
+        ("你小时候最好的朋友叫啥？", "我记不清了，好像叫林宇"),
+        ("你小时候最好的朋友叫啥？", "我记不清了，叫陈晨"),
+        ("你小时候最好的朋友叫啥？", "叫陈晨"),
+        ("你小时候最好的朋友叫啥？", "小时候最好的朋友？ 阿沅"),
+        ("你小时候最好的朋友叫啥？", "我记不清了 好像也叫小杨"),
+        ("你小时候最好的朋友叫啥？", "明天答辩加油啊 好像叫林宇"),
+        ("你小时候最好的朋友叫啥？", "我同学叫阿沅"),
+        ("你小时候最好的朋友叫啥？", "那个人叫阿沅"),
+        ("你小时候最好的朋友叫啥？", "陈晨吧"),
+        ("你小时候最好的朋友叫啥？", "是陈晨"),
+        ("你小时候最好的朋友叫啥？", "我忘了，林宇后来搬走了"),
+        ("你小时候最好的朋友叫啥？", "我都忘啦，名字好像是陈晨"),
+        ("你在哪所小学读书？", "在学军小学"),
+        ("你小时候最喜欢吃的零食是什么？", "最爱吃辣条"),
+        ("你小时候最喜欢吃的零食是什么？", "我记不清了，辣条吧"),
+        ("你小时候最喜欢吃的零食是什么？", "我记不清了，周日回家，辣条吧"),
+    ],
+)
+def test_blank_fact_rejects_unbound_candidates_alongside_other_topics(
+    question: str, blank_reply: str
+) -> None:
+    with pytest.raises(BlankFactConflict):
+        validate_blank_fact_batch(
+            recognize_blank_fact_slots(f"周日下午去哪？{question}"),
+            {"m1": "周日下午回拱墅 去我外婆家吃饭", "m2": blank_reply},
+            (),
+            private_entities=("陈晨",),
+            known_contact_names=("林宇",),
         )

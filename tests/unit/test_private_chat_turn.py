@@ -748,6 +748,26 @@ def test_prompt_describes_the_expected_json_format() -> None:
     )
 
 
+def test_m4_chat_prompt_explains_memory_output_bindings() -> None:
+    now = datetime(2026, 12, 3, 10, tzinfo=TZ)
+    _, user = build_chat_prompt(now, "空闲", "小陈", [], read_watermark_seq=0, m4=True)
+
+    guidance = user["content"]
+    assert isinstance(guidance, str)
+    assert "future_plans 仅含 message_key、when_text、plan_text、location_hint" in guidance
+    assert "plan_text 直接截取该条原话中的自身动作短语，不加 text 字段" in guidance
+    assert "cares（source_message_id、topic、when_text）" in guidance
+    assert "promises（message_key、topic、when_text）" in guidance
+    assert "提前告知结果、改期或取消已有短编号事项时写 commitment_updates" in guidance
+
+
+def test_future_plan_rejects_text_from_new_details_format() -> None:
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        FuturePlanDraft.model_validate(
+            {"message_key": "m1", "when_text": "周六", "plan_text": "回家", "text": "周六回家"}
+        )
+
+
 def test_seven_field_decision_loads_with_no_future_plan() -> None:
     old_decision = ChatOutput.model_json_schema()["example"].copy()
     del old_decision["future_plans"]

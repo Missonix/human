@@ -661,10 +661,11 @@ async def test_recorded_vectors_reach_model_beyond_thirty_transcript_messages(
     ) as (life, sim, provider):
         # The burst arrives at one world instant. Ingest order breaks the transcript tie.
         life.submit(Inbound("小周", documents[1], channel_seq=1))
-        for seq in range(2, 33):
-            body = "已经掉出短期记录的独特填充" if seq == 2 else f"日常对话填充{seq}"
-            life.submit(Inbound("小周", body, channel_seq=seq))
-        life.submit(Inbound("小周", queries[0], channel_seq=33))
+        life.submit(Inbound("小周", "已经掉出短期记录的独特填充", channel_seq=2))
+        for seq in range(3, 32):
+            life.submit(Inbound("小周", "完全无关的量子力学超导材料公式", channel_seq=seq))
+        life.submit(Inbound("小周", queries[0], channel_seq=32))
+        life.submit(Inbound("小周", queries[1], channel_seq=33))
         life.submit(ModeChange("normal"))
         await sim.advance(timedelta(seconds=15))
         life.submit(Inbound("小周", queries[1], channel_seq=34))
@@ -672,8 +673,10 @@ async def test_recorded_vectors_reach_model_beyond_thirty_transcript_messages(
 
         requests = _chat_requests(provider)
         assert len(requests) == 2
-        for request, eid, text in zip(requests, ids, documents, strict=True):
-            assert f"episode_id={eid}" in request and text in request
+        for eid, text in zip(ids, documents, strict=True):
+            assert f"episode_id={eid}" in requests[0] and text in requests[0]
+        assert f"episode_id={ids[1]}" in requests[1] and documents[1] in requests[1]
+        for request in requests:
             assert "另一人私聊近邻" not in request
             assert "已经掉出短期记录的独特填充" not in request
         snapshots = await _guard_rows(
@@ -694,7 +697,8 @@ async def test_recorded_vectors_reach_model_beyond_thirty_transcript_messages(
         ) == [(1,)]
         assert [len(message_ids) for _, message_ids in snapshots] == [30, 30]
         assert all(out_of_window.isdisjoint(message_ids) for _, message_ids in snapshots)
-        assert str(ids[0]) in snapshots[0][0] and str(ids[1]) in snapshots[1][0]
+        assert {str(eid) for eid in ids} <= set(snapshots[0][0])
+        assert str(ids[1]) in snapshots[1][0]
         assert await _actual_deliveries(config) == []
 
     async with _guard_runtime(config, [_chat_reply()], embedder=None) as (life, sim, provider):
