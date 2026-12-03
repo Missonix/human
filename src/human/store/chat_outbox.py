@@ -3,7 +3,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import Literal, cast
 from uuid import UUID
 
 from psycopg.errors import UniqueViolation
@@ -15,24 +15,37 @@ from human.core.events import EventType
 from human.core.ids import new_id
 from human.core.rng import Rng
 from human.expression.chat import first_send_time, next_send_time, split_messages, typing_time
+from human.memory.evolution import bind_outbox_term_uses
+from human.memory.models import AudiencePolicy, CommitmentChangeDraft, CommitmentDraft
+from human.memory.privacy import UNKNOWN_AUDIENCE, intersect_audiences, is_visible_to
 from human.mind.chat import ChatOutput, PromiseSnapshot, chat_output_for
 from human.persona import check_key_facts
 from human.promises.store import (
     CancellationReason,
     advance_pending,
+    apply_digest_commitments,
     claim,
     commit_reservations,
     get_pending,
+    resolve_due_decision,
     settle_outbox,
 )
+from human.store import memory, memory_guards
 from human.store.chat import (
     ChatTransaction,
     Mail,
     Room,
     Thought,
+    audience_from_row,
+    audience_values,
+    confirm_selected_sticker,
+    current_members,
     discard_thought,
     fail_thought,
     load_thought,
+    members_at,
+    room_audience,
+    selected_sticker,
 )
 from human.store.world import self_facts_at
 from human.store.world_commitments import (
@@ -58,6 +71,8 @@ class OutboxEntry:
     based_on_version: int
     started_version: int | None
     fulfills_promise_id: UUID | None
+    audience: AudiencePolicy = UNKNOWN_AUDIENCE
+    sticker_asset_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +91,7 @@ class SentConfirmation:
 class BoundQuestion:
     promise_id: UUID
     outbox_id: UUID
+    run_seq: int
 
 
 class _PromiseClaimLost(Exception):
@@ -91,12 +107,7 @@ async def _discard_result(tx: ChatTransaction, thought: Thought, room: Room) -> 
     if thought.trigger != "promise":
         return bool(paused or version_changed)
     pending = await get_pending(tx, room.id, thought.trigger_ref)
-    if pending is None or thought.skip_reason == "stale":
-        return True
-    if paused or version_changed:
-        await advance_pending(tx, room.id, thought.trigger_ref, "pause" if paused else "version")
-        return True
-    return False
+    return bool(pending is None or thought.skip_reason == "stale" or paused or version_changed)
 
 
 async def _claim_questions(
@@ -110,14 +121,25 @@ async def _claim_questions(
     try:
         async with tx.conn.transaction():
             for decision in output.due_promises:
+                entry = entries[decision.handle]
+                allowed = await resolve_due_decision(
+                    tx,
+                    thought.conversation_id,
+                    entry,
+                    asked=decision.asked,
+                    already_satisfied=decision.already_satisfied,
+                )
                 if not decision.asked:
                     continue
+                if not allowed:
+                    raise _PromiseClaimLost
                 assert decision.message_key is not None
-                entry = entries[decision.handle]
                 outbox_id = new_id()
                 if not await claim(tx, thought.conversation_id, entry, outbox_id):
                     raise _PromiseClaimLost
-                questions[decision.message_key] = BoundQuestion(entry.promise_id, outbox_id)
+                questions[decision.message_key] = BoundQuestion(
+                    entry.promise_id, outbox_id, entry.run_seq
+                )
     except _PromiseClaimLost:
         return None
     return questions
@@ -127,7 +149,9 @@ async def process_thought_done(tx: ChatTransaction, item: Mail, rng: Rng) -> boo
     thought = await load_thought(tx, UUID(item.ref))
     room = await tx.room(thought.conversation_id)
     assert thought.result is not None and thought.input_snapshot is not None
-    if await _discard_result(tx, thought, room):
+    members = await current_members(tx, room.id)
+    audience = _snapshot_audience(thought, room, members)
+    if await _discard_result(tx, thought, room) or not is_visible_to(audience, room.kind, members):
         await discard_thought(tx, thought, room)
         await tx.finish_mail(item, superseded=True)
         return False
@@ -140,16 +164,32 @@ async def process_thought_done(tx: ChatTransaction, item: Mail, rng: Rng) -> boo
         if failure is None:
             if "validation_basis" in thought.input_snapshot:
                 snapshot = PromiseSnapshot.model_validate(
-                    {key: thought.input_snapshot.get(key) for key in PromiseSnapshot.model_fields}
+                    {
+                        key: thought.input_snapshot[key]
+                        for key in PromiseSnapshot.model_fields
+                        if key in thought.input_snapshot
+                    }
                 )
             output_type = chat_output_for(snapshot) if snapshot is not None else ChatOutput
             output = output_type.model_validate(thought.result["output"])
             if output.future_plans and snapshot is None:
                 failure = "InvalidChatOutput"
-            if output.reply == "now" and await _has_fact_conflicts(
-                tx, [message.text for message in output.messages], thought_id=thought.id
-            ):
-                failure = "KeyFactConflict"
+            if output.reply == "now":
+                sticker_ids = _snapshot_ids(thought.input_snapshot, "sticker_asset_ids")
+                for draft in output.messages:
+                    if draft.sticker_asset_id is None:
+                        continue
+                    asset = await selected_sticker(tx, draft.sticker_asset_id)
+                    if (
+                        asset is None
+                        or asset.asset_id not in sticker_ids
+                        or not is_visible_to(asset.audience, room.kind, members)
+                        or intersect_audiences((asset.audience, audience)) != audience
+                    ):
+                        failure = "StickerAudienceChanged"
+                        break
+                if failure is None:
+                    failure = await memory_guards.validate_reply(tx, thought, output)
             if thought.trigger != "promise" and output.later_minutes is not None:
                 later_at = (tx.now + timedelta(minutes=output.later_minutes)).astimezone(UTC)
     except (OverflowError, ValidationError):
@@ -162,7 +202,31 @@ async def process_thought_done(tx: ChatTransaction, item: Mail, rng: Rng) -> boo
         return False
 
     assert output is not None
-    questions = await _claim_questions(tx, thought, snapshot, output)
+    executable = output
+    if snapshot is not None and snapshot.prompt_version == "m4-chat":
+        assert thought.input_snapshot is not None
+        updated = await apply_digest_commitments(
+            tx,
+            room.id,
+            [
+                CommitmentDraft(
+                    source_message_id=care.source_message_id,
+                    topic=care.topic,
+                    when_text=care.when_text,
+                    kind="care",
+                )
+                for care in output.cares
+                if care.source_message_id is not None
+            ],
+            [
+                CommitmentChangeDraft.model_validate(update.model_dump())
+                for update in output.commitment_updates
+            ],
+            _snapshot_ids(thought.input_snapshot, "trigger_inbound_message_ids"),
+            {entry.handle: (entry.promise_id, entry.run_seq) for entry in snapshot.active_promises},
+        )
+        executable = _without_superseded_questions(output, snapshot, updated)
+    questions = await _claim_questions(tx, thought, snapshot, executable)
     if questions is None:
         await discard_thought(tx, thought, room)
         await tx.finish_mail(item, superseded=True)
@@ -170,14 +234,50 @@ async def process_thought_done(tx: ChatTransaction, item: Mail, rng: Rng) -> boo
     decision_id = await _record_decision(tx, thought, output)
     if thought.trigger == "promise" and not questions:
         await advance_pending(tx, room.id, thought.trigger_ref, "failed")
-    elif output.reply == "now":
+    elif executable.reply == "now":
         await _plan_batch(
-            tx, thought, decision_id, room.channel.channel, output, rng, snapshot, questions
+            tx,
+            thought,
+            decision_id,
+            room.channel.channel,
+            executable,
+            rng,
+            snapshot,
+            questions,
+            audience,
         )
     elif later_at is not None:
         await tx.schedule(room.id, "later", str(thought.id), later_at)
     await tx.finish_mail(item)
     return bool(questions)
+
+
+def _without_superseded_questions(
+    output: ChatOutput, snapshot: PromiseSnapshot, updated: frozenset[UUID]
+) -> ChatOutput:
+    handles = {entry.handle for entry in snapshot.due_promises if entry.promise_id in updated}
+    if not handles:
+        return output
+    omitted = {
+        decision.message_key
+        for decision in output.due_promises
+        if decision.handle in handles and decision.message_key is not None
+    }
+    messages = [draft for draft in output.messages if draft.key not in omitted]
+    return output.model_copy(
+        update={
+            "reply": "seen_no_reply" if output.reply == "now" and not messages else output.reply,
+            "messages": messages,
+            "due_promises": [item for item in output.due_promises if item.handle not in handles],
+            "new_details": [item for item in output.new_details if item.message_key not in omitted],
+            "promises": [item for item in output.promises if item.message_key not in omitted],
+            "cares": [item for item in output.cares if item.message_key not in omitted],
+            "future_plans": [
+                item for item in output.future_plans if item.message_key not in omitted
+            ],
+            "fact_claims": [item for item in output.fact_claims if item.message_key not in omitted],
+        },
+    )
 
 
 async def _has_fact_conflicts(
@@ -206,6 +306,24 @@ async def _has_fact_conflicts(
     return True
 
 
+def _snapshot_ids(snapshot: dict[str, object], key: str) -> list[UUID]:
+    values = snapshot.get(key)
+    if not isinstance(values, list):
+        return []
+    return [UUID(value) for value in values]
+
+
+def _snapshot_audience(thought: Thought, room: Room, members: frozenset[UUID]) -> AudiencePolicy:
+    snapshot = thought.input_snapshot or {}
+    if "required_visibility_scope" not in snapshot:
+        return room_audience("private", members) if room.kind == "private" else UNKNOWN_AUDIENCE
+    return audience_from_row(
+        cast(str, snapshot["required_visibility_scope"]),
+        cast(str, snapshot["required_source_scene"]),
+        _snapshot_ids(snapshot, "required_audience_ids"),
+    )
+
+
 async def _record_decision(tx: ChatTransaction, thought: Thought, output: ChatOutput) -> UUID:
     assert thought.result is not None and thought.input_snapshot is not None
     decision_id = new_id()
@@ -230,7 +348,7 @@ async def _record_decision(tx: ChatTransaction, thought: Thought, output: ChatOu
             Jsonb(thought.input_snapshot),
             Jsonb(output.model_dump(mode="json")),
             thought.result.get("persona_version", "m2a-provisional"),
-            "m3b-chat",
+            thought.input_snapshot.get("prompt_version", "m3b-chat"),
             "m2a-runtime",
             thought.result["model"],
             [UUID(value) for value in call_ids],
@@ -259,6 +377,7 @@ async def _plan_batch(
     rng: Rng,
     snapshot: PromiseSnapshot | None,
     questions: dict[str, BoundQuestion],
+    audience: AudiencePolicy,
 ) -> None:
     settings = tx.config.runtime
     batch_id = new_id()
@@ -278,6 +397,13 @@ async def _plan_batch(
     assert thought.finished_at is not None
     planned_at = thought.finished_at
     ids_by_key: dict[str, UUID] = {}
+    parts: dict[UUID, str] = {}
+    selected_ids = _snapshot_ids(thought.input_snapshot or {}, "memory_term_ids")
+    selected_terms = (
+        [term for term in await memory.read_terms(tx) if term.term_id in selected_ids]
+        if selected_ids
+        else []
+    )
     reservations: list[tuple[UUID, str, dict[str, object]]] = []
     draft_spans = {draft.key: message_anchor_spans(draft.text) for draft in output.messages}
     annotated: dict[str, set[tuple[object, object]]] = {}
@@ -286,6 +412,7 @@ async def _plan_batch(
             annotated.setdefault(detail.message_key, set()).add(
                 (detail.state_kind, detail.state_value)
             )
+    draft_stickers = {draft.key: draft.sticker_asset_id for draft in output.messages}
     for index, part in enumerate(split_messages(output), start=1):
         question = questions.get(part.source_message_key)
         outbox_id = question.outbox_id if question is not None else new_id()
@@ -297,14 +424,18 @@ async def _plan_batch(
             if index == 1
             else next_send_time(planned_at, typing)
         )
+        sticker_id = draft_stickers.pop(part.source_message_key, None)
         ids_by_key[part.source_message_key] = outbox_id
+        parts[outbox_id] = part.text
         await tx.conn.execute(
             """
             INSERT INTO public.outbox (
                 outbox_id, character_id, batch_id, seq_in_batch, source_message_key,
                 conversation_id, channel, content, typing_seconds, planned_world_time,
-                status, decision_id, fulfills_promise_id
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'planned', %s, %s)
+                status, decision_id, fulfills_promise_id, fulfills_promise_run_seq,
+                required_visibility_scope, required_source_scene, required_audience_ids,
+                sticker_asset_id
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'planned', %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 outbox_id,
@@ -319,6 +450,9 @@ async def _plan_batch(
                 planned_at,
                 decision_id,
                 question.promise_id if question is not None else None,
+                question.run_seq if question is not None else None,
+                *audience_values(audience),
+                sticker_id,
             ),
         )
         reservations.extend(
@@ -331,10 +465,27 @@ async def _plan_batch(
             )
         )
     reservations.extend(
-        (ids_by_key[detail.message_key], "detail", {"text": detail.text})
+        (
+            ids_by_key[detail.message_key],
+            "blank_fact" if detail.fact_slot else "detail",
+            {"fact_slot": detail.fact_slot, "fact_value": detail.fact_value}
+            if detail.fact_slot
+            else {"text": detail.text},
+        )
         for detail in output.new_details
     )
-    if output.promises or output.future_plans:
+    reservations.extend(await memory_guards.reserve_disclosure_parts(tx, thought, parts))
+    for outbox_id, body in parts.items():
+        for usage in bind_outbox_term_uses(outbox_id, body, selected_terms):
+            await tx.conn.execute(
+                """
+                INSERT INTO public.outbox_used_terms (character_id, outbox_id, term_id)
+                VALUES (%s,%s,%s) ON CONFLICT DO NOTHING
+                """,
+                (tx.character_id, outbox_id, usage.term_id),
+            )
+    outbound_cares = [care for care in output.cares if care.message_key is not None]
+    if output.promises or output.future_plans or outbound_cares:
         assert snapshot is not None
         date_rules = snapshot.date_rules.model_dump(mode="json")
         reservations.extend(
@@ -349,6 +500,20 @@ async def _plan_batch(
                 },
             )
             for promise in output.promises
+        )
+        reservations.extend(
+            (
+                ids_by_key[care.message_key],
+                "care",
+                {
+                    "topic": care.topic,
+                    "when_text": care.when_text,
+                    "validation_basis": snapshot.validation_basis.isoformat(),
+                    "date_rules": date_rules,
+                },
+            )
+            for care in outbound_cares
+            if care.message_key is not None
         )
         reservations.extend(
             (
@@ -457,7 +622,8 @@ async def load_outbox(tx: ChatTransaction, outbox_id: UUID) -> OutboxEntry:
         await tx.conn.execute(
             """
             SELECT o.batch_id, o.conversation_id, o.content, o.send_started_world_time,
-                   o.status, b.based_on_version, b.started_version, o.fulfills_promise_id
+                   o.status, b.based_on_version, b.started_version, o.fulfills_promise_id,
+                   o.required_visibility_scope, o.required_source_scene, o.required_audience_ids, o.sticker_asset_id
             FROM public.outbox o JOIN public.batches b ON b.batch_id = o.batch_id
             WHERE o.character_id = %s AND o.outbox_id = %s
             """,
@@ -465,7 +631,33 @@ async def load_outbox(tx: ChatTransaction, outbox_id: UUID) -> OutboxEntry:
         )
     ).fetchone()
     assert row is not None
-    return OutboxEntry(outbox_id, *row)
+    (
+        batch_id,
+        conversation_id,
+        content,
+        started,
+        status,
+        version,
+        started_version,
+        promise_id,
+        scope,
+        scene,
+        ids,
+        sticker_asset_id,
+    ) = row
+    return OutboxEntry(
+        outbox_id,
+        batch_id,
+        conversation_id,
+        content,
+        started,
+        status,
+        version,
+        started_version,
+        promise_id,
+        audience_from_row(scope, scene, ids),
+        sticker_asset_id,
+    )
 
 
 async def begin_send(tx: ChatTransaction, outbox_id: UUID) -> Delivery | None:
@@ -483,20 +675,41 @@ async def begin_send(tx: ChatTransaction, outbox_id: UUID) -> Delivery | None:
         )
         await tx.advance_progress()
         return None
+    members = await current_members(tx, room.id)
+    sticker = await selected_sticker(tx, entry.sticker_asset_id) if entry.sticker_asset_id else None
+    if not is_visible_to(entry.audience, room.kind, members) or (
+        entry.sticker_asset_id is not None
+        and (sticker is None or not is_visible_to(sticker.audience, room.kind, members))
+    ):
+        await tx.event(EventType.PRIVACY_SEND_BLOCKED, outbox_id=str(entry.id))
+        await cancel_batch(tx, entry.batch_id, "earlier_entry", rethink_unstarted=False)
+        await tx.advance_progress()
+        return None
+    thought_row = await (
+        await tx.conn.execute(
+            "SELECT thought_id FROM public.batches WHERE batch_id = %s", (entry.batch_id,)
+        )
+    ).fetchone()
+    assert thought_row is not None
+    thought = await load_thought(tx, thought_row[0])
     failure = None
-    if await _has_fact_conflicts(tx, [entry.content], outbox_id=entry.id):
+    if (thought.input_snapshot or {}).get("prompt_version") == "m4-chat":
+        assert thought.result is not None
+        try:
+            output = ChatOutput.model_validate(
+                thought.result["output"], context="delivered_or_planned_decision"
+            )
+        except ValidationError:
+            failure = "InvalidChatOutput"
+        else:
+            failure = await memory_guards.validate_reply(tx, thought, output, outbox_id=entry.id)
+    elif await _has_fact_conflicts(tx, [entry.content], outbox_id=entry.id):
         failure = "KeyFactConflict"
-    elif not await plans_can_send(tx, entry.id):
+    if failure is None and not await plans_can_send(tx, entry.id):
         failure = "PlanDateUnresolved"
     if failure is not None:
         await cancel_batch(tx, entry.batch_id, "earlier_entry")
-        row = await (
-            await tx.conn.execute(
-                "SELECT thought_id FROM public.batches WHERE batch_id = %s", (entry.batch_id,)
-            )
-        ).fetchone()
-        assert row is not None
-        await fail_thought(tx, await load_thought(tx, row[0]), failure)
+        await fail_thought(tx, thought, failure)
         await tx.advance_progress()
         return None
     if first:
@@ -512,13 +725,19 @@ async def begin_send(tx: ChatTransaction, outbox_id: UUID) -> Delivery | None:
     return Delivery(entry, room.channel, tx.now)
 
 
-async def fail_send(tx: ChatTransaction, entry: OutboxEntry, *, uncertain: bool) -> None:
+async def fail_send(
+    tx: ChatTransaction, entry: OutboxEntry, *, uncertain: bool, audience_rejected: bool = False
+) -> None:
     changed = await tx.conn.execute(
         """
         UPDATE public.outbox SET status = %s WHERE outbox_id = %s
           AND (status = 'sending' OR (NOT %s AND status = 'unverified'))
         """,
-        ("unverified" if uncertain else "failed", entry.id, uncertain),
+        (
+            "unverified" if uncertain else "cancelled" if audience_rejected else "failed",
+            entry.id,
+            uncertain,
+        ),
     )
     if changed.rowcount != 1:
         return
@@ -530,7 +749,8 @@ async def fail_send(tx: ChatTransaction, entry: OutboxEntry, *, uncertain: bool)
         due = tx.now + timedelta(seconds=tx.config.runtime.reconcile_seconds)
         await tx.schedule(entry.conversation_id, "reconcile", str(entry.id), due)
     else:
-        await tx.event(EventType.SEND_FAILED, outbox_id=str(entry.id))
+        event = EventType.PRIVACY_SEND_BLOCKED if audience_rejected else EventType.SEND_FAILED
+        await tx.event(event, outbox_id=str(entry.id))
     await tx.advance_progress()
 
 
@@ -559,12 +779,19 @@ async def confirm_sent(
             raise
         return None
 
+    room = await tx.room(entry.conversation_id)
+    at_delivery = await members_at(tx.conn, tx.character_id, room.id, receipt.delivered_world_time)
+    spoken_audience = (
+        intersect_audiences((entry.audience, room_audience(room.kind, at_delivery)))
+        or UNKNOWN_AUDIENCE
+    )
     await tx.conn.execute(
         """
         INSERT INTO public.messages (
             message_id, character_id, conversation_id, direction, outbox_id, content,
-            sent_world_time, received_world_time
-        ) VALUES (%s, %s, %s, 'outbound', %s, %s, %s, %s)
+            sent_world_time, received_world_time, visibility_scope, source_scene,
+            audience_person_ids, trusted_channel_seq
+        ) VALUES (%s, %s, %s, 'outbound', %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (outbox_id) DO NOTHING
         """,
         (
@@ -575,7 +802,25 @@ async def confirm_sent(
             entry.content,
             receipt.delivered_world_time,
             tx.now,
+            *audience_values(spoken_audience),
+            receipt.trusted_channel_seq,
         ),
+    )
+    await confirm_selected_sticker(tx, entry.id)
+    await memory_guards.confirm_guards(
+        tx, room.id, entry.id, receipt.delivered_world_time, receipt.trusted_channel_seq
+    )
+    await tx.conn.execute(
+        """
+        WITH used AS (
+            UPDATE public.outbox_used_terms SET applied = true
+            WHERE character_id = %s AND outbox_id = %s AND NOT applied RETURNING term_id
+        )
+        UPDATE public.learned_terms t SET use_count = use_count + 1,
+            last_used_world_time = GREATEST(last_used_world_time, %s)
+        FROM used WHERE t.character_id = %s AND t.term_id = used.term_id
+        """,
+        (tx.character_id, entry.id, receipt.delivered_world_time, tx.character_id),
     )
     await _commit_details(tx, entry.id)
     await confirm_anchors(tx, entry.id, receipt.delivered_world_time)
@@ -586,6 +831,9 @@ async def confirm_sent(
     await settle_outbox(tx, entry.fulfills_promise_id, entry.id, "confirmed")
     await _update_batch_after_receipt(tx, entry.batch_id, receipt.delivered_world_time)
     await tx.advance_progress(receipt.delivered_world_time)
+    from human.store.memory_jobs import refresh_digest_alarm
+
+    await refresh_digest_alarm(tx, entry.conversation_id)
     return SentConfirmation(registered)
 
 

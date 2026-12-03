@@ -1,15 +1,24 @@
 """Private-chat life process and its single mailbox participant."""
 
 from collections import deque
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from importlib.util import find_spec
 from typing import Literal
 from uuid import UUID
 
 from httpx import MockTransport
 
-from human.channels.base import Channel, Conversation, SendFailed, SendUncertain
+from human.channels.base import (
+    AudienceChangedRejected,
+    Channel,
+    Conversation,
+    KeyFactChangedRejected,
+    SendFailed,
+    SendUncertain,
+)
 from human.channels.cli_sim import CliSim
 from human.config import Config
 from human.core.clock import (
@@ -22,19 +31,26 @@ from human.core.clock import (
     TaskHandle,
 )
 from human.core.environment import ClockMode, Environment
-from human.core.errors import ConfigError, LifeProgressChanged, LLMFailure
+from human.core.errors import ConfigError, EmbeddingFailure, LifeProgressChanged, LLMFailure
+from human.core.events import EventType
 from human.core.rng import Rng
+from human.llm.embedder import Embedder, LocalOnnxEmbedder, run_embedding
 from human.llm.provider import Message, Provider
 from human.llm.service import LLM
+from human.memory.models import AudiencePolicy
+from human.memory.privacy import intersect_audiences, is_visible_to
+from human.memory.tokenizer import ChineseTokenizer
 from human.mind.chat import PromiseSnapshot, build_chat_prompt, chat_output_for
 from human.persona import CharacterVoice
+from human.promises.store import list_due
+from human.runtime.memory_jobs import run_memory_job
 from human.runtime.world_jobs import (
     Perception,
     open_perception,
     run_world_job,
     world_job_uses_model,
 )
-from human.store import world
+from human.store import memory, memory_guards, memory_jobs, world
 from human.store.chat import (
     ChatStore,
     ChatTransaction,
@@ -45,6 +61,7 @@ from human.store.chat import (
     ThoughtInput,
     complete_thought,
     deliver_read_receipt,
+    discard_thought,
     next_work,
     prepare_thought,
     process_promise_due,
@@ -53,8 +70,11 @@ from human.store.chat import (
     read_inbound,
     read_recovery_times,
     reset_thoughts,
+    restricted_source,
+    room_audience,
     save_inbound,
     start_thought,
+    visible_stickers,
 )
 from human.store.chat_outbox import (
     Delivery,
@@ -107,8 +127,32 @@ class ThoughtRequest:
 
 type Input = Inbound | Stop | TimeJump | ModeChange
 type Hook = Callable[[str], None]
-type MailboxAction = ThoughtRequest | Delivery | ReadReceipt | Reconciliation | world.WorldJob
-type WorkerKind = Literal["thought", "model_world", "local_world"]
+
+
+@dataclass(frozen=True, slots=True)
+class ThoughtLookup:
+    inputs: ThoughtInput
+    query_text: str
+
+
+@dataclass(frozen=True, slots=True)
+class LookupResult:
+    lookup: ThoughtLookup
+    embedding: list[float] | None
+
+
+type MailboxAction = (
+    ThoughtRequest
+    | ThoughtLookup
+    | Delivery
+    | ReadReceipt
+    | Reconciliation
+    | world.WorldJob
+    | memory_jobs.MemoryWork
+)
+type WorkerKind = Literal[
+    "thought", "lookup", "model_world", "local_world", "memory_model", "memory_local"
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +161,7 @@ class MailboxStep:
     after_commit_hook: str | None = None
     idle: bool = False
     next_due: datetime | None = None
+    admit_memory_call: bool = False
 
 
 @dataclass(slots=True)
@@ -133,6 +178,7 @@ class Life:
     store: ChatStore
     rng: Rng
     hook: Hook | None = None
+    embedder: Embedder | None = None
     voice: CharacterVoice = field(init=False)
     handle: TaskHandle[None] = field(init=False)
 
@@ -142,6 +188,12 @@ class Life:
         self._wake: ClockQueue[None] = self.clock.queue()
         self._max_model_slots = self.store.config.llm.provider.max_concurrency
         self._workers: dict[TaskHandle[None], WorkerKind] = {}
+        self._lookups: deque[LookupResult] = deque()
+        self._memory_requests: deque[ClockEvent] = deque()
+        self._active_memory_calls = 0
+        self._active_world_model_calls = 0
+        self._model_slot_released = self.clock.event()
+        self._tokenizer = ChineseTokenizer()
 
     def submit(self, item: Input) -> None:
         self._inputs.append(item)
@@ -178,6 +230,8 @@ class Life:
         try:
             if sim_startup is not None:
                 async with self.store.transaction(self.clock, "复核模拟启动时间") as tx:
+                    if self.embedder is not None:
+                        await memory.check_embedder(tx, self.embedder)
                     floor, _ = await read_recovery_times(tx.conn, tx.character_id)
                     if tx.now < floor and not sim_startup.auto_align:
                         raise LifeProgressChanged()
@@ -208,7 +262,14 @@ class Life:
                 tx.conn, tx.character_id, tx.config.character_pack, tx.now
             )
             if compatible:
-                await world.recover_jobs(tx.conn, tx.character_id, tx.now)
+                if self.embedder is not None:
+                    await memory.check_embedder(tx, self.embedder)
+                await memory_jobs.recover_memory_jobs(
+                    tx, embedding_fingerprint=self._embedding_fingerprint
+                )
+                await world.recover_jobs(
+                    tx.conn, tx.character_id, tx.now, pack=tx.config.character_pack
+                )
                 await reset_thoughts(tx)
                 unresolved = await recover_outbox(tx)
                 await tx.advance_progress()
@@ -216,6 +277,19 @@ class Life:
             raise ConfigError("库内世界规则或角色数据版本与当前程序不一致。")
         for entry_id in unresolved:
             await self._reconcile(entry_id)
+        async with self.store.transaction(self.clock, "复核恢复后的到期约定") as tx:
+            if tx.mode == "normal":
+                rooms = await (
+                    await tx.conn.execute(
+                        """
+                        SELECT DISTINCT conversation_id FROM public.promises
+                        WHERE character_id = %s AND status = 'pending' AND due_world_time <= %s
+                        """,
+                        (tx.character_id, tx.now),
+                    )
+                ).fetchall()
+                for (room_id,) in rooms:
+                    await list_due(tx, room_id)
 
     async def _drain_workers(self) -> None:
         for handle in self._workers:
@@ -247,23 +321,48 @@ class Life:
             if step.after_commit_hook is not None:
                 self._check(step.after_commit_hook)
             action = step.action
-            if isinstance(action, ThoughtRequest):
+            if isinstance(action, ThoughtLookup):
+                worker = self.clock.spawn(
+                    self._lookup(action), name=f"lookup-{action.inputs.thought.id}"
+                )
+                self._workers[worker] = "lookup"
+            elif isinstance(action, ThoughtRequest):
                 worker = self.clock.spawn(
                     self._think(llm, action), name=f"think-{action.intent.id}"
                 )
                 self._workers[worker] = "thought"
             elif isinstance(action, world.WorldJob):
-                uses_model = world_job_uses_model(llm, action, perception)
+                allow_model = not (
+                    action.kind in ("schedule", "block_summary")
+                    and self._active_memory_calls > 0
+                    and not self._model_slot_available()
+                )
+                uses_model = allow_model and world_job_uses_model(llm, action, perception)
                 worker = self.clock.spawn(
-                    self._run_world_job(llm, action, perception), name=f"world-{action.job_id}"
+                    self._run_world_job(
+                        llm, action, perception, allow_model=allow_model, uses_model=uses_model
+                    ),
+                    name=f"world-{action.job_id}",
                 )
                 self._workers[worker] = "model_world" if uses_model else "local_world"
+            elif isinstance(action, memory_jobs.MemoryWork):
+                worker = self.clock.spawn(
+                    self._run_memory_job(llm, action), name=f"memory-{action.job.job_id}"
+                )
+                self._workers[worker] = (
+                    "memory_local" if action.job.kind == "embed_backfill" else "memory_model"
+                )
             elif isinstance(action, Delivery):
                 await self._send(action)
             elif isinstance(action, ReadReceipt):
                 await self._mark_read(action)
             elif isinstance(action, Reconciliation):
                 await self._reconcile(action.entry_id)
+            if step.admit_memory_call and self._memory_requests and not self._inputs:
+                request = self._memory_requests.popleft()
+                self._active_memory_calls += 1
+                request.set()
+                continue
             if step.idle:
                 deadline = self.clock.now() + timedelta(seconds=idle)
                 if step.next_due is not None:
@@ -277,18 +376,106 @@ class Life:
     def _observe_finished_workers(self) -> None:
         for handle in tuple(self._workers):
             if handle.done():
-                del self._workers[handle]
+                if self._workers.pop(handle) == "thought":
+                    self._notify_model_slot_released()
                 handle.result()
 
-    def _thought_slot_available(self) -> bool:
-        active = self._workers.values()
-        return (
-            sum(kind == "thought" for kind in active) < 3
-            and sum(kind != "local_world" for kind in active) < self._max_model_slots
-        )
+    def _notify_model_slot_released(self) -> None:
+        released = self._model_slot_released
+        self._model_slot_released = self.clock.event()
+        released.set()
 
-    async def _run_world_job(self, llm: LLM, job: world.WorldJob, perception: Perception) -> None:
-        result = await run_world_job(llm, self.store.config, job, perception)
+    @property
+    def _embedding_fingerprint(self) -> str | None:
+        return self.embedder.fingerprint if self.embedder is not None else None
+
+    def _thought_slot_available(self) -> bool:
+        active = sum(kind in ("thought", "lookup") for kind in self._workers.values())
+        return active + len(self._lookups) < 3 and self._model_slot_available()
+
+    def _model_slot_available(self) -> bool:
+        return self._foreground_model_count() + self._active_memory_calls < self._max_model_slots
+
+    def _foreground_model_count(self) -> int:
+        return sum(kind in ("thought", "model_world") for kind in self._workers.values())
+
+    async def _foreground_thought_pending(self, tx: ChatTransaction) -> bool:
+        if self._lookups or "lookup" in self._workers.values():
+            return True
+        row = await (
+            await tx.conn.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM public.thoughts
+                    WHERE character_id = %s AND status IN ('queued', 'waiting_world')
+                )
+                """,
+                (tx.character_id,),
+            )
+        ).fetchone()
+        assert row is not None
+        return bool(row[0])
+
+    @asynccontextmanager
+    async def _memory_model_turn(self) -> AsyncIterator[None]:
+        # The actor admits a background model call only after ready foreground work.
+        # LLM still owns and releases the shared provider semaphore per call.
+        request = self.clock.event()
+        self._memory_requests.append(request)
+        self.wake()
+        try:
+            await request.wait()
+            yield
+        finally:
+            if request.is_set():
+                self._active_memory_calls -= 1
+                self._notify_model_slot_released()
+            else:
+                self._memory_requests.remove(request)
+            self.wake()
+
+    async def _run_memory_job(self, llm: LLM, job: memory_jobs.MemoryWork) -> None:
+        failure = None
+        try:
+            result = await run_memory_job(
+                llm, self.embedder, job, model_turn=self._memory_model_turn
+            )
+        except (LLMFailure, EmbeddingFailure, ValueError) as error:
+            result = None
+            failure = type(error).__name__
+        async with self.store.transaction(self.clock, "保存记忆作业结果") as tx:
+            await memory_jobs.finish_memory_job(tx, job, result, error=failure)
+            self._check("before_memory_job_save")
+        self._check("memory_job_saved")
+        self.wake()
+
+    async def _run_world_job(
+        self,
+        llm: LLM,
+        job: world.WorldJob,
+        perception: Perception,
+        *,
+        allow_model: bool,
+        uses_model: bool,
+    ) -> None:
+        # Wait outside the LLM so its deadline does not run behind the active memory bucket.
+        if uses_model:
+            while self._active_memory_calls > 0 and (
+                self._active_world_model_calls
+                + sum(kind == "thought" for kind in self._workers.values())
+                + self._active_memory_calls
+                >= self._max_model_slots
+            ):
+                await self._model_slot_released.wait()
+            self._active_world_model_calls += 1
+        try:
+            result = await run_world_job(
+                llm, self.store.config, job, perception, allow_model=allow_model
+            )
+        finally:
+            if uses_model:
+                self._active_world_model_calls -= 1
+                self._notify_model_slot_released()
         async with self.store.transaction(self.clock, "保存世界作业结果") as tx:
             await world.finish_world_job(tx.conn, job.job_id, result, tx.now)
             self._check("before_world_result_commit")
@@ -329,7 +516,7 @@ class Life:
                 if await world.dispatch_world_alarm(tx.conn, tx.character_id, pack, tx.now):
                     self._check("before_world_alarm_commit")
                     return MailboxStep(after_commit_hook="after_world_alarm_commit")
-                job = await world.claim_world_job(tx.conn, tx.character_id, tx.now)
+                job = await world.claim_world_job(tx.conn, tx.character_id, tx.now, pack=pack)
                 if job is not None:
                     return MailboxStep(action=job, after_commit_hook="after_world_job_claim")
                 next_world = await world.next_world_due(tx.conn, tx.character_id)
@@ -341,17 +528,69 @@ class Life:
                 world_ready=current is not None and not current.provisional,
                 thought_slot_available=self._thought_slot_available(),
             )
+            if self._lookups and (work is None or work.due > tx.now or work.kind == "thought"):
+                if tx.mode != "normal" or self._model_slot_available():
+                    result = self._lookups.popleft()
+                    return MailboxStep(
+                        action=await self._finish_thought_lookup(tx, result, current)
+                    )
             if work is None or work.due > tx.now:
-                deadlines = [due for due in (next_world, work.due if work else None) if due]
-                return MailboxStep(idle=True, next_due=min(deadlines, default=None))
+                if tx.mode == "normal" and await memory_jobs.apply_memory_job(
+                    tx,
+                    embedding_fingerprint=self._embedding_fingerprint,
+                    before_apply=lambda: self._check("before_memory_job_apply"),
+                ):
+                    return MailboxStep(after_commit_hook="memory_job_applied")
+                memory_due = None
+                can_dispatch_memory = (
+                    tx.mode == "normal"
+                    and self._model_slot_available()
+                    and not await self._foreground_thought_pending(tx)
+                )
+                if can_dispatch_memory and (
+                    sum(kind == "memory_model" for kind in self._workers.values())
+                    < self._max_model_slots
+                ):
+                    enable_backfill = (
+                        self.embedder is not None and "memory_local" not in self._workers.values()
+                    )
+                    memory_work = await memory_jobs.claim_memory_job(
+                        tx, enable_backfill=enable_backfill
+                    )
+                    if memory_work is not None:
+                        return MailboxStep(action=memory_work)
+                    memory_due = await memory_jobs.next_memory_due(
+                        tx, enable_backfill=enable_backfill
+                    )
+                deadlines = [
+                    due for due in (next_world, work.due if work else None, memory_due) if due
+                ]
+                return MailboxStep(
+                    idle=True,
+                    next_due=min(deadlines, default=None),
+                    admit_memory_call=can_dispatch_memory,
+                )
             if work.kind == "thought":
                 assert current is not None and not current.provisional
-                if await world.queue_elaboration(
+                inputs = await start_thought(tx, work.id, mark_running=False)
+                if inputs.room.version != inputs.thought.version:
+                    await discard_thought(tx, inputs.thought, inputs.room, retry_ordinary=False)
+                    return MailboxStep()
+                if not world.schedule_block_view(
+                    current, inputs.room.kind, inputs.members
+                ).redacted and await world.queue_elaboration(
                     tx.conn, tx.character_id, work.id, current, tx.now
                 ):
                     return MailboxStep()
-                inputs = await start_thought(tx, work.id)
-                return MailboxStep(action=await self._prepare_thought(tx, inputs, current))
+                query = self._query_text(inputs)
+                if self.embedder is not None and query:
+                    await tx.conn.execute(
+                        "UPDATE public.thoughts SET status = 'running' WHERE thought_id = %s",
+                        (inputs.thought.id,),
+                    )
+                    await tx.advance_progress()
+                    return MailboxStep(action=ThoughtLookup(inputs, query))
+                return MailboxStep(action=await self._prepare_thought(tx, inputs, current, query))
             if work.kind == "outbox":
                 return MailboxStep(action=await begin_send(tx, work.id))
 
@@ -377,18 +616,141 @@ class Life:
             await queue_retry(tx, item)
             return MailboxStep()
 
-    async def _prepare_thought(
-        self, tx: ChatTransaction, inputs: ThoughtInput, current: world.ActiveBlock
+    @staticmethod
+    def _query_text(inputs: ThoughtInput) -> str:
+        return next(
+            (line.text for line in reversed(inputs.history) if line.inbound_seq is not None), ""
+        )
+
+    async def _lookup(self, lookup: ThoughtLookup) -> None:
+        assert self.embedder is not None
+        try:
+            (embedding,) = await run_embedding(self.embedder.embed_queries, [lookup.query_text])
+        except EmbeddingFailure:
+            embedding = None
+        self._lookups.append(LookupResult(lookup, embedding))
+        self.wake()
+
+    async def _finish_thought_lookup(
+        self,
+        tx: ChatTransaction,
+        result: LookupResult,
+        current: world.ActiveBlock | None,
     ) -> ThoughtRequest | None:
-        activity = current.block.title.removeprefix("在")
+        lookup = result.lookup
+        inputs = await start_thought(tx, lookup.inputs.thought.id, mark_running=False)
+        if inputs.thought.status != "running":
+            return None
+        if (
+            tx.mode != "normal"
+            or (inputs.thought.result or {}).get("was_paused")
+            or inputs.room.version != inputs.thought.version
+            or inputs.room.version != lookup.inputs.room.version
+            or inputs.members != lookup.inputs.members
+            or inputs.message_ids != lookup.inputs.message_ids
+            or self._query_text(inputs) != lookup.query_text
+        ):
+            await discard_thought(tx, inputs.thought, inputs.room)
+            return None
+        if current is None or current.provisional:
+            await tx.conn.execute(
+                "UPDATE public.thoughts SET status = 'queued' WHERE thought_id = %s",
+                (inputs.thought.id,),
+            )
+            return None
+        if result.embedding is None:
+            await tx.event(EventType.EMBEDDING_QUERY_FAILED, thought_id=str(inputs.thought.id))
+        return await self._prepare_thought(tx, inputs, current, lookup.query_text, result.embedding)
+
+    async def _prepare_thought(
+        self,
+        tx: ChatTransaction,
+        inputs: ThoughtInput,
+        current: world.ActiveBlock,
+        query_text: str,
+        embedding: list[float] | None = None,
+    ) -> ThoughtRequest | None:
+        intent = inputs.thought
+        if inputs.room.version != intent.version or not is_visible_to(
+            inputs.audience, inputs.room.kind, inputs.members
+        ):
+            await discard_thought(tx, intent, inputs.room, retry_ordinary=False)
+            return None
+        await tx.conn.execute(
+            "UPDATE public.thoughts SET status = 'running' WHERE thought_id = %s", (intent.id,)
+        )
+        await tx.advance_progress()
+        view = world.schedule_block_view(current, inputs.room.kind, inputs.members)
+        activity = view.block.title.removeprefix("在")
         prepared = await prepare_thought(tx, inputs, activity)
         if prepared is None:
             return None
         promises, snapshot = prepared
+        scoped_text: list[tuple[str, AudiencePolicy]] = []
         context = await world.chat_world_context(
-            tx.conn, tx.character_id, tx.config.character_pack, tx.now
+            tx.conn,
+            tx.character_id,
+            tx.config.character_pack,
+            tx.now,
+            active=view,
+            scene=inputs.room.kind,
+            members=inputs.members,
+            restricted=scoped_text,
         )
-        intent = inputs.thought
+        triggers = await memory_guards.inbound_triggers(
+            tx, inputs.room.id, inputs.trigger_inbound_message_ids
+        )
+        recalled = await memory.retrieve_context(
+            tx,
+            inputs.room.id,
+            inputs.room.kind,
+            inputs.members,
+            query_text,
+            self._tokenizer,
+            blank_fact_slots=memory_guards.blank_slots_for_triggers(tx, triggers),
+            embedding=embedding,
+            fingerprint=self._embedding_fingerprint,
+        )
+        stickers = await visible_stickers(tx, inputs.room.kind, inputs.members)
+        disclosures = await memory_guards.disclosure_prompt(tx, inputs.room, triggers)
+        conversation_audience = room_audience(inputs.room.kind, inputs.members)
+        scoped_text.extend(
+            (text, conversation_audience)
+            for promise in (*promises.active_promises, *promises.due_promises)
+            for text in (promise.topic, promise.when_text)
+        )
+        scoped_text.append((inputs.peer_name, conversation_audience))
+        if disclosures:
+            scoped_text.append((disclosures, conversation_audience))
+        sources = [inputs.audience, view.audience, *(policy for _, policy in scoped_text)]
+        if recalled.audience is not None:
+            sources.append(recalled.audience)
+        # Sticker descriptions are model inputs even when the model elects not to send one.
+        sources.extend(asset.audience for asset in stickers)
+        audience = intersect_audiences(sources)
+        if audience is None or not is_visible_to(audience, inputs.room.kind, inputs.members):
+            await discard_thought(tx, intent, inputs.room, retry_ordinary=False)
+            return None
+        restricted = [*inputs.restricted_sources]
+        restricted.extend(
+            restricted_source(text, policy)
+            for text, policy in dict.fromkeys([*recalled.restricted_sources, *scoped_text])
+        )
+        for asset in stickers:
+            if not asset.audience.is_general:
+                restricted.append(restricted_source(asset.description, asset.audience))
+        snapshot.update(
+            restricted_sources=restricted,
+            restricted_sources_version=memory_guards.RESTRICTED_SOURCES_VERSION,
+            memory_episode_ids=[str(value) for value in recalled.episode_ids],
+            memory_term_ids=[str(value) for value in recalled.term_ids],
+            sticker_asset_ids=[str(asset.asset_id) for asset in stickers],
+            required_visibility_scope=audience.visibility_scope,
+            required_source_scene=audience.source_scene,
+            required_audience_ids=[str(value) for value in audience.audience_person_ids],
+        )
+        await memory.recall_episodes(tx, intent.id, recalled.episode_ids)
+        visible_history = frozenset(inputs.message_ids)
         prompt = build_chat_prompt(
             promises.validation_basis,
             activity,
@@ -399,6 +761,15 @@ class Life:
             proactive=intent.trigger == "promise",
             voice=self.voice,
             world_context=context,
+            active_promises=promises.active_promises,
+            memory_context=recalled.text,
+            memory_sources=[
+                (row.message_id, row.text) for row in triggers if row.message_id in visible_history
+            ],
+            disclosure_context=disclosures,
+            stickers=[(asset.asset_id, asset.description) for asset in stickers],
+            m4=True,
+            group=inputs.room.kind == "group",
         )
         return ThoughtRequest(intent, prompt, promises, snapshot)
 
@@ -451,7 +822,19 @@ class Life:
                 )
         except (TimeoutError, SendFailed, SendUncertain) as error:
             async with self.store.transaction(self.clock, "记录发送失败") as tx:
-                await fail_send(tx, delivery.entry, uncertain=not isinstance(error, SendFailed))
+                if isinstance(error, KeyFactChangedRejected):
+                    await tx.event(
+                        EventType.KEY_FACT_CONFLICT,
+                        thought_id=None,
+                        outbox_id=str(delivery.entry.id),
+                        fact_keys=list(error.fact_keys),
+                    )
+                await fail_send(
+                    tx,
+                    delivery.entry,
+                    uncertain=not isinstance(error, SendFailed),
+                    audience_rejected=isinstance(error, AudienceChangedRejected),
+                )
         else:
             registered = False
             async with self.store.transaction(self.clock, "确认发出") as tx:
@@ -511,6 +894,8 @@ async def start_runtime(
     start_at: datetime | None = None,
     weather_transport: MockTransport | None = None,
     feed_transport: MockTransport | None = None,
+    embedder: Embedder | None = None,
+    embedder_factory: Callable[[Clock], Embedder] | None = None,
 ) -> Life:
     if config.environment not in (Environment.SANDBOX, Environment.REHEARSAL):
         raise ConfigError(
@@ -534,7 +919,26 @@ async def start_runtime(
     try:
         channel = channel_factory(clock) if channel_factory is not None else CliSim(config, clock)
         provider = provider_factory(clock) if provider_factory is not None else None
-        life = Life(clock, channel, ChatStore(config, character_id), Rng(config.random.seed), hook)
+        if embedder is not None and embedder_factory is not None:
+            raise ConfigError("只能配置一个嵌入器来源。")
+        if embedder_factory is not None:
+            embedder = embedder_factory(clock)
+        if (
+            embedder is None
+            and isinstance(clock, RealClock)
+            and provider_factory is None
+            and find_spec("fastembed") is not None
+        ):
+            settings = config.llm.embedder
+            embedder = LocalOnnxEmbedder(
+                clock,
+                cache_dir=settings.cache_dir,
+                local_files_only=settings.local_files_only,
+                specific_model_path=settings.specific_model_path,
+            )
+        life = Life(
+            clock, channel, ChatStore(config, character_id), Rng(config.random.seed), hook, embedder
+        )
         life.handle = clock.spawn(
             life._run(provider, weather_transport, feed_transport, sim_startup), name="life"
         )

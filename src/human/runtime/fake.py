@@ -42,6 +42,7 @@ class TerminalFakeProvider(FakeProvider):
         if (
             self._scripted
             or self.is_world_request(request)
+            or self.is_memory_request(request)
             or self.has_script(request.route, request.purpose)
         ):
             return await super().complete(request)

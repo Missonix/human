@@ -151,6 +151,7 @@ class RuntimeConfig(_ConfigModel):
     rsshub_route: str = "/zhihu/hot"
     promise_max_chances: Annotated[int, Field(ge=1, strict=True)] = 3
     promise_max_interrupts: Annotated[int, Field(ge=0, strict=True)] = 3
+    promise_forget_hours: PositiveCount = 48
     promise_retry_minutes: PositiveSeconds = 30
     promise_interrupt_minutes: PositiveSeconds = 10
     promise_dates: PromiseDateRules = Field(default_factory=PromiseDateRules)

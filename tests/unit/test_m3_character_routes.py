@@ -24,6 +24,8 @@ from human.core.errors import ConfigError
 from human.core.rng import Rng
 from human.llm import service
 from human.llm.provider import FakeProvider, Response
+from human.memory.privacy import SELF_AUDIENCE
+from human.memory.retrieval import MemoryContext
 from human.mind.chat import (
     ChatLine,
     ChatOutput,
@@ -186,21 +188,23 @@ async def test_lin_provision_ingress_decision_and_cli_signature(tmp_path, monkey
         if "INSERT INTO public.characters" in args[0]
     )
     assert (slug, display_name) == ("lin-su", "林素")
-    assert seed_world.await_args.args[-1].state.character_slug == "lin-su"
+    assert seed_world.await_args.args[-2].state.character_slug == "lin-su"
+    assert seed_world.await_args.args[-1].voice.slug == "lin-su"
 
     room_id = UUID(int=2)
     conn.execute.return_value = SimpleNamespace(fetchone=AsyncMock(return_value=(room_id,)))
+    room = SimpleNamespace(id=room_id, kind="private")
     tx = SimpleNamespace(
         conn=conn,
         character_id=UUID(int=1),
         config=config,
         now=config.character_pack.origin_at,
-        room=AsyncMock(return_value=room_id),
+        room=AsyncMock(return_value=room),
         event=AsyncMock(),
     )
     for override, expected in ((None, "lin-su"), ("explicit-account", "explicit-account")):
         inbound = chat.Inbound("周宁", _CUE, self_account=override)
-        assert await chat._inbound_room(tx, inbound) == room_id
+        assert await chat._inbound_room(tx, inbound) is room
         assert conn.execute.await_args.args[1] == (tx.character_id, "cli_sim", expected, "周宁")
 
     thought = SimpleNamespace(
@@ -266,7 +270,11 @@ async def test_lin_life_turn_reaches_provider_with_committed_world_context(tmp_p
     @asynccontextmanager
     async def transaction(clock, reason):
         yield SimpleNamespace(
-            now=clock.now(), conn=object(), character_id=UUID(int=1), config=config
+            now=clock.now(),
+            conn=SimpleNamespace(execute=AsyncMock()),
+            character_id=UUID(int=1),
+            config=config,
+            advance_progress=AsyncMock(),
         )
 
     promises = PromiseSnapshot(
@@ -279,17 +287,37 @@ async def test_lin_life_turn_reaches_provider_with_committed_world_context(tmp_p
     active = SimpleNamespace(
         provisional=False,
         detail_status="ready",
-        block=SimpleNamespace(title="整理书架", can_elaborate=True),
+        block=SimpleNamespace(title="整理书架", location="图书馆", can_elaborate=True),
+        audience=SELF_AUDIENCE,
     )
     monkeypatch.setattr(life.world, "chat_world_context", world_context)
     monkeypatch.setattr(life, "prepare_thought", AsyncMock(return_value=(promises, {})))
     monkeypatch.setattr(life, "complete_thought", complete)
-    thought = SimpleNamespace(id=UUID(int=2), watermark=1, trigger="read", trace_id="m3-lin")
-    turn = chat.ThoughtInput(thought, "周宁", (ChatLine(at, _CUE, 1),), ())
+    monkeypatch.setattr(life, "visible_stickers", AsyncMock(return_value=()))
+    monkeypatch.setattr(
+        life.memory, "retrieve_context", AsyncMock(return_value=MemoryContext("", None, (), ()))
+    )
+    monkeypatch.setattr(life.memory, "recall_episodes", AsyncMock())
+    thought = SimpleNamespace(
+        id=UUID(int=2), watermark=1, trigger="read", trace_id="m3-lin", version=1
+    )
+    peer = UUID(int=4)
+    room = SimpleNamespace(id=UUID(int=3), kind="private", version=1, peer_person_id=peer)
+    members = frozenset({peer})
+    turn = chat.ThoughtInput(
+        thought,
+        "周宁",
+        (ChatLine(at, _CUE, 1),),
+        (),
+        room,
+        members,
+        chat.room_audience("private", members),
+        (),
+    )
 
     async def run_turn():
         async with transaction(clock, "拍摄私聊思考快照") as tx:
-            request = await runtime._prepare_thought(tx, turn, active)
+            request = await runtime._prepare_thought(tx, turn, active, _CUE)
         assert request is not None
         await runtime._think(llm, request)
 

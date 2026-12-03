@@ -1,6 +1,6 @@
-"""Transactions for private chat ingress, read state, and thought intents."""
+"""Transactions for chat ingress, membership, read state, and thought intents."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -17,16 +17,34 @@ from human.body import phone_interval_factor
 from human.channels.base import Conversation
 from human.config import Config
 from human.core.clock import Clock
-from human.core.errors import DatabaseNotInitialized
+from human.core.errors import ConfigError, DatabaseNotInitialized
 from human.core.events import EventType
 from human.core.ids import new_id, new_trace_id
+from human.memory.models import (
+    AudiencePolicy,
+    MemoryMediaAsset,
+    MessageAttachment,
+    MessageReference,
+    SourceScene,
+    TargetScene,
+    VisibilityScope,
+)
+from human.memory.privacy import (
+    PUBLIC_AUDIENCE,
+    UNKNOWN_AUDIENCE,
+    intersect_audiences,
+    is_visible_to,
+    reference_audience,
+    sticker_pool_eligible,
+)
 from human.mind.chat import ChatLine, PromiseSnapshot
 from human.persona import CharacterPack
-from human.promises.store import advance_pending, get_pending, list_due
+from human.promises.store import advance_pending, get_pending, list_active, list_due
 from human.runtime.schedule import character_phone_available_at
 from human.store import world
 from human.store.db import connect
 from human.store.events import append_event
+from human.world.feeds import PublicMediaObservation
 
 type Mode = Literal["normal", "paused"]
 type Trigger = Literal["read", "later", "rethink", "promise"]
@@ -35,6 +53,33 @@ type MailKind = Literal[
 ]
 type SkipReason = Literal["stale", "paused"]
 _AWAITING_WORLD = "awaiting_world"
+
+
+def audience_from_row(
+    scope: str | None, scene: str | None, ids: Sequence[UUID] | None
+) -> AudiencePolicy:
+    if scope is None or scene is None:
+        return UNKNOWN_AUDIENCE
+    return AudiencePolicy(VisibilityScope(scope), SourceScene(scene), tuple(ids or ()))
+
+
+def audience_values(policy: AudiencePolicy) -> tuple[str, str, list[UUID] | None]:
+    return policy.visibility_scope, policy.source_scene, list(policy.audience_person_ids) or None
+
+
+def room_audience(kind: TargetScene, members: frozenset[UUID]) -> AudiencePolicy:
+    if not members:
+        return UNKNOWN_AUDIENCE
+    return AudiencePolicy(VisibilityScope.AUDIENCE, SourceScene(kind), tuple(members))
+
+
+@dataclass(frozen=True, slots=True)
+class InboundAttachment:
+    description: str
+    asset_kind: Literal["sticker", "photo", "image"] = "image"
+    is_marked_sticker: bool = False
+    content_hash: str | None = None
+    audience: AudiencePolicy | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +92,11 @@ class Inbound:
     sent_world_time: datetime | None = None
     channel: str = "cli_sim"
     self_account: str | None = None
+    conversation_kind: TargetScene = "private"
+    sender_person_id: UUID | None = None
+    reply_to_message_id: UUID | None = None
+    attachments: tuple[InboundAttachment, ...] = ()
+    trusted_channel_seq: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +107,8 @@ class Room:
     version: int
     read_watermark: int
     read_receipt: int
+    kind: TargetScene = "private"
+    peer_person_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +150,20 @@ class ThoughtInput:
     peer_name: str
     history: tuple[ChatLine, ...]
     message_ids: tuple[UUID, ...]
+    room: Room
+    members: frozenset[UUID]
+    audience: AudiencePolicy
+    trigger_inbound_message_ids: tuple[UUID, ...]
+    restricted_sources: tuple[dict[str, object], ...] = ()
+
+
+def restricted_source(text: str, audience: AudiencePolicy) -> dict[str, object]:
+    return {
+        "text": text,
+        "visibility_scope": audience.visibility_scope,
+        "source_scene": audience.source_scene,
+        "audience_person_ids": [str(member) for member in audience.audience_person_ids],
+    }
 
 
 async def read_character(config: Config, *, resume_thoughts: bool = False) -> tuple[UUID, datetime]:
@@ -118,7 +184,9 @@ async def read_recovery_times(
             SELECT GREATEST(s.life_progress_at, s.world_progress_at, s.world_committed_at,
                 (SELECT max(finished_world_time) FROM public.thoughts WHERE character_id = s.character_id),
                 (SELECT max(finished_world_time) FROM public.world_jobs WHERE character_id = s.character_id),
-                (SELECT max(applied_world_time) FROM public.world_jobs WHERE character_id = s.character_id)),
+                (SELECT max(applied_world_time) FROM public.world_jobs WHERE character_id = s.character_id),
+                (SELECT max(finished_world_time) FROM public.memory_jobs WHERE character_id = s.character_id),
+                (SELECT max(applied_world_time) FROM public.memory_jobs WHERE character_id = s.character_id)),
                 s.world_progress_at
             FROM public.character_state s WHERE s.character_id = %s
             """,
@@ -164,10 +232,16 @@ class ChatTransaction:
         row = await (
             await self.conn.execute(
                 """
-                SELECT c.channel, c.self_account, c.channel_conversation_key, p.display_name,
-                       c.version, c.read_watermark_seq, c.read_receipt_sent_seq
+                SELECT c.channel, c.self_account, c.channel_conversation_key,
+                       COALESCE(c.display_name, profile.display_name, p.display_name),
+                       c.version, c.read_watermark_seq, c.read_receipt_sent_seq,
+                       c.kind, c.peer_person_id
                 FROM public.conversations c
-                JOIN public.people p ON p.person_id = c.peer_person_id
+                LEFT JOIN public.people p
+                  ON p.character_id = c.character_id AND p.person_id = c.peer_person_id
+                LEFT JOIN public.person_scoped_profiles profile
+                  ON profile.character_id = c.character_id AND profile.person_id = p.person_id
+                 AND profile.scope_key = 'audience:private:' || p.person_id::text
                 WHERE c.character_id = %s AND c.conversation_id = %s
                 FOR UPDATE OF c
                 """,
@@ -175,7 +249,8 @@ class ChatTransaction:
             )
         ).fetchone()
         assert row is not None
-        return Room(room_id, Conversation(self.character_id, *row[:3]), *row[3:])
+        channel = Conversation(self.character_id, row[0], row[1], row[2], room_id)
+        return Room(room_id, channel, *row[3:])
 
     async def schedule(
         self, room_id: UUID, kind: MailKind, ref: str, due: datetime | None = None
@@ -351,48 +426,192 @@ async def _next_read_time(
     return _phone_available_at(upcoming, due, pack)
 
 
-async def _inbound_room(tx: ChatTransaction, item: Inbound) -> Room:
-    key = item.channel_conversation_key or item.peer_name
-    self_account = tx.config.character if item.self_account is None else item.self_account
-    current = await (
+async def members_at(
+    conn: AsyncConnection[TupleRow], character_id: UUID, conversation_id: UUID, at: datetime
+) -> frozenset[UUID]:
+    rows = await (
+        await conn.execute(
+            """
+            SELECT peer_person_id FROM public.conversations
+            WHERE character_id = %(char)s AND conversation_id = %(room)s AND kind = 'private'
+            UNION ALL
+            SELECT m.person_id FROM public.conversation_members m
+            JOIN public.conversations c USING (character_id, conversation_id)
+            WHERE m.character_id = %(char)s AND m.conversation_id = %(room)s AND c.kind = 'group'
+              AND joined_world_time <= %(at)s AND (left_world_time IS NULL OR %(at)s < left_world_time)
+            """,
+            {"char": character_id, "room": conversation_id, "at": at},
+        )
+    ).fetchall()
+    return frozenset(row[0] for row in rows)
+
+
+async def current_members(tx: ChatTransaction, room_id: UUID) -> frozenset[UUID]:
+    return await members_at(tx.conn, tx.character_id, room_id, tx.now)
+
+
+async def create_group(
+    tx: ChatTransaction,
+    key: str,
+    display_name: str,
+    *,
+    channel: str = "cli_sim",
+    self_account: str | None = None,
+) -> UUID:
+    self_account = tx.config.character if self_account is None else self_account
+    row = await (
+        await tx.conn.execute(
+            """
+            INSERT INTO public.conversations (
+                conversation_id, character_id, channel, self_account, channel_conversation_key,
+                kind, display_name
+            ) VALUES (%s, %s, %s, %s, %s, 'group', %s)
+            ON CONFLICT (channel, self_account, channel_conversation_key) DO NOTHING
+            RETURNING conversation_id
+            """,
+            (new_id(), tx.character_id, channel, self_account, key, display_name),
+        )
+    ).fetchone()
+    room = await _room_at_address(tx, channel, self_account, key) if row is None else None
+    if row is not None:
+        return UUID(str(row[0]))
+    if room is None or room.kind != "group":
+        raise ConfigError("该模拟群会话地址已被占用。")
+    return room.id
+
+
+async def add_group_member(
+    tx: ChatTransaction, conversation_id: UUID, person_id: UUID, at: datetime
+) -> None:
+    room = await tx.room(conversation_id)
+    if room.kind != "group":
+        raise ConfigError("仅群聊支持变更成员。")
+    row = await (
+        await tx.conn.execute(
+            """
+            SELECT left_world_time FROM public.conversation_members
+            WHERE character_id = %s AND conversation_id = %s AND person_id = %s
+            ORDER BY joined_world_time DESC LIMIT 1
+            """,
+            (tx.character_id, room.id, person_id),
+        )
+    ).fetchone()
+    if row is not None:
+        if row[0] is None:
+            return
+        if at < row[0]:
+            raise ConfigError("加入时间不能早于上次退群时间。")
+    await tx.conn.execute(
+        """
+        INSERT INTO public.conversation_members
+            (character_id, conversation_id, person_id, joined_world_time)
+        VALUES (%s, %s, %s, %s)
+        """,
+        (tx.character_id, room.id, person_id, at),
+    )
+    await tx.advance_progress(at)
+
+
+async def remove_group_member(
+    tx: ChatTransaction, conversation_id: UUID, person_id: UUID, at: datetime
+) -> None:
+    room = await tx.room(conversation_id)
+    if room.kind != "group":
+        raise ConfigError("仅群聊支持变更成员。")
+    row = await (
+        await tx.conn.execute(
+            """
+            SELECT joined_world_time FROM public.conversation_members
+            WHERE character_id = %s AND conversation_id = %s AND person_id = %s
+              AND left_world_time IS NULL
+            """,
+            (tx.character_id, room.id, person_id),
+        )
+    ).fetchone()
+    if row is None:
+        return
+    if at < row[0]:
+        raise ConfigError("退群时间不能早于加入时间。")
+    if at == row[0]:
+        await tx.conn.execute(
+            """
+            DELETE FROM public.conversation_members
+            WHERE character_id = %s AND conversation_id = %s AND person_id = %s
+              AND left_world_time IS NULL
+            """,
+            (tx.character_id, room.id, person_id),
+        )
+    else:
+        await tx.conn.execute(
+            """
+            UPDATE public.conversation_members SET left_world_time = %s
+            WHERE character_id = %s AND conversation_id = %s AND person_id = %s
+              AND left_world_time IS NULL
+            """,
+            (at, tx.character_id, room.id, person_id),
+        )
+    await tx.advance_progress(at)
+
+
+async def _room_at_address(
+    tx: ChatTransaction, channel: str, self_account: str, key: str
+) -> Room | None:
+    row = await (
         await tx.conn.execute(
             """
             SELECT conversation_id FROM public.conversations
             WHERE character_id = %s AND channel = %s AND self_account = %s
               AND channel_conversation_key = %s
             """,
-            (tx.character_id, item.channel, self_account, key),
+            (tx.character_id, channel, self_account, key),
         )
     ).fetchone()
-    if current is not None:
-        return await tx.room(current[0])
+    return await tx.room(row[0]) if row is not None else None
 
-    account_key = item.account_key or item.peer_name
+
+async def channel_person(
+    tx: ChatTransaction, display_name: str, account_key: str, *, channel: str = "cli_sim"
+) -> UUID:
     account = await (
         await tx.conn.execute(
             """
             SELECT person_id FROM public.accounts
             WHERE character_id = %s AND channel = %s AND account_key = %s
             """,
-            (tx.character_id, item.channel, account_key),
+            (tx.character_id, channel, account_key),
         )
     ).fetchone()
     if account is None:
         person_id = new_id()
         await tx.conn.execute(
             "INSERT INTO public.people (person_id, character_id, display_name) VALUES (%s, %s, %s)",
-            (person_id, tx.character_id, item.peer_name),
+            (person_id, tx.character_id, display_name),
         )
         await tx.conn.execute(
             """
             INSERT INTO public.accounts (account_id, character_id, person_id, channel, account_key)
             VALUES (%s, %s, %s, %s, %s)
             """,
-            (new_id(), tx.character_id, person_id, item.channel, account_key),
+            (new_id(), tx.character_id, person_id, channel, account_key),
         )
     else:
         person_id = account[0]
+    return person_id
 
+
+async def _inbound_room(tx: ChatTransaction, item: Inbound) -> Room:
+    key = item.channel_conversation_key or item.peer_name
+    self_account = tx.config.character if item.self_account is None else item.self_account
+    current = await _room_at_address(tx, item.channel, self_account, key)
+    if current is not None:
+        if current.kind != item.conversation_kind:
+            raise ConfigError("入站消息的会话类型与登记不符。")
+        return current
+    if item.conversation_kind == "group":
+        raise ConfigError("请先登记模拟群聊和群成员。")
+    person_id = item.sender_person_id or await channel_person(
+        tx, item.peer_name, item.account_key or item.peer_name, channel=item.channel
+    )
     room_id = new_id()
     await tx.conn.execute(
         """
@@ -403,11 +622,41 @@ async def _inbound_room(tx: ChatTransaction, item: Inbound) -> Room:
         """,
         (room_id, tx.character_id, item.channel, self_account, key, person_id),
     )
+    await tx.conn.execute(
+        """
+        INSERT INTO public.conversation_members
+            (character_id, conversation_id, person_id, joined_world_time)
+        VALUES (%s, %s, %s, %s)
+        """,
+        (tx.character_id, room_id, person_id, min(tx.now, item.sent_world_time or tx.now)),
+    )
     return await tx.room(room_id)
 
 
 async def save_inbound(tx: ChatTransaction, item: Inbound, rng: Random) -> bool:
     room = await _inbound_room(tx, item)
+    sent_at = item.sent_world_time or tx.now
+    sender = room.peer_person_id if room.kind == "private" else item.sender_person_id
+    if room.kind == "private":
+        if item.sender_person_id is not None and sender != item.sender_person_id:
+            raise ConfigError("私聊入站的发送人与登记不符。")
+        members = frozenset((sender,)) if sender is not None else frozenset()
+    else:
+        members = await members_at(tx.conn, tx.character_id, room.id, sent_at)
+    policy = room_audience(room.kind, members) if sender in members else UNKNOWN_AUDIENCE
+    reply_to = item.reply_to_message_id
+    if (
+        reply_to is not None
+        and await (
+            await tx.conn.execute(
+                "SELECT 1 FROM public.messages WHERE character_id = %s AND message_id = %s",
+                (tx.character_id, reply_to),
+            )
+        ).fetchone()
+        is None
+    ):
+        policy = UNKNOWN_AUDIENCE
+        reply_to = None
     channel_seq = item.channel_seq
     if channel_seq is None:
         row = await (
@@ -421,26 +670,44 @@ async def save_inbound(tx: ChatTransaction, item: Inbound, rng: Random) -> bool:
         ).fetchone()
         assert row is not None
         channel_seq = row[0]
+    message_id = new_id()
     inserted = await tx.conn.execute(
         """
         INSERT INTO public.messages (
             message_id, character_id, conversation_id, direction, channel_seq, content,
-            sent_world_time, received_world_time
-        ) VALUES (%s, %s, %s, 'inbound', %s, %s, %s, %s)
+            sent_world_time, received_world_time, sender_person_id, visibility_scope,
+            source_scene, audience_person_ids, reply_to_message_id, trusted_channel_seq
+        ) VALUES (%s, %s, %s, 'inbound', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (conversation_id, channel_seq) DO NOTHING
         """,
         (
-            new_id(),
+            message_id,
             tx.character_id,
             room.id,
             channel_seq,
             item.content,
-            item.sent_world_time or tx.now,
+            sent_at,
             tx.now,
+            sender,
+            *audience_values(policy),
+            reply_to,
+            item.trusted_channel_seq,
         ),
     )
     if not inserted.rowcount:
         return False
+    if sender is not None and policy != UNKNOWN_AUDIENCE:
+        await tx.conn.execute(
+            """
+            INSERT INTO public.person_scoped_profiles (
+                character_id, person_id, scope_key, display_name, visibility_scope,
+                source_scene, audience_person_ids
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (character_id, person_id, scope_key) DO NOTHING
+            """,
+            (tx.character_id, sender, policy.scope_key, item.peer_name, *audience_values(policy)),
+        )
+    await _save_attachments(tx, message_id, policy, item.attachments)
     await tx.conn.execute(
         "UPDATE public.conversations SET version = version + 1 WHERE conversation_id = %s",
         (room.id,),
@@ -460,6 +727,9 @@ async def save_inbound(tx: ChatTransaction, item: Inbound, rng: Random) -> bool:
         due,
     )
     await tx.advance_progress()
+    from human.store.memory_jobs import refresh_digest_alarm
+
+    await refresh_digest_alarm(tx, room.id)
     return True
 
 
@@ -651,34 +921,394 @@ async def queue_retry(tx: ChatTransaction, item: Mail) -> None:
     await tx.finish_mail(item)
 
 
-async def start_thought(tx: ChatTransaction, thought_id: UUID) -> ThoughtInput:
-    thought = await load_thought(tx, thought_id)
-    room = await tx.room(thought.conversation_id)
+@dataclass(frozen=True, slots=True)
+class ReferenceContext:
+    messages: dict[UUID, MessageReference]
+    attachments: dict[UUID, MessageAttachment]
+    texts: dict[UUID, str]
+
+    def audience_for(self, message_id: UUID) -> AudiencePolicy | None:
+        if message_id not in self.messages:
+            return None
+        return reference_audience(self.messages[message_id], self.messages, self.attachments)
+
+    def fragments(self, content: str, message_id: UUID) -> tuple[tuple[str, AudiencePolicy], ...]:
+        # Callers first check the effective policy, which also rules out cycles.
+        message = self.messages[message_id]
+        segments = [(content, message.audience)]
+        while True:
+            segments.extend(
+                (f"【附件】{self.attachments[item].description}", self.attachments[item].audience)
+                for item in message.attachment_ids
+            )
+            if message.reply_to_message_id is None:
+                return tuple(segments)
+            message = self.messages[message.reply_to_message_id]
+            segments.append((f"【引用】{self.texts[message.message_id]}", message.audience))
+
+    def render(self, content: str, message_id: UUID) -> str:
+        return "\n".join(text for text, _ in self.fragments(content, message_id))
+
+
+async def reference_context(
+    conn: AsyncConnection[TupleRow], character_id: UUID, message_ids: tuple[UUID, ...] | list[UUID]
+) -> ReferenceContext:
+    if not message_ids:
+        return ReferenceContext({}, {}, {})
+    rows = await (
+        await conn.execute(
+            """
+            WITH RECURSIVE chain AS (
+                SELECT message_id, content, reply_to_message_id, visibility_scope,
+                       source_scene, audience_person_ids
+                FROM public.messages
+                WHERE character_id = %(char)s AND message_id = ANY(%(messages)s)
+                UNION
+                SELECT m.message_id, m.content, m.reply_to_message_id, m.visibility_scope,
+                       m.source_scene, m.audience_person_ids
+                FROM public.messages m JOIN chain c ON m.message_id = c.reply_to_message_id
+                WHERE m.character_id = %(char)s
+            )
+            SELECT c.*, a.attachment_id, a.description,
+                   a.visibility_scope, a.source_scene, a.audience_person_ids
+            FROM chain c
+            LEFT JOIN public.message_attachments a
+                ON a.character_id = %(char)s AND a.message_id = c.message_id
+            ORDER BY c.message_id, a.attachment_id
+            """,
+            {"char": character_id, "messages": list(message_ids)},
+        )
+    ).fetchall()
+    references: dict[UUID, tuple[AudiencePolicy, UUID | None]] = {}
+    attachments: dict[UUID, MessageAttachment] = {}
+    by_message: dict[UUID, list[UUID]] = {}
+    texts: dict[UUID, str] = {}
+    for mid, content, reply, scope, scene, ids, aid, description, a_scope, a_scene, a_ids in rows:
+        references[mid] = (audience_from_row(scope, scene, ids), reply)
+        texts[mid] = content
+        if aid is not None:
+            attachments[aid] = MessageAttachment(
+                aid, description, audience_from_row(a_scope, a_scene, a_ids)
+            )
+            by_message.setdefault(mid, []).append(aid)
+    return ReferenceContext(
+        {
+            mid: MessageReference(mid, policy, reply, tuple(by_message.get(mid, ())))
+            for mid, (policy, reply) in references.items()
+        },
+        attachments,
+        texts,
+    )
+
+
+async def _save_attachments(
+    tx: ChatTransaction,
+    message_id: UUID,
+    policy: AudiencePolicy,
+    attachments: tuple[InboundAttachment, ...],
+) -> None:
+    if not attachments:
+        return
+    for item in attachments:
+        inherited = (
+            intersect_audiences((policy, item.audience)) if item.audience is not None else policy
+        ) or UNKNOWN_AUDIENCE
+        await tx.conn.execute(
+            """
+            INSERT INTO public.message_attachments (
+                character_id, attachment_id, message_id, description, content_hash,
+                asset_kind, is_marked_sticker, visibility_scope, source_scene, audience_person_ids
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                tx.character_id,
+                new_id(),
+                message_id,
+                item.description,
+                item.content_hash,
+                item.asset_kind,
+                item.is_marked_sticker,
+                *audience_values(inherited),
+            ),
+        )
+    refs = await reference_context(tx.conn, tx.character_id, (message_id,))
+    effective = refs.audience_for(message_id)
+    if effective is None:
+        return
+    for item in attachments:
+        if item.content_hash is None:
+            continue
+        asset = MemoryMediaAsset(
+            new_id(),
+            item.content_hash,
+            item.asset_kind,
+            item.is_marked_sticker,
+            item.description,
+            effective,
+        )
+        await _store_sticker(tx.conn, tx.character_id, asset, source_message_id=message_id)
+
+
+async def _store_sticker(
+    conn: AsyncConnection[TupleRow],
+    character_id: UUID,
+    asset: MemoryMediaAsset,
+    *,
+    source_message_id: UUID | None,
+) -> bool:
+    if not sticker_pool_eligible(asset):
+        return False
+    row = await conn.execute(
+        """
+        INSERT INTO public.memory_media_assets (
+            character_id, asset_id, content_hash, asset_kind, is_marked_sticker, description,
+            scope_key, source_message_id, visibility_scope, source_scene, audience_person_ids
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (character_id, content_hash, scope_key) DO NOTHING
+        """,
+        (
+            character_id,
+            asset.asset_id,
+            asset.content_hash,
+            asset.asset_kind,
+            asset.is_marked_sticker,
+            asset.description,
+            asset.audience.scope_key,
+            source_message_id,
+            *audience_values(asset.audience),
+        ),
+    )
+    return row.rowcount == 1
+
+
+async def observe_public_sticker(
+    conn: AsyncConnection[TupleRow],
+    character_id: UUID,
+    observation: PublicMediaObservation,
+) -> bool:
+    """Rebuild a public sticker from the observed original and its public description."""
+    if (
+        not observation.is_public_source
+        or not observation.content_hash
+        or not observation.public_description.strip()
+    ):
+        return False
+    return await _store_sticker(
+        conn,
+        character_id,
+        MemoryMediaAsset(
+            new_id(),
+            observation.content_hash,
+            observation.asset_kind,
+            observation.is_marked_sticker,
+            observation.public_description,
+            PUBLIC_AUDIENCE,
+        ),
+        source_message_id=None,
+    )
+
+
+def _media_asset(row: TupleRow) -> MemoryMediaAsset:
+    return MemoryMediaAsset(row[0], row[1], row[2], row[3], row[4], audience_from_row(*row[5:]))
+
+
+async def selected_sticker(tx: ChatTransaction, asset_id: UUID) -> MemoryMediaAsset | None:
+    row = await (
+        await tx.conn.execute(
+            """
+            SELECT asset_id, content_hash, asset_kind, is_marked_sticker, description,
+                   visibility_scope, source_scene, audience_person_ids
+            FROM public.memory_media_assets WHERE character_id = %s AND asset_id = %s
+            """,
+            (tx.character_id, asset_id),
+        )
+    ).fetchone()
+    return _media_asset(row) if row is not None else None
+
+
+async def visible_stickers(
+    tx: ChatTransaction, scene: TargetScene, members: frozenset[UUID]
+) -> tuple[MemoryMediaAsset, ...]:
     rows = await (
         await tx.conn.execute(
             """
-            SELECT message_id, sent_world_time, content, channel_seq
-            FROM public.messages
-            WHERE conversation_id = %s AND (direction = 'outbound' OR channel_seq <= %s)
-            ORDER BY sent_world_time DESC, message_id DESC LIMIT 30
+            SELECT asset_id, content_hash, asset_kind, is_marked_sticker, description,
+                   visibility_scope, source_scene, audience_person_ids
+            FROM public.memory_media_assets
+            WHERE character_id = %s AND (
+                (visibility_scope IN ('self', 'public') AND source_scene IN ('self', 'public'))
+                OR (
+                    visibility_scope = 'audience' AND source_scene <> 'unknown'
+                    AND NOT (source_scene = 'private' AND %s = 'group')
+                    AND cardinality(%s::uuid[]) > 0 AND %s::uuid[] <@ audience_person_ids
+                )
+            )
+            ORDER BY (visibility_scope = 'public') DESC, content_hash, asset_id
+            LIMIT 24
             """,
-            (room.id, thought.watermark),
+            (tx.character_id, scene, list(members), list(members)),
         )
     ).fetchall()
-    history = tuple(ChatLine(at, content, seq) for _, at, content, seq in reversed(rows))
-    message_ids = tuple(row[0] for row in reversed(rows))
+    chosen: dict[str, MemoryMediaAsset] = {}
+    for row in rows:
+        asset = _media_asset(row)
+        if is_visible_to(asset.audience, scene, members):
+            chosen.setdefault(asset.content_hash, asset)
+    return tuple(chosen.values())[:3]
+
+
+async def confirm_selected_sticker(tx: ChatTransaction, outbox_id: UUID) -> None:
     await tx.conn.execute(
-        "UPDATE public.thoughts SET status = 'running' WHERE thought_id = %s", (thought.id,)
+        """
+        INSERT INTO public.message_attachments (
+            character_id, attachment_id, message_id, description, content_hash,
+            asset_kind, is_marked_sticker, visibility_scope, source_scene, audience_person_ids
+        )
+        SELECT m.character_id, %s, m.message_id, a.description, a.content_hash, a.asset_kind,
+               a.is_marked_sticker, m.visibility_scope, m.source_scene, m.audience_person_ids
+        FROM public.outbox o
+        JOIN public.messages m USING (character_id, outbox_id)
+        JOIN public.memory_media_assets a ON a.character_id = o.character_id
+            AND a.asset_id = o.sticker_asset_id
+        WHERE o.character_id = %s AND o.outbox_id = %s AND NOT EXISTS (
+            SELECT 1 FROM public.message_attachments previous
+            WHERE previous.character_id = m.character_id AND previous.message_id = m.message_id
+              AND previous.content_hash = a.content_hash
+        )
+        """,
+        (new_id(), tx.character_id, outbox_id),
     )
-    await tx.advance_progress()
-    return ThoughtInput(thought, room.display_name, history, message_ids)
 
 
-async def discard_thought(tx: ChatTransaction, thought: Thought, room: Room) -> None:
+async def _trigger_inbound_ids(tx: ChatTransaction, thought: Thought) -> tuple[UUID, ...]:
+    if thought.trigger == "promise":
+        return ()
+    rows = await (
+        await tx.conn.execute(
+            """
+            WITH RECURSIVE lineage AS (
+                SELECT thought_id, trigger_kind, trigger_ref, read_watermark_seq
+                FROM public.thoughts WHERE character_id = %(char)s AND thought_id = %(thought)s
+                UNION
+                SELECT t.thought_id, t.trigger_kind, t.trigger_ref, t.read_watermark_seq
+                FROM public.thoughts t
+                JOIN lineage l ON t.thought_id::text = l.trigger_ref
+                WHERE t.character_id = %(char)s AND t.conversation_id = %(room)s
+                  AND l.trigger_kind IN ('later', 'rethink')
+            ), bounds AS (
+                SELECT read_watermark_seq AS upper_seq,
+                    coalesce((
+                        SELECT max(previous.read_watermark_seq) FROM public.thoughts previous
+                        WHERE previous.conversation_id = %(room)s AND previous.trigger_kind = 'read'
+                          AND previous.read_watermark_seq < lineage.read_watermark_seq
+                    ), 0) AS lower_seq
+                FROM lineage WHERE trigger_kind = 'read'
+            )
+            SELECT m.message_id FROM public.messages m CROSS JOIN bounds
+            WHERE m.character_id = %(char)s AND m.conversation_id = %(room)s
+              AND m.channel_seq > bounds.lower_seq AND m.channel_seq <= bounds.upper_seq
+            ORDER BY m.channel_seq
+            """,
+            {"char": tx.character_id, "thought": thought.id, "room": thought.conversation_id},
+        )
+    ).fetchall()
+    return tuple(row[0] for row in rows)
+
+
+async def start_thought(
+    tx: ChatTransaction, thought_id: UUID, *, mark_running: bool = True
+) -> ThoughtInput:
+    thought = await load_thought(tx, thought_id)
+    room = await tx.room(thought.conversation_id)
+    members = await current_members(tx, room.id)
+    rows = await (
+        await tx.conn.execute(
+            """
+            SELECT m.message_id, m.sent_world_time, m.content, m.channel_seq, p.display_name
+            FROM public.messages m
+            LEFT JOIN public.person_scoped_profiles p
+              ON p.character_id = m.character_id AND p.person_id = m.sender_person_id
+             AND p.scope_key = %s
+            WHERE m.conversation_id = %s AND (m.direction = 'outbound' OR m.channel_seq <= %s)
+            ORDER BY m.sent_world_time DESC, m.ingest_seq DESC LIMIT 30
+            """,
+            (room_audience(room.kind, members).scope_key, room.id, thought.watermark),
+        )
+    ).fetchall()
+    trigger_ids = await _trigger_inbound_ids(tx, thought)
+    refs = await reference_context(
+        tx.conn, tx.character_id, [*trigger_ids, *(row[0] for row in rows)]
+    )
+    visible = {
+        mid: policy
+        for mid in refs.messages
+        if (policy := refs.audience_for(mid)) is not None
+        and is_visible_to(policy, room.kind, members)
+    }
+    lines: list[ChatLine] = []
+    used_ids: list[UUID] = []
+    restricted: list[dict[str, object]] = []
+    for message_id, at, content, seq, name in reversed(rows):
+        if message_id in visible:
+            fragments = refs.fragments(content, message_id)
+            restricted.extend(
+                restricted_source(text, policy)
+                for text, policy in fragments
+                if not policy.is_general
+            )
+            if room.kind == "group" and name and not visible[message_id].is_general:
+                restricted.append(restricted_source(name, visible[message_id]))
+            lines.append(
+                ChatLine(
+                    at,
+                    "\n".join(text for text, _ in fragments),
+                    seq,
+                    speaker_name=name if room.kind == "group" else None,
+                )
+            )
+            used_ids.append(message_id)
+    trigger_ids = tuple(mid for mid in trigger_ids if mid in visible)
+    audience = (
+        intersect_audiences(
+            (
+                room_audience(room.kind, members),
+                *(visible[mid] for mid in (*used_ids, *trigger_ids)),
+            )
+        )
+        or UNKNOWN_AUDIENCE
+    )
+    if mark_running:
+        await tx.conn.execute(
+            "UPDATE public.thoughts SET status = 'running' WHERE thought_id = %s", (thought.id,)
+        )
+        await tx.advance_progress()
+    return ThoughtInput(
+        thought,
+        room.display_name,
+        tuple(lines),
+        tuple(used_ids),
+        room,
+        members,
+        audience,
+        trigger_ids,
+        tuple(restricted),
+    )
+
+
+async def discard_thought(
+    tx: ChatTransaction, thought: Thought, room: Room, *, retry_ordinary: bool = True
+) -> None:
     await tx.conn.execute(
         "UPDATE public.thoughts SET status = 'discarded' WHERE thought_id = %s", (thought.id,)
     )
-    if thought.trigger != "promise" and room.version == thought.version:
+    if thought.trigger == "promise":
+        paused = (
+            tx.mode != "normal"
+            or thought.skip_reason == "paused"
+            or (thought.result or {}).get("was_paused")
+        )
+        await advance_pending(tx, room.id, thought.trigger_ref, "pause" if paused else "version")
+    elif retry_ordinary and room.version == thought.version:
         await tx.schedule(room.id, "rethink", str(thought.id))
 
 
@@ -697,7 +1327,11 @@ async def prepare_thought(
     if skip is None and (tx.mode != "normal" or (thought.result or {}).get("was_paused")):
         skip = "paused"
     promises = PromiseSnapshot(
-        due_promises=due, validation_basis=tx.now, date_rules=tx.config.runtime.promise_dates
+        due_promises=due,
+        validation_basis=tx.now,
+        date_rules=tx.config.runtime.promise_dates,
+        prompt_version="m4-chat",
+        active_promises=await list_active(tx, thought.conversation_id),
     )
     snapshot: dict[str, object] = {
         "conversation_id": str(thought.conversation_id),
@@ -705,11 +1339,24 @@ async def prepare_thought(
         "world_time": tx.now.isoformat(),
         "activity": activity,
         "message_ids": [str(value) for value in inputs.message_ids],
+        "restricted_sources": list(inputs.restricted_sources),
         "based_on_version": thought.version,
         "read_watermark_seq": thought.watermark,
+        "trigger_inbound_message_ids": [str(value) for value in inputs.trigger_inbound_message_ids],
+        "members_snapshot": [str(value) for value in sorted(inputs.members)],
+        "required_visibility_scope": inputs.audience.visibility_scope,
+        "required_source_scene": inputs.audience.source_scene,
+        "required_audience_ids": [str(value) for value in inputs.audience.audience_person_ids],
         **promises.model_dump(mode="json"),
     }
     if skip is not None:
+        if thought.trigger == "promise":
+            await advance_pending(
+                tx,
+                thought.conversation_id,
+                thought.trigger_ref,
+                "pause" if skip == "paused" else "version",
+            )
         await complete_thought(tx, thought, {}, snapshot, skip_reason=skip)
         return None
     await tx.conn.execute(

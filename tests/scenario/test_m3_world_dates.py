@@ -161,12 +161,14 @@ async def test_independent_as_of_database_answers_from_actual_committed_facts(
             conflicts = await (
                 await conn.execute(
                     """
-                    SELECT payload->>'outbox_id', payload->'fact_keys'
+                    SELECT payload->>'outbox_id', payload->>'thought_id', payload->'fact_keys'
                     FROM public.domain_events WHERE event_type = 'life.key_fact_conflict'
                     """
                 )
             ).fetchall()
-        assert conflicts == ([(str(pending[0][0]), ["cet6_attempts"])] if reply == _BEFORE else [])
+            assert conflicts == (
+                [(str(pending[0][0]), None, ["cet6_attempts"])] if reply == _BEFORE else []
+            )
 
         if reply == _BEFORE:
             life.submit(Inbound(peer_name="小吴", content="确认六级次数", channel_seq=1))
@@ -176,11 +178,11 @@ async def test_independent_as_of_database_answers_from_actual_committed_facts(
                 rejected = await (
                     await conn.execute(
                         """
-                        SELECT payload->'fact_keys' FROM public.domain_events
+                        SELECT payload->>'outbox_id', payload->'fact_keys' FROM public.domain_events
                         WHERE event_type = 'life.key_fact_conflict' AND payload->>'thought_id' IS NOT NULL
                         """
                     )
                 ).fetchall()
-            assert rejected == [(["cet6_attempts"],)]
+            assert rejected == [(None, ["cet6_attempts"])]
     finally:
         await life.stop()

@@ -19,6 +19,7 @@ from human.runtime.life import start_runtime
 from human.store import world
 from human.store.db import connect
 from human.store.migrate import migrate
+from human.store.world_commitments import render_block_anchors
 from human.world.schedule import ScheduleBlock
 
 pytestmark = pytest.mark.asyncio
@@ -378,8 +379,8 @@ async def test_migrate_then_world_init_preserves_legacy_history_and_mode(
     await _create_legacy_history(legacy.config, tmp_path / "legacy-migrations", progress)
     migrate_cmd = _invoke("db", "migrate", "--config", str(legacy.path))
     assert migrate_cmd.exit_code == 0, migrate_cmd.output
-    assert "已执行 1 项迁移" in migrate_cmd.output
-    assert await _snapshot_counts(legacy.config) == (1, 0, 0, 0)
+    assert "已执行 2 项迁移" in migrate_cmd.output
+    assert await _snapshot_counts(legacy.config) == (2, 0, 0, 0)
     missing_world = _invoke("timeline", "--config", str(legacy.path))
     assert missing_world.exit_code != 0
     assert "请先运行 humanctl world init" in missing_world.output
@@ -396,7 +397,8 @@ async def test_migrate_then_world_init_preserves_legacy_history_and_mode(
     async with connect(legacy.config) as conn:
         facts = await conn.execute(
             """
-            SELECT s.mode, s.life_progress_at, s.world_progress_at, b.actual_summary,
+            SELECT a.character_id, a.block_id, c.peer_person_id, a.state_value,
+                   s.mode, s.life_progress_at, s.world_progress_at, b.actual_summary,
                    a.sent_world_time, m.content, f.text, p.status, p.topic,
                    (SELECT count(*) FROM public.alarms WHERE status = 'pending')
             FROM public.character_state s
@@ -405,22 +407,36 @@ async def test_migrate_then_world_init_preserves_legacy_history_and_mode(
             JOIN public.messages m USING (character_id, outbox_id)
             JOIN public.self_facts f USING (character_id)
             JOIN public.promises p USING (character_id)
+            JOIN public.conversations c
+              ON c.character_id = m.character_id AND c.conversation_id = m.conversation_id
             """
         )
-        assert await facts.fetchall() == [
-            (
-                "listen_only",
-                progress,
-                progress,
-                "14:00 在图书馆",
-                progress.replace(hour=14),
-                "我在图书馆",
-                "我在图书馆",
-                "pending",
-                "面试",
-                1,
-            )
+        [(character_id, block_id, peer_id, state_value, *history)] = await facts.fetchall()
+        assert state_value == "图书馆"
+        assert history == [
+            "listen_only",
+            progress,
+            progress,
+            "在教室通识选修课。",
+            progress.replace(hour=14),
+            "我在图书馆",
+            "我在图书馆",
+            "pending",
+            "面试",
+            1,
         ]
+        assert (
+            await render_block_anchors(
+                conn, character_id, block_id, scene="private", members=frozenset({peer_id})
+            )
+            == "14:00 在图书馆"
+        )
+        assert (
+            await render_block_anchors(
+                conn, character_id, block_id, scene="private", members=frozenset({new_id()})
+            )
+            is None
+        )
 
 
 async def test_upgrade_recovers_a_legacy_lookup_that_finished_without_a_receipt(
@@ -474,7 +490,7 @@ async def test_upgrade_recovers_a_legacy_lookup_that_finished_without_a_receipt(
             )
         ).fetchall()
     async with connect(config) as conn:
-        assert await migrate(conn) == (6,)
+        assert await migrate(conn) == (6, 7)
         [(character_id,)] = await (
             await conn.execute("SELECT id FROM public.characters")
         ).fetchall()
@@ -516,7 +532,7 @@ async def test_world_jobs_and_anchors_require_references_from_the_same_character
     other_id = new_id()
     block_id = new_id()
     async with connect(legacy.config) as conn:
-        assert await migrate(conn) == (6,)
+        assert await migrate(conn) == (6, 7)
         (character,) = await (await conn.execute("SELECT id FROM public.characters")).fetchall()
         character_id = character[0]
         async with conn.transaction():

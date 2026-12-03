@@ -11,7 +11,7 @@ from human.core.clock import TZ, RealClock, SimClock
 from human.core.environment import ClockMode
 from human.persona import LocationSpec, load_character
 from human.world._external_http import MAX_PAYLOAD_BYTES, ExternalNetworkDisabled
-from human.world.feeds import FeedItem, RSSHubFeedProvider, parse_feed
+from human.world.feeds import FeedItem, PublicMediaObservation, RSSHubFeedProvider, parse_feed
 from human.world.weather import OpenMeteoWeatherProvider, Weather, fallback_weather
 
 DAY = date(2026, 12, 12)
@@ -195,6 +195,39 @@ async def test_rsshub_fetches_configured_colon_route(tmp_path: Path, route: str)
     finally:
         await provider.close()
         await clock.close()
+
+
+def test_atom_ingests_only_explicit_public_sticker_metadata() -> None:
+    [item] = parse_feed(
+        """
+        <feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/">
+          <entry>
+            <media:content visibility="public" asset_kind="photo"
+                           is_marked_sticker="true" content_hash="x">
+              <media:description>照片</media:description>
+            </media:content>
+            <media:content visibility="public" asset_kind="sticker" content_hash="x">
+              <media:description>未标记贴图</media:description>
+            </media:content>
+            <media:group>
+              <media:content visibility="public" asset_kind="sticker"
+                             is_marked_sticker="true" content_hash="x">
+                <media:description>猫咪 &lt;b&gt;贴图&lt;/b&gt; https://example.invalid/x</media:description>
+              </media:content>
+            </media:group>
+          </entry>
+        </feed>
+        """.encode()
+    )
+    assert item.public_media == (
+        PublicMediaObservation(
+            content_hash="x",
+            asset_kind="sticker",
+            is_marked_sticker=True,
+            public_description="猫咪 贴图",
+            is_public_source=True,
+        ),
+    )
 
 
 @pytest.mark.asyncio

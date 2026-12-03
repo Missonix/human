@@ -261,7 +261,8 @@ class PromiseRegistration:
     promise_id: UUID | None = None
 
 
-def _same_event(left: PromiseEvent, right: PromiseEvent) -> bool:
+def same_promise_event(left: PromiseEvent, right: PromiseEvent) -> bool:
+    """Match appointment identity without treating a generic shared word as enough."""
     if (
         left.conversation_id != right.conversation_id
         or left.person_id != right.person_id
@@ -288,7 +289,7 @@ def decide_promise_registration(
         raise ValueError("约定证据的事件指纹不匹配")
     if evidence in registered_evidence:
         return PromiseRegistration("replay", registered_evidence[evidence])
-    matches = [item.state for item in nearby_candidates if _same_event(item.event, event)]
+    matches = [item.state for item in nearby_candidates if same_promise_event(item.event, event)]
     if not matches:
         return PromiseRegistration("create")
     if len(matches) > 1:

@@ -605,9 +605,11 @@ class FakeProvider:
         key = request.route, request.purpose
         steps = self._by_request.get(key)
         if steps is None:
-            if self.is_world_request(request):
+            if self.is_world_request(request) or self.is_memory_request(request):
                 raise FakeResponseMissing(f"假模型没有 {request.route}/{request.purpose} 的脚本。")
             steps = self._outcomes
+        if not steps and self.is_memory_request(request):
+            raise FakeResponseMissing(f"假模型没有剩余的 {request.route}/{request.purpose} 脚本。")
         if not steps:
             raise AssertionError(f"假模型脚本已用尽：{request.route}/{request.purpose}。")
         step = steps.popleft()
@@ -624,6 +626,13 @@ class FakeProvider:
     @staticmethod
     def is_world_request(request: Request) -> bool:
         return request.route in ("schedule", "life_detail", "browse")
+
+    @staticmethod
+    def is_memory_request(request: Request) -> bool:
+        return (request.route, request.purpose) in (
+            ("digest", "digest"),
+            ("consolidate", "consolidate"),
+        )
 
     def has_script(self, route: str | None, purpose: str | None) -> bool:
         return (route, purpose) in self._by_request

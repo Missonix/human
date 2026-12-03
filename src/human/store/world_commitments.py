@@ -14,6 +14,8 @@ from pydantic import AwareDatetime
 
 from human.core.clock import TZ
 from human.core.events import EventType
+from human.memory.models import AudiencePolicy, TargetScene
+from human.memory.privacy import is_visible_to
 from human.mind.chat import MAX_MESSAGE_LENGTH, FuturePlanDraft
 from human.promises.dates import DAY_PERIODS, PromiseDateRules
 from human.world.anchors import OwnStateAnchor, message_anchor_spans, message_anchors
@@ -117,9 +119,11 @@ async def confirm_plans(tx: ChatTransaction, outbox_id: UUID, delivered_at: date
         await tx.conn.execute(
             """
             SELECT r.reservation_id, r.payload,
-                   d.input_snapshot->>'validation_basis', o.send_started_world_time, o.content
+                   d.input_snapshot->>'validation_basis', o.send_started_world_time, o.content,
+                   m.visibility_scope, m.source_scene, m.audience_person_ids
             FROM public.reservations r
             JOIN public.outbox o USING (outbox_id, character_id)
+            JOIN public.messages m USING (outbox_id, character_id)
             JOIN public.decision_records d
               ON d.decision_id = o.decision_id AND d.character_id = o.character_id
             WHERE r.character_id = %s AND r.outbox_id = %s AND r.kind = 'plan'
@@ -129,7 +133,7 @@ async def confirm_plans(tx: ChatTransaction, outbox_id: UUID, delivered_at: date
         )
     ).fetchall()
     needs_replan = False
-    for reservation_id, raw, thought_basis, send_started_at, content in rows:
+    for reservation_id, raw, thought_basis, send_started_at, content, scope, scene, ids in rows:
         plan = _ReservedPlan.model_validate(raw)
         original_basis = plan.original_basis(thought_basis) or send_started_at
         stated_basis = original_basis or delivered_at
@@ -195,8 +199,9 @@ async def confirm_plans(tx: ChatTransaction, outbox_id: UUID, delivered_at: date
             """
             INSERT INTO public.planned_intentions (
                 character_id, source_reservation_id, intention_key,
-                target_date, confirmed_at, status, data
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                target_date, confirmed_at, status, data, visibility_scope,
+                source_scene, audience_person_ids
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (source_reservation_id) DO NOTHING
             """,
             (
@@ -207,6 +212,9 @@ async def confirm_plans(tx: ChatTransaction, outbox_id: UUID, delivered_at: date
                 intention.confirmed_at,
                 intention.status,
                 Jsonb(intention.model_dump(mode="json")),
+                scope,
+                scene,
+                ids,
             ),
         )
         await tx.conn.execute(
@@ -226,26 +234,41 @@ async def render_block_anchors(
     block_id: UUID,
     *,
     at: datetime | None = None,
+    scene: TargetScene | None = None,
+    members: frozenset[UUID] | None = None,
+    restricted: list[tuple[str, AudiencePolicy]] | None = None,
 ) -> str | None:
+    from human.store.chat import audience_from_row
+
     rows = await (
         await conn.execute(
             sql.SQL("""
             SELECT a.sent_world_time, o.content, original.content, piece.start_offset,
                    array_agg(ARRAY[a.state_kind, a.state_value]
-                             ORDER BY a.state_kind, a.state_value)
+                             ORDER BY a.state_kind, a.state_value),
+                   COALESCE(m.visibility_scope, o.required_visibility_scope),
+                   COALESCE(m.source_scene, o.required_source_scene),
+                   CASE WHEN m.message_id IS NULL THEN o.required_audience_ids
+                        ELSE m.audience_person_ids END
             FROM public.world_anchors a JOIN public.outbox o USING (character_id, outbox_id)
+            LEFT JOIN public.messages m USING (character_id, outbox_id)
             {draft_join}
             WHERE a.character_id = %s AND a.block_id = %s
               AND a.sent_world_time <= COALESCE(%s, 'infinity'::timestamptz)
               AND piece.start_offset IS NOT NULL
-            GROUP BY a.sent_world_time, a.outbox_id, o.content, original.content, piece.start_offset
+            GROUP BY a.sent_world_time, a.outbox_id, o.content, original.content, piece.start_offset,
+                     o.required_visibility_scope, o.required_source_scene, o.required_audience_ids,
+                     m.message_id, m.visibility_scope, m.source_scene, m.audience_person_ids
             ORDER BY a.sent_world_time, a.outbox_id
             """).format(draft_join=_ANCHOR_DRAFT_JOIN),
             (character_id, block_id, at),
         )
     ).fetchall()
     phrases: dict[str, None] = {}
-    for sent_at, content, draft_text, piece_start, stored in rows:
+    for sent_at, content, draft_text, piece_start, stored, scope, source, ids in rows:
+        policy = audience_from_row(scope, source, ids)
+        if scene is not None and not is_visible_to(policy, scene, members):
+            continue
         # Older rows may predate the privacy and time-scope checks.
         anchors = sorted(
             anchors_to_reserve(
@@ -259,6 +282,8 @@ async def render_block_anchors(
         for anchor in anchors:
             verb = anchor.verb if anchor.kind == "location" else "在"
             phrases[f"{sent_at.astimezone(TZ):%H:%M} {verb}{anchor.value}"] = None
+            if restricted is not None and not policy.is_general:
+                restricted.append((anchor.value, policy))
     return "，".join(phrases) or None
 
 
@@ -304,6 +329,65 @@ async def _store_anchors(
             ),
         )
     return block_id
+
+
+async def sync_block_summary(
+    conn: AsyncConnection[TupleRow],
+    character_id: UUID,
+    block_id: UUID,
+    now: datetime,
+    *,
+    proposed: str | None = None,
+) -> None:
+    """Write the same audience-scoped summary to the timeline and memory."""
+    from human.store.chat import audience_from_row
+    from human.store.memory_jobs import record_episode_source
+    from human.world.schedule import ScheduleBlock
+
+    row = await (
+        await conn.execute(
+            """
+            SELECT data, actual_summary, visibility_scope, source_scene, audience_person_ids
+            FROM public.schedule_blocks WHERE character_id = %s AND block_id = %s
+                AND end_at <= %s FOR UPDATE
+            """,
+            (character_id, block_id, now),
+        )
+    ).fetchone()
+    if row is None:
+        return
+    block = ScheduleBlock.model_validate(row[0])
+    policy = audience_from_row(*row[2:])
+    scene: TargetScene = "group" if policy.source_scene == "group" else "private"
+    summary = await render_block_anchors(
+        conn, character_id, block_id, scene=scene, members=frozenset(policy.audience_person_ids)
+    )
+    if summary is None:
+        fallback = f"在{block.location}{block.title}。"
+        has_anchors = await (
+            await conn.execute(
+                "SELECT 1 FROM public.world_anchors WHERE character_id = %s AND block_id = %s LIMIT 1",
+                (character_id, block_id),
+            )
+        ).fetchone()
+        summary = fallback if has_anchors else proposed or row[1] or fallback
+    await conn.execute(
+        """
+        UPDATE public.schedule_blocks SET actual_summary = %s
+        WHERE character_id = %s AND block_id = %s AND actual_summary IS DISTINCT FROM %s
+        """,
+        (summary, character_id, block_id, summary),
+    )
+    await record_episode_source(
+        conn,
+        character_id,
+        effect_key=f"block:{block_id}",
+        text=summary,
+        occurred_at=block.end_at,
+        audience=policy,
+        now=now,
+        replace_text=True,
+    )
 
 
 async def confirm_anchors(tx: ChatTransaction, outbox_id: UUID, sent_at: datetime) -> None:
@@ -354,15 +438,7 @@ async def confirm_anchors(tx: ChatTransaction, outbox_id: UUID, sent_at: datetim
         )
     block_id = await _store_anchors(tx.conn, tx.character_id, outbox_id, sent_at, anchors)
     if block_id is not None:
-        summary = await render_block_anchors(tx.conn, tx.character_id, block_id)
-        await tx.conn.execute(
-            """
-            UPDATE public.schedule_blocks SET actual_summary = %s
-            WHERE character_id = %s AND block_id = %s
-              AND (actual_summary IS NOT NULL OR end_at <= %s)
-            """,
-            (summary, tx.character_id, block_id, tx.now),
-        )
+        await sync_block_summary(tx.conn, tx.character_id, block_id, tx.now)
 
 
 async def backfill_anchors(
@@ -412,14 +488,7 @@ async def backfill_anchors(
         if block_id is not None:
             blocks.add(block_id)
     for block_id in blocks:
-        summary = await render_block_anchors(conn, character_id, block_id)
-        await conn.execute(
-            """
-            UPDATE public.schedule_blocks SET actual_summary = %s
-            WHERE character_id = %s AND block_id = %s AND end_at <= %s
-            """,
-            (summary, character_id, block_id, world_time),
-        )
+        await sync_block_summary(conn, character_id, block_id, world_time)
 
 
 def anchors_to_reserve(

@@ -1837,3 +1837,19 @@ def test_first_send_waits_for_thought_and_later_sends_use_actual_delivery() -> N
     )
     actual_delivery = thought + timedelta(seconds=8)
     assert next_send_time(actual_delivery, typing) == actual_delivery + typing
+
+
+def test_structured_fact_cannot_be_bound_to_a_message_that_would_split() -> None:
+    statement = "我现在在乙公司工作"
+    data = {
+        "reply": "now",
+        "inner_thought": "说说近况",
+        "messages": [{"key": "one", "text": statement}],
+        "fact_claims": [
+            {"message_key": "one", "fact_key": "job", "value": "乙公司", "spoken_value": statement},
+        ],
+    }
+    assert ChatOutput.model_validate(data).fact_claims[0].message_key == "one"
+    data["messages"] = [{"key": "one", "text": "对了" * 25 + "。" + statement}]
+    with pytest.raises(ValidationError, match="事实主张须绑定不超过"):
+        ChatOutput.model_validate(data)

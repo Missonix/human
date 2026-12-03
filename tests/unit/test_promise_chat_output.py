@@ -53,6 +53,21 @@ def test_legacy_output_still_loads_and_empty_snapshot_accepts_no_decisions() -> 
         chat_output_for(_snapshot()).model_validate({**_TURN, "due_promises": [_ASK]})
 
 
+@pytest.mark.parametrize("field", ["promises", "cares"])
+def test_live_topics_require_a_fingerprint_word_but_archived_output_can_load(field: str) -> None:
+    draft = {"topic": "🏀！", "when_text": "明天", "message_key": "m1"}
+    turn = {**_TURN, field: [draft]}
+    with pytest.raises(ValidationError, match="可区分的事件词项"):
+        chat_output_for(_snapshot()).model_validate(turn)
+    archived = ChatOutput.model_validate(turn, context="delivered_or_planned_decision")
+    expected = draft if field == "promises" else {**draft, "source_message_id": None}
+    assert archived.model_dump()[field] == [expected]
+    draft["topic"] = "打🏀"
+    assert (
+        chat_output_for(_snapshot()).model_validate(turn).model_dump()[field][0]["topic"] == "打🏀"
+    )
+
+
 def test_dynamic_example_is_valid_and_includes_real_snapshot_handles() -> None:
     model = chat_output_for(_snapshot("P7", "P19"))
     sample = model.model_validate(model.model_json_schema()["example"])

@@ -1,7 +1,7 @@
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from conftest import DatabaseFactory
@@ -17,6 +17,7 @@ from human.mind.chat import ChatOutput, FuturePlanDraft, MessageDraft
 from human.runtime.life import Life, start_runtime, switch_mode
 from human.store.chat import Inbound
 from human.store.db import connect
+from human.store.world_commitments import render_block_anchors
 
 pytestmark = pytest.mark.asyncio
 
@@ -175,11 +176,46 @@ async def test_late_receipt_retries_across_restart_and_updates_the_closed_block(
         assert await _lookup_state(config) == [
             ("done", _VISIBLE_AT, 3, "sent", "committed", _SENT_AT)
         ]
-        assert await _rows(
-            config,
-            "SELECT actual_summary FROM public.schedule_blocks WHERE block_id = %s",
-            (block_id,),
-        ) == [("14:00 在图书馆",)]
+        async with connect(config) as conn:
+            [(character_id, peer_id, anchor)] = await (
+                await conn.execute(
+                    """
+                    SELECT a.character_id, c.peer_person_id, a.state_value
+                    FROM public.world_anchors a
+                    JOIN public.outbox o USING (character_id, outbox_id)
+                    JOIN public.conversations c USING (character_id, conversation_id)
+                    JOIN public.people p ON p.character_id = c.character_id
+                        AND p.person_id = c.peer_person_id
+                    WHERE a.block_id = %s AND p.display_name = '小周'
+                    """,
+                    (block_id,),
+                )
+            ).fetchall()
+            assert anchor == "图书馆"
+            assert (
+                await render_block_anchors(
+                    conn, character_id, block_id, scene="private", members=frozenset({peer_id})
+                )
+                == "14:00 在图书馆"
+            )
+            assert (
+                await render_block_anchors(
+                    conn, character_id, block_id, scene="private", members=frozenset({uuid4()})
+                )
+                is None
+            )
+            assert await (
+                await conn.execute(
+                    """
+                    SELECT b.actual_summary, b.visibility_scope, e.text, e.visibility_scope
+                    FROM public.schedule_blocks b
+                    JOIN public.memory_episodes e ON e.character_id = b.character_id
+                        AND e.source_effect_key = 'block:' || b.block_id::text
+                    WHERE b.block_id = %s
+                    """,
+                    (block_id,),
+                )
+            ).fetchall() == [("在宿舍看资料。", "self", "在宿舍看资料。", "self")]
         assert await _rows(
             config,
             "SELECT target_date, confirmed_at, data->>'plan_text' FROM public.planned_intentions",

@@ -17,6 +17,7 @@ from test_promises import (
 )
 
 from human.channels.cli_sim import SendStep
+from human.config import Config
 from human.llm.provider import FakeStep, RequestRejected
 
 pytestmark = pytest.mark.asyncio
@@ -92,3 +93,44 @@ async def test_old_alarm_is_ignored_when_newer_promise_round_is_still_pending(sa
         assert await chat.select(_STATE) == [("fulfilled", 3, 2, 0)]
         assert (await _receive(chat)).count(_QUESTION) == 1
         assert len(chat.provider.requests) == 4
+
+
+async def test_queued_proactive_thought_rearms_after_an_inbound_changes_its_version(
+    sandbox_database: Config,
+) -> None:
+    config = sandbox_database.model_copy(
+        update={
+            "llm": sandbox_database.llm.model_copy(
+                update={
+                    "provider": sandbox_database.llm.provider.model_copy(
+                        update={"max_concurrency": 1}
+                    )
+                }
+            )
+        }
+    )
+    blocker = FakeStep(_response("我看到啦"), delay_seconds=12)
+    ordinary = _response("这本书挺好看", asks={"P1": None})
+    async with _scenario(config, _promise(), blocker, ordinary, _ask()) as chat:
+        await _register(chat)
+        await chat.clock.advance_to(_THURSDAY - timedelta(seconds=5))
+        chat.inbound("先问另一个话题", 1, peer="小李")
+        await chat.clock.advance_to(_THURSDAY)
+        proactive = (
+            "SELECT status FROM public.thoughts WHERE trigger_kind = 'promise' "
+            "ORDER BY based_on_version"
+        )
+        assert await chat.select(proactive) == [("queued",)]
+        assert await chat.select(_NEXT_DUE) == []
+
+        chat.inbound("我在看书", 2)
+        await chat.advance(30)
+        assert await chat.select(proactive) == [("discarded",)]
+        assert await chat.select(_STATE) == [("pending", 2, 0, 1)]
+        assert await _receive(chat) == [_PROMISE, "这本书挺好看"]
+        assert await _receive(chat, "小李") == ["我看到啦"]
+        [(retry_due,)] = await chat.select(_NEXT_DUE)
+
+        await chat.clock.advance_to(retry_due + timedelta(minutes=1))
+        assert await chat.select(_STATE) == [("fulfilled", 2, 0, 1)]
+        assert await _receive(chat) == [_PROMISE, "这本书挺好看", _GREETING, _QUESTION]

@@ -323,6 +323,7 @@ class MemoryContext:
     audience: AudiencePolicy | None
     episode_ids: tuple[UUID, ...]
     term_ids: tuple[UUID, ...]
+    restricted_sources: tuple[tuple[str, AudiencePolicy], ...] = ()
 
 
 def _line(text: str) -> str:
@@ -338,6 +339,7 @@ def assemble_memory_context(
     terms: Iterable[LearnedTerm] = (),
     notes: Iterable[SelfNarrative] = (),
     impressions: Iterable[ImpressionSummary] = (),
+    facts: Iterable[tuple[str, AudiencePolicy]] = (),
     counter: TokenCounter | None = None,
     budget: int = MEMORY_CONTEXT_MAX_UTF8_BYTES,
 ) -> MemoryContext:
@@ -349,6 +351,7 @@ def assemble_memory_context(
     audience: AudiencePolicy | None = None
     episode_ids: list[UUID] = []
     term_ids: list[UUID] = []
+    restricted_sources: list[tuple[str, AudiencePolicy]] = []
 
     def add(title: str, line: str, policy: AudiencePolicy) -> bool:
         nonlocal audience
@@ -365,6 +368,8 @@ def assemble_memory_context(
             return False
         blocks[:] = candidate
         audience = combined
+        if not policy.is_general:
+            restricted_sources.append((line, policy))
         return True
 
     # The term selector has already applied cooldown and selected one bucket per term.
@@ -374,6 +379,8 @@ def assemble_memory_context(
         label = f"{term.term}（{term.meaning}）" if term.meaning else term.term
         if add("近期顺口词", _line(label), term.audience):
             term_ids.append(term.term_id)
+    for text, policy in facts:
+        add("记得的事实", _line(text), policy)
     for item in episodes:
         episode = item.episode
         if add(
@@ -386,4 +393,10 @@ def assemble_memory_context(
         add("自我叙事", _line(note.text), note.audience)
     for impression in impressions:
         add("人物印象", _line(impression.text), impression.audience)
-    return MemoryContext("\n\n".join(blocks), audience, tuple(episode_ids), tuple(term_ids))
+    return MemoryContext(
+        "\n\n".join(blocks),
+        audience,
+        tuple(episode_ids),
+        tuple(term_ids),
+        tuple(restricted_sources),
+    )

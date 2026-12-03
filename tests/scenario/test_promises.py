@@ -159,7 +159,9 @@ async def test_thursday_promise_is_registered_on_delivery_and_asked_once(sandbox
         assert len(chat.provider.requests) == 2
 
 
-async def test_two_due_thoughts_each_see_only_their_own_promise(sandbox_database):
+async def test_two_due_thoughts_keep_distinct_due_handles_with_active_promise_context(
+    sandbox_database,
+):
     topics = ("问面试结果", "问考试成绩")
     async with _scenario(
         sandbox_database, _promise(*topics), _ask(), _response("考试咋样", asks={"P1": 0})
@@ -172,7 +174,12 @@ async def test_two_due_thoughts_each_see_only_their_own_promise(sandbox_database
         assert {topic for context in contexts for topic in topics if topic in context} == set(
             topics
         )
-        assert all(sum(topic in context for topic in topics) == 1 for context in contexts)
+        due_lines = [
+            next(line for line in context.splitlines() if line.startswith("[P1] 你之前答应过"))
+            for context in contexts
+        ]
+        assert all(sum(topic in line for topic in topics) == 1 for line in due_lines)
+        assert any("[A1]" in context and "[A2]" in context for context in contexts)
         assert all("[P1]" in context and "[P2]" not in context for context in contexts)
         assert await chat.select(
             """
@@ -390,12 +397,14 @@ async def test_normal_reply_and_proactive_thought_deliver_one_question(
         assert received.count(_QUESTION) == 1
         assert received.count("我也喜欢那本书") == 1
         assert len(chat.provider.requests) == 3
-        assert "问面试结果" not in next(
+        ordinary_context = next(
             _context(request)
             for request in chat.provider.requests
             if "我很喜欢这本书" in _context(request)
             and "对方现在没有发新消息" not in _context(request)
         )
+        assert '[A1] 答应 "问面试结果"' in ordinary_context
+        assert not any(line.startswith("[P") for line in ordinary_context.splitlines())
 
 
 @pytest.mark.parametrize("reply_asks", [True, False])

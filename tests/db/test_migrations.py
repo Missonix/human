@@ -23,8 +23,7 @@ async def test_migration_creates_schema_and_rerun_preserves_ledger(empty_databas
     async with connect(empty_database) as conn:
         applied, total = await migration_status(conn)
         assert applied == 0
-        versions = await migrate(conn)
-        assert 1 in versions and len(versions) == total
+        assert await migrate(conn) == (1, 2, 3, 4, 5, 6, 7)
 
         tables = await conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
         assert {
@@ -43,14 +42,23 @@ async def test_migration_creates_schema_and_rerun_preserves_ledger(empty_databas
             "mailbox",
             "messages",
             "outbox",
+            "pending_consolidations",
             "people",
+            "promise_message_sources",
+            "promise_requeue_rounds",
             "promise_sources",
+            "promise_update_evidences",
             "promises",
             "reservations",
             "schema_migrations",
             "self_facts",
             "thoughts",
         } <= {name for (name,) in await tables.fetchall()}
+        assert await (
+            await conn.execute(
+                "SELECT to_regclass('public.memory_jobs_consolidate_in_flight') IS NOT NULL"
+            )
+        ).fetchone() == (True,)
         before = await (await conn.execute("SELECT * FROM public.schema_migrations")).fetchall()
         assert await migrate(conn) == ()
         assert await migration_status(conn) == (total, total)
@@ -104,7 +112,7 @@ async def test_llm_migrations_preserve_existing_calls_and_create_nullable_runner
                 (fresh_id, character_id),
             )
         ).fetchone() == (True, "abandoned")
-        assert await migrate(conn) == (3, 4, 5, 6)
+        assert await migrate(conn) == (3, 4, 5, 6, 7)
         assert await (
             await conn.execute("SELECT status, runner_id FROM public.llm_calls ORDER BY status")
         ).fetchall() == [("abandoned", None), ("ok", None)]

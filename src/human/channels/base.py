@@ -1,4 +1,4 @@
-"""The channel operations used by the private-chat runtime."""
+"""The channel operations used by the chat runtime."""
 
 from dataclasses import dataclass
 from datetime import datetime
@@ -14,12 +14,14 @@ class Conversation:
     channel: str
     self_account: str
     channel_conversation_key: str
+    conversation_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class Receipt:
     channel_receipt: str
     delivered_world_time: datetime
+    trusted_channel_seq: int | None = None
 
 
 class SendUncertain(HumanError):
@@ -28,6 +30,18 @@ class SendUncertain(HumanError):
 
 class SendFailed(HumanError):
     default_message = "渠道确认消息未送达。"
+
+
+class AudienceChangedRejected(SendFailed):
+    default_message = "会话受众已变更，渠道拒绝送达。"
+
+
+class KeyFactChangedRejected(SendFailed):
+    default_message = "投递时的关键事实与消息冲突，渠道拒绝送达。"
+
+    def __init__(self, fact_keys: tuple[str, ...]) -> None:
+        super().__init__()
+        self.fact_keys = fact_keys
 
 
 class Channel(Protocol):

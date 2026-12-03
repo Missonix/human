@@ -35,6 +35,7 @@ from human.runtime.fake import TerminalFakeProvider
 from human.runtime.life import Life, TimeJump, start_runtime, switch_mode
 from human.store.chat import Inbound, Mode
 from human.store.events import append_event
+from human.store.memory_seed import seed_memory
 from human.store.migrate import migrate, migration_status
 from human.store.provision import clean_test_databases, create_database
 from human.store.world import initialize_world
@@ -47,6 +48,8 @@ db = typer.Typer(no_args_is_help=True)
 app.add_typer(db, name="db")
 world_commands = typer.Typer(no_args_is_help=True)
 app.add_typer(world_commands, name="world")
+memory_commands = typer.Typer(no_args_is_help=True)
+app.add_typer(memory_commands, name="memory")
 llm_commands = typer.Typer(no_args_is_help=True)
 app.add_typer(llm_commands, name="llm")
 
@@ -208,6 +211,24 @@ def world_init(ctx: typer.Context, config: ConfigOption = None) -> None:
     with _command_errors():
         initialized = _run_command(_init_world(_config(ctx, config)))
         typer.echo("已初始化世界。" if initialized else "世界已经初始化。")
+
+
+async def _init_memory(config: Config) -> None:
+    with RealClock().no_park("初始化记忆种子"):
+        async with startup.check(config) as conn, conn.transaction():
+            applied, total = await migration_status(conn)
+            if applied != total:
+                raise ConfigError("请先运行 humanctl db migrate，再初始化记忆种子。")
+            character_id, _, _, _ = await startup.character_state(conn, config.character)
+            await seed_memory(conn, character_id, config.character_pack)
+
+
+@memory_commands.command("init")
+def memory_init(ctx: typer.Context, config: ConfigOption = None) -> None:
+    """为已迁移的数据库补种人物和词表。"""
+    with _command_errors():
+        _run_command(_init_memory(_config(ctx, config)))
+        typer.echo("已补齐记忆种子。")
 
 
 async def _database_timeline(config: Config, cutoff: datetime | None) -> Timeline:

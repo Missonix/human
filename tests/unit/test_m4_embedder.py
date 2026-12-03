@@ -12,8 +12,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from human.core.clock import TZ, RealClock, SimClock
-from human.core.errors import CassetteMiss, ConfigError
+from human.core.clock import TZ, RealClock, SimClock, TaskCancelled
+from human.core.errors import CassetteMiss, ConfigError, EmbeddingFailure
 from human.llm import embedder as embedding
 from human.llm.embedder import (
     BGE_M3_FINGERPRINT,
@@ -21,6 +21,7 @@ from human.llm.embedder import (
     LocalOnnxEmbedder,
     RecordedEmbedder,
     require_embedding_fingerprint,
+    run_embedding,
 )
 
 _FIXTURE = Path(__file__).parents[1] / "fixtures/embeddings/m4_bge_m3_vectors.json"
@@ -50,6 +51,7 @@ class _OnnxBackend:
         self.loads: list[dict[str, object]] = []
         self.embeds: list[tuple[str, int, Sequence[str]]] = []
         self.bad_result = False
+        self.inference_error: Exception | None = None
         self.bad_download_file: str | None = None
 
     def import_module(self, name: str) -> SimpleNamespace:
@@ -74,6 +76,8 @@ class _OnnxBackend:
                     self, texts: Sequence[str], **kwargs: object
                 ) -> Iterator[list[float]]:
                     backend.embeds.append(("query", get_ident(), texts))
+                    if backend.inference_error is not None:
+                        raise backend.inference_error
                     for _ in texts:
                         yield [1.0] if backend.bad_result else [1.0, *([0.0] * 1023)]
 
@@ -151,6 +155,43 @@ async def _embed_on_clock(
     handle = clock.spawn(participant(), name="local-onnx")
     await asyncio.wait_for(finished.wait(), timeout=2)
     return handle.result()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_type", [RuntimeError, OSError, Exception, None], ids=["runtime", "os", "backend", "onnx"]
+)
+async def test_onnx_converts_transient_inference_failure_and_remains_callable(
+    tmp_path: Path,
+    onnx_backend: _OnnxBackend,
+    error_type: type[Exception] | None,
+    native_onnx_error: type[Exception],
+) -> None:
+    error = (error_type or native_onnx_error)("inference")
+    _write_model_files(_snapshot_path(tmp_path))
+    clock = RealClock()
+    try:
+        model = LocalOnnxEmbedder(clock, cache_dir=tmp_path)
+        onnx_backend.inference_error = error
+        with pytest.raises(EmbeddingFailure) as failure:
+            await _embed_on_clock(clock, model, [_QUERY])
+        assert failure.value.__cause__ is error
+        onnx_backend.inference_error = None
+        assert len((await _embed_on_clock(clock, model, [_QUERY]))[0]) == 1024
+    finally:
+        await clock.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [ConfigError, TaskCancelled, TypeError, NotImplementedError])
+async def test_embedding_boundary_preserves_non_inference_errors(
+    error_type: type[Exception],
+) -> None:
+    async def fail(texts: Sequence[str]) -> list[list[float]]:
+        raise error_type("invalid request")
+
+    with pytest.raises(error_type):
+        await run_embedding(fail, [_QUERY])
 
 
 @pytest.mark.asyncio

@@ -2,12 +2,15 @@
 
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from hashlib import sha256
 from html.parser import HTMLParser
+from typing import Literal
 from urllib.parse import unquote, urlsplit
 from xml.etree import ElementTree as ET
 
 import httpx
+from pydantic import BaseModel, ConfigDict
 
 from human.core.clock import Clock
 from human.core.environment import ClockMode
@@ -15,6 +18,7 @@ from human.world._external_http import MAX_PAYLOAD_BYTES, ExternalHTTP
 
 _ATOM = "{http://www.w3.org/2005/Atom}"
 _RSS_CONTENT = "{http://purl.org/rss/1.0/modules/content/}encoded"
+_MEDIA_RSS = "{http://search.yahoo.com/mrss/}"
 _URL = re.compile(
     r"""(?:(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://|https?:|mailto:|data:|javascript:|www\.|(?<!/)//)"""
     r"""[^\s<>"'（）()【】\[\]《》，。？！；：、]+""",
@@ -24,10 +28,22 @@ _HIDDEN_TAGS = {"script", "style"}
 _BLOCK_TAGS = {"br", "div", "p", "li"}
 
 
+class PublicMediaObservation(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    content_hash: str
+    asset_kind: Literal["image", "photo", "sticker"]
+    is_marked_sticker: bool
+    public_description: str
+    is_public_source: bool
+
+
 @dataclass(frozen=True, slots=True)
 class FeedItem:
     title: str
     summary: str
+    item_uid: str = field(default="", compare=False)
+    public_media: tuple[PublicMediaObservation, ...] = ()
 
 
 def rsshub_base_url(value: str) -> httpx.URL:
@@ -73,6 +89,12 @@ def rsshub_route_url(route: str) -> httpx.URL:
         return httpx.URL(route)
     except httpx.InvalidURL as error:
         raise ValueError("RSSHub 路由必须位于配置的基址内") from error
+
+
+def rsshub_source_key(route: str) -> str:
+    """Identify the upstream publication independently of mirrors and query options."""
+    path = rsshub_route_url(route).path
+    return "rsshub:" + "/".join(part for part in path.split("/") if part)
 
 
 class _NoDTD(ET.TreeBuilder):
@@ -138,6 +160,30 @@ def _read_text(entry: ET.Element, *names: str) -> str:
     return ""
 
 
+def _read_public_stickers(entry: ET.Element) -> Iterator[PublicMediaObservation]:
+    # The publisher must explicitly mark both visibility and sticker status on
+    # the Media RSS attachment. MIME family and descriptive text are insufficient.
+    media = entry.findall(f"{_MEDIA_RSS}content")
+    media.extend(entry.findall(f"{_MEDIA_RSS}group/{_MEDIA_RSS}content"))
+    for attachment in media:
+        if (
+            attachment.get("visibility") != "public"
+            or attachment.get("asset_kind") != "sticker"
+            or attachment.get("is_marked_sticker") != "true"
+        ):
+            continue
+        fingerprint = attachment.get("content_hash", "").strip()
+        description = _read_text(attachment, f"{_MEDIA_RSS}description")[:400]
+        if fingerprint and len(fingerprint) <= 128 and description:
+            yield PublicMediaObservation(
+                content_hash=fingerprint,
+                asset_kind="sticker",
+                is_marked_sticker=True,
+                public_description=description,
+                is_public_source=True,
+            )
+
+
 def parse_feed(payload: bytes) -> tuple[FeedItem, ...]:
     if len(payload) > MAX_PAYLOAD_BYTES:
         raise ValueError("信息流超过 1 MiB")
@@ -152,15 +198,26 @@ def parse_feed(payload: bytes) -> tuple[FeedItem, ...]:
         entries = root.findall("channel/item")
         title = "title"
         summaries = ("description", _RSS_CONTENT)
+        uid_tag = "guid"
     elif root.tag == f"{_ATOM}feed":
         entries = root.findall(f"{_ATOM}entry")
         title = f"{_ATOM}title"
         summaries = (f"{_ATOM}summary", f"{_ATOM}content")
+        uid_tag = f"{_ATOM}id"
     else:
         raise ValueError("信息流须为 RSS 2.0 或 Atom")
 
-    items = (FeedItem(_read_text(entry, title), _read_text(entry, *summaries)) for entry in entries)
-    return tuple(item for item in items if item.title or item.summary)
+    result = []
+    for entry in entries:
+        heading = _read_text(entry, title)
+        summary = _read_text(entry, *summaries)
+        media = tuple(_read_public_stickers(entry))
+        if heading or summary or media:
+            raw_uid = (entry.findtext(uid_tag) or "").strip() or "\n".join(
+                (heading, summary, *(item.content_hash for item in media))
+            )
+            result.append(FeedItem(heading, summary, sha256(raw_uid.encode()).hexdigest(), media))
+    return tuple(result)
 
 
 class RSSHubFeedProvider:

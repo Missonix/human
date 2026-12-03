@@ -9,7 +9,6 @@ from human.channels.base import Conversation, Receipt
 from human.channels.cli_sim import Activity, CliSim, SendStep
 from human.config import Config, DurationRange, RuntimeConfig
 from human.core.clock import SimClock
-from human.core.ids import new_id
 from human.llm.provider import FakeProvider, Response
 from human.mind.chat import ChatOutput, MessageDraft, NewDetail
 from human.runtime.life import Life, start_runtime, switch_mode
@@ -198,9 +197,21 @@ async def test_reconciliation_requires_exact_or_bidirectionally_unique_match(
 async def test_non_echo_reconciliation_refuses_two_deliveries_for_one_outbox(
     sandbox_database: Config,
 ) -> None:
-    async def duplicate_delivery(_: Receipt) -> None:
-        conversation = Conversation(life.store.character_id, "cli_sim", "jiang-haiyi", "小顾")
-        await phone.send(conversation, "好", new_id())
+    async def duplicate_delivery(receipt: Receipt) -> None:
+        with clock.no_park("模拟渠道写入额外的同文送达"):
+            async with connect(sandbox_database) as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO public.cli_sim_deliveries (
+                        character_id, self_account, channel_conversation_key, kind,
+                        content, delivered_world_time
+                    )
+                    SELECT character_id, self_account, channel_conversation_key, kind,
+                           content, delivered_world_time
+                    FROM public.cli_sim_deliveries WHERE sim_seq = %s
+                    """,
+                    (int(receipt.channel_receipt),),
+                )
 
     async with _scenario(
         sandbox_database,

@@ -1,6 +1,6 @@
 from collections.abc import Coroutine
 from datetime import datetime, timedelta
-from typing import Any, Literal
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -15,7 +15,13 @@ from human.core.ids import new_id, new_trace_id
 from human.core.rng import Rng
 from human.promises.dates import PromiseDateRules
 from human.store.chat import ChatStore, Inbound, read_character, save_inbound
-from human.store.chat_outbox import confirm_sent, matching_receipt, prepare_reconcile
+from human.store.chat_outbox import (
+    confirm_sent,
+    fail_send,
+    load_outbox,
+    matching_receipt,
+    prepare_reconcile,
+)
 from human.store.db import connect
 
 pytestmark = pytest.mark.asyncio
@@ -43,20 +49,21 @@ async def _start_outbox(
     store: ChatStore,
     clock: SimClock,
     reservations: list[tuple[str, dict[str, object]]],
-    *,
-    status: Literal["sending", "unverified"] = "sending",
 ) -> UUID:
     thought_id, batch_id, decision_id, outbox_id = (new_id() for _ in range(4))
     async with store.transaction(clock, "准备真实送达前的发件箱条目") as tx:
         await save_inbound(tx, Inbound("小纪", "记得问我"), Rng(1).stream("read"))
         row = await (
             await tx.conn.execute(
-                "SELECT conversation_id, version FROM public.conversations WHERE character_id = %s",
+                """
+                SELECT conversation_id, version, peer_person_id FROM public.conversations
+                WHERE character_id = %s
+                """,
                 (tx.character_id,),
             )
         ).fetchone()
         assert row is not None
-        room_id, version = row
+        room_id, version, peer_id = row
         await tx.conn.execute(
             """
             INSERT INTO public.thoughts (
@@ -89,8 +96,10 @@ async def _start_outbox(
             INSERT INTO public.outbox (
                 outbox_id, character_id, batch_id, seq_in_batch, source_message_key,
                 conversation_id, channel, content, typing_seconds, planned_world_time,
-                send_started_world_time, status, decision_id
-            ) VALUES (%s, %s, %s, 1, 'm1', %s, 'cli_sim', %s, 0, %s, %s, %s, %s)
+                send_started_world_time, status, decision_id, required_visibility_scope,
+                required_source_scene, required_audience_ids
+            ) VALUES (%s, %s, %s, 1, 'm1', %s, 'cli_sim', %s, 0, %s, %s, 'sending', %s,
+                      'audience', 'private', %s)
             """,
             (
                 outbox_id,
@@ -100,8 +109,8 @@ async def _start_outbox(
                 _TEXT,
                 tx.now,
                 tx.now,
-                status,
                 decision_id,
+                [peer_id],
             ),
         )
         for kind, payload in reservations:
@@ -166,7 +175,6 @@ async def test_promise_uses_delivery_time_or_falls_back_to_validation_time(
                 store,
                 clock,
                 [("promise", _promise("面试", when_text, started))],
-                status="unverified" if reconcile_at else "sending",
             ),
         )
         send = clock.spawn(channel.send(address, _TEXT, outbox_id), name="发送答应")
@@ -179,6 +187,12 @@ async def test_promise_uses_delivery_time_or_falls_back_to_validation_time(
                 is None
             )
         if reconcile_at is not None:
+
+            async def delay_receipt() -> None:
+                async with store.transaction(clock, "登记渠道没有即时确认") as tx:
+                    await fail_send(tx, await load_outbox(tx, outbox_id), uncertain=True)
+
+            await _drive(clock, delay_receipt())
             await clock.advance_to(reconcile_at)
 
             async def reconcile() -> None:
@@ -275,5 +289,67 @@ async def test_promise_receipts_keep_sources_and_facts_and_use_reserved_rules(
             assert await (
                 await conn.execute("SELECT count(*) FROM public.outbox WHERE status = 'sent'")
             ).fetchone() == (2,)
+    finally:
+        await clock.close()
+
+
+@pytest.mark.parametrize("kind", ["promise", "care"])
+async def test_bad_historical_topic_does_not_roll_back_an_accepted_receipt(
+    sandbox_database: Config, kind: str
+) -> None:
+    character_id, _ = await read_character(sandbox_database)
+    started = _MONDAY + timedelta(hours=19)
+    clock = SimClock(started)
+    store = ChatStore(sandbox_database, character_id)
+    channel = CliSim(sandbox_database, clock)
+    address = Conversation(character_id, "cli_sim", "jiang-haiyi", "小纪")
+    try:
+        await clock.advance(timedelta())
+        outbox = await _drive(
+            clock,
+            _start_outbox(
+                store,
+                clock,
+                [
+                    (kind, _promise("🏀", "明天", started)),
+                    ("promise", _promise("面试", "明天", started)),
+                    ("detail", {"text": "已经回了消息"}),
+                ],
+            ),
+        )
+        receipt = await _drive(clock, channel.send(address, _TEXT, outbox))
+        await _drive(clock, _confirm(store, clock, outbox, receipt))
+        await _drive(clock, _confirm(store, clock, outbox, receipt))
+        async with connect(sandbox_database) as conn:
+            assert await (
+                await conn.execute(
+                    "SELECT status,channel_receipt FROM public.outbox WHERE outbox_id = %s",
+                    (outbox,),
+                )
+            ).fetchall() == [("sent", receipt.channel_receipt)]
+            assert await (
+                await conn.execute(
+                    "SELECT content FROM public.messages WHERE outbox_id = %s", (outbox,)
+                )
+            ).fetchall() == [(_TEXT,)]
+            assert await (
+                await conn.execute(
+                    "SELECT payload->>'topic',status FROM public.reservations "
+                    "WHERE outbox_id = %s AND kind IN ('promise', 'care') ORDER BY status DESC",
+                    (outbox,),
+                )
+            ).fetchall() == [("🏀", "released"), ("面试", "committed")]
+            assert await (await conn.execute("SELECT topic FROM public.promises")).fetchall() == [
+                ("面试",)
+            ]
+            assert await (await conn.execute("SELECT text FROM public.self_facts")).fetchall() == [
+                ("已经回了消息",)
+            ]
+            assert await (
+                await conn.execute(
+                    "SELECT count(*) FROM public.domain_events WHERE event_type = %s",
+                    (EventType.PROMISE_RESERVATION_REJECTED,),
+                )
+            ).fetchone() == (1,)
     finally:
         await clock.close()

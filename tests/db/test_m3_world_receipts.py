@@ -129,17 +129,20 @@ async def _plan(
     reply: ChatOutput,
     *,
     input_snapshot: dict[str, object] | None = None,
+    self_account: str | None = None,
 ) -> UUID:
     thought_id = new_id()
     async with store.transaction(clock, "结算思考输出") as tx:
-        await save_inbound(tx, Inbound(peer, question), Rng(42).stream("read"))
+        await save_inbound(
+            tx, Inbound(peer, question, self_account=self_account), Rng(42).stream("read")
+        )
         room = await (
             await tx.conn.execute(
                 """
                 SELECT conversation_id, version FROM public.conversations
-                WHERE character_id = %s AND channel_conversation_key = %s
+                WHERE character_id = %s AND channel_conversation_key = %s AND self_account = %s
                 """,
-                (tx.character_id, peer),
+                (tx.character_id, peer, self_account or tx.config.character),
             )
         ).fetchone()
         assert room is not None
@@ -829,12 +832,15 @@ async def test_confirmed_anchor_overrides_model_summary_and_late_receipt_repairs
     try:
         await clock.advance(timedelta())
         pending = await _drive(
-            clock, _plan(store, clock, "甲", "我室友失恋了，你在哪", _reply("我在图书馆"))
+            clock, _plan(store, clock, "乙", "我室友失恋了，你在哪", _reply("我在图书馆"))
         )
         await _drive(clock, _send(store, clock, phone, pending))
         await clock.advance_to(first_at.replace(hour=15))
         delivered = await _drive(clock, _plan(store, clock, "乙", "到哪了", _reply("刚回宿舍")))
         await _drive(clock, _send(store, clock, phone, delivered))
+        await clock.advance(timedelta(seconds=5))
+        other_room = await _drive(clock, _plan(store, clock, "甲", "在哪", _reply("我在游泳馆")))
+        await _drive(clock, _send(store, clock, phone, other_room))
         async with connect(config) as conn:
             block = await (
                 await conn.execute(
@@ -848,10 +854,41 @@ async def test_confirmed_anchor_overrides_model_summary_and_late_receipt_repairs
             assert block is not None
             block_id, end_at = block
             assert end_at == boundary
+            await conn.execute(
+                """
+                UPDATE public.schedule_blocks SET visibility_scope = 'audience',
+                    source_scene = 'private',
+                    audience_person_ids = ARRAY(
+                        SELECT peer_person_id FROM public.conversations
+                        WHERE character_id = %s AND channel_conversation_key = '乙'
+                    )
+                WHERE block_id = %s
+                """,
+                (store.character_id, block_id),
+            )
             assert await (
-                await conn.execute("SELECT sent_world_time, state_value FROM public.world_anchors")
-            ).fetchall() == [(first_at.replace(hour=15), "宿舍")]
+                await conn.execute(
+                    "SELECT state_value FROM public.world_anchors ORDER BY sent_world_time"
+                )
+            ).fetchall() == [("宿舍",), ("游泳馆",)]
         await clock.advance_to(end_at)
+
+        async def summaries() -> tuple[str, str]:
+            async with connect(config) as conn:
+                row = await (
+                    await conn.execute(
+                        """
+                        SELECT b.actual_summary, e.text FROM public.schedule_blocks b
+                        JOIN public.memory_episodes e USING (character_id)
+                        WHERE b.block_id = %s AND e.source_effect_key = %s
+                          AND e.visibility_scope = b.visibility_scope AND e.source_scene = b.source_scene
+                          AND e.audience_person_ids = b.audience_person_ids
+                        """,
+                        (block_id, f"block:{block_id}"),
+                    )
+                ).fetchone()
+            assert row is not None
+            return str(row[0]), str(row[1])
 
         async def summarize() -> None:
             async with store.transaction(clock, "领取块结束总结") as tx:
@@ -887,23 +924,28 @@ async def test_confirmed_anchor_overrides_model_summary_and_late_receipt_repairs
                 )
 
         await _drive(clock, summarize())
-        async with connect(config) as conn:
-            assert await (
-                await conn.execute(
-                    "SELECT actual_summary FROM public.schedule_blocks WHERE block_id = %s",
-                    (block_id,),
-                )
-            ).fetchone() == ("15:00 回宿舍",)
+        assert await summaries() == ("15:00 回宿舍",) * 2
 
         await clock.advance_to(first_at.replace(hour=16))
         await _drive(clock, _reconcile(store, clock, phone, pending))
+        assert await summaries() == ("14:00 在图书馆，15:00 回宿舍",) * 2
+
         async with connect(config) as conn:
-            assert await (
-                await conn.execute(
-                    "SELECT actual_summary FROM public.schedule_blocks WHERE block_id = %s",
-                    (block_id,),
-                )
-            ).fetchone() == ("14:00 在图书馆，15:00 回宿舍",)
+            await conn.execute(
+                "UPDATE public.schedule_blocks SET actual_summary = '旧摘要在游泳馆' WHERE block_id = %s",
+                (block_id,),
+            )
+            await conn.execute(
+                "UPDATE public.memory_episodes SET text = '旧摘要在游泳馆' WHERE source_effect_key = %s",
+                (f"block:{block_id}",),
+            )
+
+        async def repair_history() -> None:
+            async with store.transaction(clock, "历史锚点补录") as tx:
+                await backfill_anchors(tx.conn, tx.character_id, tx.now)
+
+        await _drive(clock, repair_history())
+        assert await summaries() == ("14:00 在图书馆，15:00 回宿舍",) * 2
     finally:
         await clock.close()
 

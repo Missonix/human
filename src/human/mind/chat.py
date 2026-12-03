@@ -12,6 +12,7 @@ from unicodedata import normalize
 from uuid import UUID
 
 from pydantic import (
+    AfterValidator,
     AliasChoices,
     AwareDatetime,
     BaseModel,
@@ -19,6 +20,7 @@ from pydantic import (
     Field,
     StrictBool,
     StringConstraints,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -26,6 +28,8 @@ from pydantic.config import JsonDict
 
 from human.core.clock import TZ
 from human.llm.provider import Message
+from human.memory.consistency import BlankFactSlot
+from human.memory.promises_logic import PromiseKind
 from human.persona import CharacterVoice, load_character, render_world_context
 from human.promises.dates import (
     DATE_PHRASE,
@@ -34,6 +38,7 @@ from human.promises.dates import (
     resolve,
     resolve_calendar_day,
 )
+from human.promises.topics import validate_promise_topic
 from human.world.anchors import (
     CLEFT_PREDICATE,
     ClausePosition,
@@ -115,6 +120,7 @@ class MessageDraft(BaseModel):
 
     key: NonEmptyText
     text: NonEmptyText
+    sticker_asset_id: UUID | None = None
 
 
 class NewDetail(BaseModel):
@@ -124,6 +130,8 @@ class NewDetail(BaseModel):
     text: NonEmptyText
     state_kind: StateKind | None = None
     state_value: NonEmptyText | None = None
+    fact_slot: BlankFactSlot | None = None
+    fact_value: NonEmptyText | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,12 +411,54 @@ def _bind_plan_date(
     return None
 
 
+def _validate_topic(value: str, info: ValidationInfo) -> str:
+    if info.context == "delivered_or_planned_decision":
+        return value
+    return validate_promise_topic(value)
+
+
+type PromiseTopic = Annotated[LiteralText, AfterValidator(_validate_topic)]
+
+
 class PromiseDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    topic: LiteralText
+    topic: PromiseTopic
     when_text: LiteralText
     message_key: NonEmptyText
+
+
+class CommitmentUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    handle: NonEmptyText
+    source_message_id: UUID
+    action: Literal["reschedule", "cancel", "satisfied"]
+    when_text: LiteralText | None = None
+
+
+class CareDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_message_id: UUID | None = None
+    message_key: NonEmptyText | None = None
+    topic: PromiseTopic
+    when_text: LiteralText
+
+    @model_validator(mode="after")
+    def _require_source(self) -> Self:
+        if (self.source_message_id is None) == (self.message_key is None):
+            raise ValueError("关心必须绑定一条入站来源或自己确实要发的消息。")
+        return self
+
+
+class KeyFactClaim(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    message_key: NonEmptyText
+    fact_key: Literal["job", "residence"]
+    value: NonEmptyText
+    spoken_value: NonEmptyText
 
 
 class DuePromiseDecision(BaseModel):
@@ -416,6 +466,7 @@ class DuePromiseDecision(BaseModel):
 
     handle: NonEmptyText
     asked: StrictBool
+    already_satisfied: StrictBool = False
     message_key: NonEmptyText | None = None
 
 
@@ -427,6 +478,8 @@ class DuePromise(BaseModel):
     run_seq: int
     topic: str
     when_text: str
+    kind: PromiseKind = "promise"
+    already_satisfied: bool = False
 
 
 class PromiseSnapshot(BaseModel):
@@ -435,6 +488,8 @@ class PromiseSnapshot(BaseModel):
     due_promises: list[DuePromise]
     validation_basis: AwareDatetime
     date_rules: PromiseDateRules
+    active_promises: list[DuePromise] = Field(default_factory=list)
+    prompt_version: Literal["m2a", "m2a-chat", "m3b", "m3b-chat", "m4-chat"] = "m3b-chat"
 
 
 _CHAT_EXAMPLE: JsonDict = {
@@ -464,6 +519,9 @@ class ChatOutput(BaseModel):
     promises: list[PromiseDraft] = Field(default_factory=list)
     due_promises: list[DuePromiseDecision] = Field(default_factory=list)
     future_plans: list[FuturePlanDraft] = Field(default_factory=list)
+    cares: list[CareDraft] = Field(default_factory=list)
+    commitment_updates: list[CommitmentUpdate] = Field(default_factory=list)
+    fact_claims: list[KeyFactClaim] = Field(default_factory=list)
 
     @field_validator("messages", mode="before")
     @classmethod
@@ -487,7 +545,17 @@ class ChatOutput(BaseModel):
         drafts = {message.key: message.text for message in self.messages}
         if len(drafts) != len(self.messages):
             raise ValueError("每条消息的 key 必须唯一。")
+        for care in self.cares:
+            if care.message_key is not None and (
+                self.reply != "now" or not _is_short_draft(drafts, care.message_key)
+            ):
+                raise ValueError("绑定关心的出站消息须发送，且须在单条长度限制内。")
+        for claim in self.fact_claims:
+            if not _is_short_draft(drafts, claim.message_key):
+                raise ValueError(f"事实主张须绑定不超过 {MAX_MESSAGE_LENGTH} 个字的消息。")
         for detail in self.new_details:
+            if (detail.fact_slot is None) != (detail.fact_value is None):
+                raise ValueError("空白事实须同时提供槽位和值。")
             if detail.message_key not in drafts:
                 raise ValueError("new_details 的 message_key 必须指向一条消息。")
             if len(drafts[detail.message_key]) > MAX_MESSAGE_LENGTH:
@@ -560,9 +628,14 @@ def chat_output_for(snapshot: PromiseSnapshot) -> type[ChatOutput]:
             actual = {decision.handle for decision in self.due_promises}
             if actual != set(handles) or len(self.due_promises) != len(handles):
                 raise ValueError("due_promises 必须恰好包含所有已到点的编号，各写一次。")
+            active = {entry.handle for entry in snapshot.active_promises}
+            if any(update.handle not in active for update in self.commitment_updates):
+                raise ValueError("约定更新必须使用本轮给出的 A 编号。")
             question_keys: set[str] = set()
             for decision in self.due_promises:
                 key = decision.message_key
+                if decision.asked and decision.already_satisfied:
+                    raise ValueError("已知结果的事项不再问。")
                 if not decision.asked:
                     if key is not None:
                         raise ValueError("asked 为 false 时不用填 message_key。")
@@ -588,6 +661,7 @@ class ChatLine:
     world_time: datetime
     text: str
     inbound_seq: int | None = None  # None marks a confirmed outbound message.
+    speaker_name: str | None = None
 
 
 def quote_inline(text: str) -> str:
@@ -721,6 +795,13 @@ def build_chat_prompt(
     history_limit: int = _HISTORY_LIMIT,
     voice: CharacterVoice | None = None,
     world_context: WorldState | str | None = None,
+    memory_context: str = "",
+    active_promises: Sequence[DuePromise] = (),
+    memory_sources: Sequence[tuple[UUID, str]] = (),
+    disclosure_context: str = "",
+    stickers: Sequence[tuple[UUID, str]] = (),
+    group: bool = False,
+    m4: bool = False,
 ) -> list[Message]:
     if history_limit <= 0:
         raise ValueError("history_limit 必须是正整数。")
@@ -756,11 +837,38 @@ def build_chat_prompt(
     ]
     if relationship is not None:
         context.append(f"你们的关系：{relationship}。")
+    for promise in active_promises:
+        kind = "答应" if promise.kind == "promise" else "关心"
+        context.append(
+            f"[{promise.handle}] {kind} {quote_inline(promise.topic)}"
+            f"（{quote_inline(promise.when_text)}）"
+        )
+    if memory_context:
+        context.append(memory_context)
+    if disclosure_context:
+        context.append(disclosure_context)
+    if stickers:
+        context.append("可随消息发送一个表情，用 sticker_asset_id 选择下列编号。")
+        context.extend(
+            f"{asset_id} {quote_inline(description)}" for asset_id, description in stickers
+        )
+    if m4:
+        for message_id, text in memory_sources:
+            context.append(f"本轮入站来源 {message_id} {quote_inline(text)}")
+        context.append(
+            "来源明确时可写 cares（source_message_id 或 message_key、topic、when_text）或 "
+            "commitment_updates（handle、source_message_id、action、when_text）。"
+            "action 可为 reschedule、cancel、satisfied。已知结果时在 due_promises 写 "
+            "already_satisfied=true 和 asked=false。"
+            "有明确的工作或住处陈述可写 fact_claims，绑定 message_key、fact_key、"
+            "value 和原文中的 spoken_value。回答自己的空白背景时，new_details 须"
+            "补 fact_slot、fact_value 并绑定原话。"
+        )
     for promise in due_promises:
         topic = quote_inline(promise.topic)
         when_text = quote_inline(promise.when_text)
         context.append(
-            f"[{promise.handle}] 你之前答应过：{topic}（当时说的是{when_text}），现在到时间了。"
+            f"[{promise.handle}] 你之前{'答应' if promise.kind == 'promise' else '关心'}过：{topic}（当时说的是{when_text}），现在到时间了。"
         )
     if proactive and due_promises:
         context.append(
@@ -777,7 +885,7 @@ def build_chat_prompt(
     elif reply_cue:
         context.append(reply_cue)
     context.append(
-        f"以下是已经看到的私聊记录。标为「我」的是你（{voice.display_name}）发的，"
+        f"以下是已经看到的{'群聊' if group else '私聊'}记录。标为「我」的是你（{voice.display_name}）发的，"
         "标为「对方」的是和你聊天的人发的。"
     )
     if opening_cue and not visible_history:
@@ -789,7 +897,11 @@ def build_chat_prompt(
         ):
             context.append(separator)
         local = line.world_time.astimezone(TZ)
-        speaker = "我" if line.inbound_seq is None else "对方"
+        speaker = (
+            "我"
+            if line.inbound_seq is None
+            else (quote_inline(line.speaker_name) if line.speaker_name else "对方")
+        )
         context.append(
             f"{local.month}月{local.day}日 {_WEEKDAYS[local.weekday()]} {local:%H:%M} {speaker}："
             f"{quote_inline(line.text)}"
@@ -797,10 +909,15 @@ def build_chat_prompt(
         previous_at = line.world_time
     if visible_history and (idle_note := _chat_history_idle_note(visible_history, now)):
         context.append(idle_note)
+    instructions = _CHAT_OUTPUT_INSTRUCTIONS
+    if m4:
+        instructions = instructions.rsplit("\n", 1)[0] + (
+            "\n输出 JSON，可附带 cares、commitment_updates、fact_claims。"
+        )
     return [
         {
             "role": "system",
-            "content": f"{voice.fixed_system_prefix}\n\n{_CHAT_OUTPUT_INSTRUCTIONS}",
+            "content": f"{voice.fixed_system_prefix}\n\n{instructions}",
         },
         {"role": "user", "content": "\n".join(context)},
     ]

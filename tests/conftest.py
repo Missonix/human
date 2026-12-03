@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
+from importlib import import_module
 from itertools import count
 from pathlib import Path
 from secrets import token_hex
@@ -34,6 +35,16 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
         layer = item.path.relative_to(tests).parts[0]
         if layer in _LAYERS:
             item.add_marker(getattr(pytest.mark, layer))
+
+
+@pytest.fixture(scope="session")
+def native_onnx_error() -> type[Exception]:
+    try:
+        return import_module("onnxruntime.capi.onnxruntime_pybind11_state").EPFail
+    except ImportError:
+        return type(
+            "EPFail", (Exception,), {"__module__": "onnxruntime.capi.onnxruntime_pybind11_state"}
+        )
 
 
 @dataclass(frozen=True)
@@ -158,6 +169,8 @@ async def database_factory(
                         await admin.execute(
                             sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS true").format(ident)
                         )
+                    async with connect_admin(config.database, dbname=name) as extension_admin:
+                        await extension_admin.execute("CREATE EXTENSION IF NOT EXISTS vector")
             else:
                 await create_database(
                     config,

@@ -1,6 +1,6 @@
 """Structured outputs for the world runtime's distinct model calls."""
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
@@ -61,9 +61,20 @@ class BlockActualSummary(BaseModel):
     summary: ShortText
 
 
+class BrowseTerm(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    item_uid: str
+    term: ShortText
+    term_kind: Literal["word", "emoji"] = "word"
+    meaning: ShortText | None = None
+    character_fit: bool
+
+
 class BrowseReaction(BaseModel):
     model_config = ConfigDict(
         extra="forbid", json_schema_extra={"example": {"summary": "刷到夜校招生，有点想去看看"}}
     )
 
     summary: ShortText
+    terms: list[BrowseTerm] = Field(default_factory=list, max_length=8)

@@ -1,7 +1,7 @@
 """Embedding interface, deterministic fixtures, and the pinned local ONNX model."""
 
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from hashlib import file_digest, shake_256
 from importlib import import_module
 from math import hypot, isclose, isfinite
@@ -12,8 +12,8 @@ from tempfile import gettempdir
 from threading import Lock
 from typing import Protocol, cast
 
-from human.core.clock import Clock, SimClock
-from human.core.errors import CassetteMiss, ConfigError
+from human.core.clock import Clock, SimClock, TaskCancelled
+from human.core.errors import CassetteMiss, ConfigError, EmbeddingFailure, HumanError
 
 BGE_M3_REPO_ID = "Xenova/bge-m3"
 BGE_M3_REVISION = "4de13258303883538bd53b696b452bf8099f0858"
@@ -72,6 +72,27 @@ class Embedder(Protocol):
     async def embed_documents(self, texts: Sequence[str]) -> list[list[float]]: ...
 
     async def embed(self, texts: Sequence[str]) -> list[list[float]]: ...
+
+
+def _execution_failure(error: Exception) -> bool:
+    # ONNX Runtime's pybind exceptions, including EPFail and RuntimeException,
+    # derive from Exception. Inspect their origin without importing an optional dependency.
+    return not isinstance(error, NotImplementedError) and (
+        isinstance(error, (RuntimeError, OSError))
+        or type(error).__module__.partition(".")[0] == "onnxruntime"
+    )
+
+
+async def run_embedding(
+    method: Callable[[Sequence[str]], Awaitable[list[list[float]]]], texts: Sequence[str]
+) -> list[list[float]]:
+    """Normalize retryable inference failures from installed and injected embedders."""
+    try:
+        return await method(texts)
+    except Exception as error:
+        if _execution_failure(error):
+            raise EmbeddingFailure() from error
+        raise
 
 
 def require_embedding_fingerprint(embedder: Embedder, expected_fingerprint: str | None) -> None:
@@ -224,10 +245,31 @@ class LocalOnnxEmbedder:
         return await self._clock.run_blocking(self._infer, tuple(texts), queries=queries)
 
     def _infer(self, texts: tuple[str, ...], *, queries: bool) -> list[list[float]]:
-        if self._model is None:
-            self._model = self._load_model()
+        try:
+            if self._model is None:
+                self._model = self._load_model()
+        except Exception as error:
+            if _execution_failure(error):
+                raise EmbeddingFailure() from error
+            raise
         embed_texts = self._model.query_embed if queries else self._model.passage_embed
-        result = [[float(value) for value in row] for row in embed_texts(texts, batch_size=32)]
+        try:
+            result = [[float(value) for value in row] for row in embed_texts(texts, batch_size=32)]
+        except (
+            HumanError,
+            TaskCancelled,
+            AssertionError,
+            AttributeError,
+            ImportError,
+            LookupError,
+            NameError,
+            NotImplementedError,
+            TypeError,
+            ValueError,
+        ):
+            raise
+        except Exception as error:
+            raise EmbeddingFailure() from error
         if len(result) != len(texts) or any(
             not _valid_vector(row, self.dimension) for row in result
         ):
@@ -273,7 +315,7 @@ class LocalOnnxEmbedder:
                     threads=4,
                 ),
             )
-        except (OSError, ValueError, RuntimeError) as error:
+        except ValueError as error:
             raise ConfigError(f"无法从 {path} 加载锁定的 BGE-M3 ONNX 模型。") from error
 
     def _cache_path(self, specific_path: Path | None) -> Path:

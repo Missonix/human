@@ -9,6 +9,10 @@ class ConfigError(HumanError):
     default_message = "配置无效。请检查配置文件和对应环境的变量。"
 
 
+class EmbeddingFailure(HumanError):
+    default_message = "嵌入推理暂时失败。"
+
+
 class DatabaseUnavailable(HumanError):
     default_message = "无法连接数据库。请先运行 make db-up，再检查连接配置。"
 

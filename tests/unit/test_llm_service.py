@@ -29,6 +29,7 @@ from human.core.events import EventType
 from human.core.ids import new_id
 from human.core.rng import Rng
 from human.llm import service as llm_service
+from human.llm.embedder import FakeEmbedder
 from human.llm.provider import (
     FakeProvider,
     FakeStep,
@@ -43,6 +44,8 @@ from human.llm.provider import (
     Usage,
 )
 from human.llm.service import LLM
+from human.memory.models import MemoryJob
+from human.memory.privacy import SELF_AUDIENCE
 from human.mind.chat import (
     ChatLine,
     ChatOutput,
@@ -53,8 +56,10 @@ from human.mind.chat import (
 )
 from human.persona import load_character
 from human.promises.dates import PromiseDateRules
+from human.runtime.memory_jobs import run_memory_job
 from human.runtime.world_jobs import Perception, run_world_job
 from human.store.llm_ledger import CallOutcome, CallRequest, LedgerEvent, LLMLedger, Reservation
+from human.store.memory_jobs import MemoryWork, audience_payload
 from human.store.world import WorldJob
 from human.world.fast_forward import advance_world, initial_world_state
 
@@ -198,6 +203,93 @@ async def test_world_workers_use_shared_llm_with_structured_purpose_specific_req
             None,
         }
         assert len(ledger.requests) == 3
+    finally:
+        await service.close()
+        await clock.close()
+
+
+@pytest.mark.asyncio
+async def test_memory_workers_send_schema_guidance_and_keep_route_scripts_separate(
+    settings: LLMConfig,
+) -> None:
+    clock = SimClock(START)
+    digest = json.dumps(
+        {"episodes": [{"text": "回想起宁波咖啡店", "occurred_at": START.isoformat()}]},
+        ensure_ascii=False,
+    )
+    provider = FakeProvider(
+        clock,
+        [OK],
+        by_request={
+            ("digest", "digest"): [Response(digest, "stop")],
+            ("consolidate", "consolidate"): [Response('{"tomorrow_notes":"去逛咖啡店"}', "stop")],
+        },
+    )
+    service = LLM(settings, clock, Rng(5), provider, cast(LLMLedger, MemoryLedger()))
+    await clock.advance(timedelta())
+    try:
+        embedded = FakeEmbedder()
+        source = {
+            "audience": audience_payload(SELF_AUDIENCE),
+            "episodes": [{"text": "白天去了咖啡店"}],
+        }
+        digest_task = clock.spawn(
+            run_memory_job(
+                service,
+                embedded,
+                MemoryWork(
+                    MemoryJob(new_id(), "digest", "digest", START, new_id()),
+                    {
+                        "audience": source["audience"],
+                        "messages": [{"text": "昨天去了宁波咖啡店"}],
+                        "commitment_handles": {},
+                    },
+                    "固定角色前缀",
+                ),
+            ),
+            name="digest-example",
+        )
+        bedtime = clock.spawn(
+            run_memory_job(
+                service,
+                embedded,
+                MemoryWork(
+                    MemoryJob(new_id(), "consolidate", "bedtime", START),
+                    {"buckets": [source], "wake_day": START.date().isoformat()},
+                    "固定角色前缀",
+                ),
+            ),
+            name="consolidate-example",
+        )
+        chat = clock.spawn(
+            service.call(route="chat", messages=MESSAGES, output=Output), name="chat-unaffected"
+        )
+        await clock.advance(timedelta())
+        assert chat.result().output.reply == "你好呀"
+        result = digest_task.result()
+        assert result["fingerprint"] == embedded.fingerprint
+        assert result["vectors"] == await embedded.embed_documents(["回想起宁波咖啡店"])
+        assert bedtime.result()["products"] == [
+            {
+                "output": {
+                    "episodes": [],
+                    "self_notes": [],
+                    "tomorrow_notes": "去逛咖啡店",
+                    "impressions": [],
+                },
+                "vectors": None,
+            },
+        ]
+        assert {(request.route, request.purpose) for request in provider.requests} == {
+            ("chat", None),
+            ("digest", "digest"),
+            ("consolidate", "consolidate"),
+        }
+        for request in provider.requests:
+            if request.purpose in ("digest", "consolidate"):
+                guidance = request.messages[0]["content"]
+                assert isinstance(guidance, str) and guidance.startswith("固定角色前缀")
+                assert "样例" in guidance
     finally:
         await service.close()
         await clock.close()

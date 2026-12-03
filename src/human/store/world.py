@@ -1,7 +1,7 @@
 """Committed world state, alarm dispatch and the durable world job lifecycle."""
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time
 from typing import Any, Literal, cast
 from uuid import UUID
@@ -15,10 +15,13 @@ from human.body import BodyState, describe_body, project_body
 from human.core.clock import TZ
 from human.core.errors import ConfigError
 from human.core.ids import new_id
+from human.memory.models import AudiencePolicy, ScheduledMemory, TargetScene
+from human.memory.privacy import PUBLIC_AUDIENCE, SELF_AUDIENCE, UNKNOWN_AUDIENCE, schedule_view
 from human.persona import CharacterPack, FactEntry, facts_at, render_world_context
 from human.persona.pack import NpcSpec
 from human.store.events import append_event
-from human.store.world_commitments import backfill_anchors, render_block_anchors
+from human.store.memory_seed import seed_memory
+from human.store.world_commitments import backfill_anchors, render_block_anchors, sync_block_summary
 from human.world.calendar import local_at
 from human.world.director import WorldEvent
 from human.world.fast_forward import (
@@ -53,6 +56,7 @@ WORLD_ALARM_PRIORITY_SQL = """
         WHEN 'block_start' THEN 2 WHEN 'director' THEN 4 WHEN 'browse' THEN 5 ELSE 3 END
 """
 _BLOCKS = TypeAdapter(tuple[ScheduleBlock, ...])
+SCHEDULE_PRIVACY_VERSION = 1
 _PHONE_CONTEXT = {
     "unavailable": "这会儿顾不上看手机。",
     "brief": "这会儿只能抽空看一眼手机。",
@@ -68,6 +72,8 @@ class ActiveBlock:
     detail_status: str
     detail_text: str | None
     provisional: bool = False
+    audience: AudiencePolicy = SELF_AUDIENCE
+    redacted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,13 +233,37 @@ async def self_facts_at(
     return facts_at((FactEntry.model_validate(value) for (value,) in rows), now, subject="self")
 
 
+async def self_facts_at_delivery(
+    conn: Connection, character_id: UUID, pack: CharacterPack, now: datetime
+) -> Mapping[str, FactEntry]:
+    """Project over a crossed fact boundary while Life awaits the channel receipt."""
+    row = await (
+        await conn.execute(
+            "SELECT world_state_at FROM public.character_state WHERE character_id = %s",
+            (character_id,),
+        )
+    ).fetchone()
+    if (
+        row is not None
+        and row[0] is not None
+        and any(row[0] < transition.effective_from <= now for transition in pack.facts.transitions)
+    ):
+        state = await load_world(conn, character_id)
+        projected = advance_world(state, now, pack=pack).state
+        return facts_at(projected.facts, now, subject="self")
+    return await self_facts_at(conn, character_id, now)
+
+
 async def active_schedule_block(
     conn: Connection, character_id: UUID, now: datetime
 ) -> ActiveBlock | None:
+    from human.store.chat import audience_from_row
+
     row = await (
         await conn.execute(
             """
-            SELECT block_id, data, detail_status, detail_text, provisional
+            SELECT block_id, data, detail_status, detail_text, provisional,
+                   visibility_scope, source_scene, audience_person_ids
             FROM public.schedule_blocks
             WHERE character_id = %s AND start_at <= %s AND end_at > %s AND superseded_at IS NULL
             ORDER BY start_at DESC LIMIT 1
@@ -245,7 +275,26 @@ async def active_schedule_block(
         return None
     block = active_block((ScheduleBlock.model_validate(row[1]),), now)
     assert block is not None
-    return ActiveBlock(row[0], block, row[2], row[3], row[4])
+    return ActiveBlock(row[0], block, row[2], row[3], row[4], audience_from_row(*row[5:]))
+
+
+def schedule_block_view(
+    active: ActiveBlock, scene: TargetScene, members: frozenset[UUID] | None
+) -> ActiveBlock:
+    block = active.block
+    original = ScheduledMemory(active.audience, block.title, block.location)
+    visible = schedule_view(original, scene, members)
+    if visible is original:
+        return active
+    return replace(
+        active,
+        block=block.model_copy(
+            update={"title": visible.title, "location": "", "location_changes": ()}
+        ),
+        detail_text=None,
+        audience=visible.audience,
+        redacted=True,
+    )
 
 
 async def _weather_at(
@@ -310,9 +359,19 @@ async def body_at(
 
 
 async def chat_world_context(
-    conn: Connection, character_id: UUID, pack: CharacterPack, now: datetime
+    conn: Connection,
+    character_id: UUID,
+    pack: CharacterPack,
+    now: datetime,
+    *,
+    active: ActiveBlock | None = None,
+    scene: TargetScene | None = None,
+    members: frozenset[UUID] | None = None,
+    restricted: list[tuple[str, AudiencePolicy]] | None = None,
 ) -> str:
-    block = await active_schedule_block(conn, character_id, now)
+    block = active or await active_schedule_block(conn, character_id, now)
+    if block is not None and active is None and scene is not None:
+        block = schedule_block_view(block, scene, members)
     weather = await _weather_at(conn, character_id, pack, now)
     body = await _project_body_at(conn, character_id, now, block, weather)
     facts = await self_facts_at(conn, character_id, now)
@@ -330,13 +389,29 @@ async def chat_world_context(
     ).fetchall()
     near.extend(statement for (statement,) in phases)
     if block is not None and not block.provisional:
-        anchors = await render_block_anchors(conn, character_id, block.block_id, at=now)
-        if anchors:
-            near.append(f"这段活动是{block.block.title}。这段时间自己确认过的状态：{anchors}。")
+        if block.redacted:
+            near.append("这会儿有点私事在忙。")
         else:
-            near.append(f"这会儿在{block.block.location}，{block.block.title}。")
-            if block.detail_text:
-                near.append(block.detail_text)
+            anchors = await render_block_anchors(
+                conn,
+                character_id,
+                block.block_id,
+                at=now,
+                scene=scene,
+                members=members,
+                restricted=restricted,
+            )
+            block_text: tuple[str | None, ...]
+            if anchors:
+                near.append(f"这段活动是{block.block.title}。这段时间自己确认过的状态：{anchors}。")
+                block_text = (block.block.title,)
+            else:
+                near.append(f"这会儿在{block.block.location}，{block.block.title}。")
+                if block.detail_text:
+                    near.append(block.detail_text)
+                block_text = (block.block.title, block.block.location, block.detail_text)
+            if restricted is not None and not block.audience.is_general:
+                restricted.extend((text, block.audience) for text in block_text if text)
         near.append(_PHONE_CONTEXT[block.block.phone_availability])
     near.append(describe_body(body, now))
     near.append(
@@ -372,6 +447,8 @@ async def _record_effect(conn: Connection, character_id: UUID, key: str, at: dat
 async def _store_events(
     conn: Connection, character_id: UUID, events: Sequence[WorldEvent], *, publish: bool
 ) -> None:
+    from human.store.memory_jobs import record_episode_source
+
     for event in events:
         if not await _record_effect(conn, character_id, event.effect_key, event.at):
             continue
@@ -383,6 +460,16 @@ async def _store_events(
             """,
             (character_id, event.effect_key, event.at, event.source, event.summary, _json(event)),
         )
+        if event.source in ("calendar", "storyline_milestone", "director", "browse"):
+            await record_episode_source(
+                conn,
+                character_id,
+                effect_key=f"world:{event.effect_key}",
+                text=event.summary,
+                occurred_at=event.at,
+                audience=SELF_AUDIENCE,
+                now=event.at,
+            )
         if publish:
             await append_event(
                 conn,
@@ -439,16 +526,32 @@ async def _store_blocks(
     published_at: datetime | None,
     provisional: bool = False,
 ) -> None:
+    from human.store.chat import audience_from_row, audience_values
+
     first_start: dict[date, datetime] = {}
     for block in blocks:
         first_start.setdefault(block.wake_date, block.start_at)
+    keys = {block.intention_key for block in blocks if block.intention_key is not None}
+    policies: dict[str, AudiencePolicy] = {}
+    if keys:
+        rows = await (
+            await conn.execute(
+                """
+                SELECT intention_key, visibility_scope, source_scene, audience_person_ids
+                FROM public.planned_intentions
+                WHERE character_id = %s AND intention_key = ANY(%s)
+                """,
+                (character_id, sorted(keys)),
+            )
+        ).fetchall()
+        policies = {key: audience_from_row(scope, scene, ids) for key, scope, scene, ids in rows}
     async with conn.cursor() as cursor:
         await cursor.executemany(
             """
             INSERT INTO public.schedule_blocks
                 (block_id, character_id, block_key, wake_date, start_at, end_at, data,
-                 valid_from, provisional)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 valid_from, provisional, visibility_scope, source_scene, audience_person_ids)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             [
                 (
@@ -461,6 +564,11 @@ async def _store_blocks(
                     _json(b),
                     first_start[b.wake_date] if published_at is None else published_at,
                     provisional,
+                    *audience_values(
+                        policies.get(b.intention_key or "", UNKNOWN_AUDIENCE)
+                        if b.kind == "intention"
+                        else SELF_AUDIENCE
+                    ),
                 )
                 for b in blocks
             ],
@@ -642,10 +750,12 @@ async def seed_world(
     conn: Connection,
     character_id: UUID,
     advance: AdvanceResult,
+    pack: CharacterPack,
 ) -> None:
     state = advance.state
     at = state.world_progress_at
     await _store_state(conn, character_id, state, source="offline", now=at)
+    await seed_memory(conn, character_id, pack)
     await conn.execute(
         """
         UPDATE public.character_state
@@ -715,7 +825,7 @@ async def initialize_world(
         raise ConfigError(f"库内世界时间早于角色起点 {pack.origin_at.isoformat()}。")
     initial = initial_world_state(pack, world_seed=seed, rules_version=WORLD_RULES_VERSION)
     advance = advance_world(initial, row[0], pack=pack)
-    await seed_world(conn, character_id, advance)
+    await seed_world(conn, character_id, advance, pack)
     await backfill_anchors(conn, character_id, row[0])
     return True
 
@@ -774,7 +884,14 @@ async def _sync_block_alarms(
             browsed_days.add(block.wake_date)
 
 
-async def recover_jobs(conn: Connection, character_id: UUID, now: datetime | None = None) -> None:
+async def recover_jobs(
+    conn: Connection,
+    character_id: UUID,
+    now: datetime | None = None,
+    *,
+    pack: CharacterPack | None = None,
+) -> None:
+    await _repair_schedule_jobs(conn, character_id, pack)
     await conn.execute(
         "UPDATE public.world_jobs SET status = 'queued' WHERE character_id = %s AND status = 'running'",
         (character_id,),
@@ -858,7 +975,9 @@ async def queue_elaboration(
     return True
 
 
-async def claim_world_job(conn: Connection, character_id: UUID, now: datetime) -> WorldJob | None:
+async def claim_world_job(
+    conn: Connection, character_id: UUID, now: datetime, *, pack: CharacterPack | None = None
+) -> WorldJob | None:
     row = await (
         await conn.execute(
             """
@@ -871,15 +990,22 @@ async def claim_world_job(conn: Connection, character_id: UUID, now: datetime) -
                               WHEN 'browse' THEN 2 ELSE 3 END,
                     job_id
                 LIMIT 1 FOR UPDATE SKIP LOCKED
-            ) RETURNING job_id, kind, payload
+            ) RETURNING job_id, kind, payload, due_world_time
             """,
             (character_id, now),
         )
     ).fetchone()
     if row is None:
         return None
+    job_id, kind, payload, due = row
+    if kind == "schedule" and payload.get("schedule_privacy_version") != SCHEDULE_PRIVACY_VERSION:
+        if pack is None:
+            raise ConfigError("旧排程作业需要角色包才能安全重建。")
+        payload = await _rebuild_schedule_job(
+            conn, character_id, pack, job_id, due, status="running"
+        )
     await _record_world_commit(conn, character_id, now)
-    return WorldJob(*row)
+    return WorldJob(job_id, kind, payload)
 
 
 async def finish_world_job(
@@ -888,10 +1014,20 @@ async def finish_world_job(
     row = await (
         await conn.execute(
             """
-            UPDATE public.world_jobs SET status = 'done', result = %s, finished_world_time = %s
+            UPDATE public.world_jobs SET status = 'done', finished_world_time = %s,
+                result = %s::jsonb || CASE
+                    WHEN kind = 'schedule' AND payload->>'schedule_privacy_version' = %s
+                    THEN jsonb_build_object('schedule_privacy_version', %s::int)
+                    ELSE '{}'::jsonb END
             WHERE job_id = %s AND status = 'running' RETURNING character_id
             """,
-            (Jsonb(dict(result)), now, job_id),
+            (
+                now,
+                Jsonb(dict(result)),
+                str(SCHEDULE_PRIVACY_VERSION),
+                SCHEDULE_PRIVACY_VERSION,
+                job_id,
+            ),
         )
     ).fetchone()
     if row is not None:
@@ -944,6 +1080,19 @@ async def _commit_core_alarm(
             proposal = _BLOCKS.validate_python(result.get("blocks"))
         except ValidationError:
             pass
+        else:
+            if any(block.kind == "intention" for block in proposal):
+                unredacted = {
+                    block.key: block
+                    for block in advance_world(state, alarm.due, pack=pack).state.blocks
+                    if block.kind == "intention"
+                }
+                proposal = tuple(
+                    unredacted[block.key]
+                    if block.key in unredacted and block == _planner_block(unredacted[block.key])
+                    else block
+                    for block in proposal
+                )
     advance = advance_world(state, alarm.due, pack=pack, proposed_blocks=proposal)
     day = alarm.due.astimezone(TZ).date()
     if alarm.kind == "plan_day":
@@ -972,6 +1121,15 @@ async def _commit_core_alarm(
     await _sync_block_alarms(conn, character_id, alarm.due, now)
 
 
+def _planner_block(block: ScheduleBlock) -> ScheduleBlock:
+    # Keep the appointment's time constraints without giving other blocks its content.
+    if block.kind != "intention":
+        return block
+    return block.model_copy(
+        update={"title": "处理私事", "location": "未提供", "location_changes": ()}
+    )
+
+
 async def _stage_schedule(
     conn: Connection, character_id: UUID, pack: CharacterPack, at: datetime
 ) -> dict[str, object]:
@@ -992,15 +1150,74 @@ async def _stage_schedule(
         (character_id, day),
     )
     await _store_blocks(conn, character_id, blocks, published_at=at, provisional=True)
+    row = await (
+        await conn.execute(
+            "SELECT consolidate_notes FROM public.world_days WHERE character_id = %s AND wake_date = %s",
+            (character_id, day),
+        )
+    ).fetchone()
     return {
+        "schedule_privacy_version": SCHEDULE_PRIVACY_VERSION,
         "day": day.isoformat(),
         "wake_at": at.astimezone(TZ).isoformat(),
         "sleep_at": blocks[-1].start_at.astimezone(TZ).isoformat(),
         "next_wake_at": blocks[-1].end_at.astimezone(TZ).isoformat(),
-        "blocks": [block.model_dump(mode="json") for block in blocks],
+        "blocks": [_planner_block(block).model_dump(mode="json") for block in blocks],
         "body": state.body.model_dump(mode="json"),
         "weather": weather.model_dump(mode="json"),
+        "consolidate_notes": row[0] if row else None,
     }
+
+
+async def _repair_schedule_jobs(
+    conn: Connection,
+    character_id: UUID,
+    pack: CharacterPack | None,
+) -> None:
+    rows = await (
+        await conn.execute(
+            """
+            SELECT j.job_id, a.due_world_time
+            FROM public.world_jobs j JOIN public.alarms a USING (character_id, alarm_id)
+            WHERE j.character_id = %s AND j.kind = 'schedule' AND j.status <> 'applied'
+                AND (j.payload->>'schedule_privacy_version' IS DISTINCT FROM %s OR
+                    (j.status = 'done' AND j.result->>'schedule_privacy_version' IS DISTINCT FROM %s))
+            ORDER BY a.due_world_time, j.job_id FOR UPDATE OF j
+            """,
+            (character_id, str(SCHEDULE_PRIVACY_VERSION), str(SCHEDULE_PRIVACY_VERSION)),
+        )
+    ).fetchall()
+    for job_id, due in rows:
+        if pack is None:
+            raise ConfigError("旧排程作业需要角色包才能安全重建。")
+        await _rebuild_schedule_job(conn, character_id, pack, job_id, due)
+
+
+async def _rebuild_schedule_job(
+    conn: Connection,
+    character_id: UUID,
+    pack: CharacterPack,
+    job_id: UUID,
+    due: datetime,
+    *,
+    status: Literal["queued", "running"] = "queued",
+) -> dict[str, object]:
+    await conn.execute(
+        """
+        DELETE FROM public.schedule_blocks
+        WHERE character_id = %s AND wake_date = %s AND provisional
+        """,
+        (character_id, due.astimezone(TZ).date()),
+    )
+    payload = await _stage_schedule(conn, character_id, pack, due)
+    await conn.execute(
+        """
+        UPDATE public.world_jobs SET payload = %s, result = NULL, status = %s
+        WHERE character_id = %s AND job_id = %s
+        """,
+        (Jsonb(payload), status, character_id, job_id),
+    )
+    return payload
 
 
 async def _block_input(
@@ -1078,6 +1295,18 @@ async def dispatch_world_alarm(
         return True
     if alarm.payload.get("core"):
         await _commit_core_alarm(conn, character_id, pack, alarm, now)
+    if alarm.kind == "block_start":
+        active = await active_schedule_block(conn, character_id, alarm.due)
+        if active is not None and not active.provisional and active.block.kind == "sleep":
+            from human.store.memory_jobs import queue_sleep_consolidation
+
+            await queue_sleep_consolidation(
+                conn,
+                character_id,
+                now,
+                active.block.end_at.astimezone(TZ).date(),
+                alarm.due,
+            )
     if alarm.kind == "block_end":
         block = await _block_input(conn, character_id, alarm)
         if block is not None:
@@ -1116,6 +1345,7 @@ async def _apply_block_job(
     kind: str,
     payload: dict[str, Any],
     result: dict[str, Any],
+    now: datetime,
 ) -> None:
     block_id = UUID(payload["block_id"])
     block = ScheduleBlock.model_validate(payload["block"])
@@ -1137,13 +1367,57 @@ async def _apply_block_job(
             (character_id, job_id),
         )
     else:
-        locked_summary = await render_block_anchors(conn, character_id, block_id)
-        await conn.execute(
-            """
-            UPDATE public.schedule_blocks SET actual_summary = %s
-            WHERE character_id = %s AND block_id = %s
-            """,
-            (locked_summary or result.get("summary") or fallback, character_id, block_id),
+        await sync_block_summary(conn, character_id, block_id, now, proposed=result.get("summary"))
+
+
+async def _record_browse_items(
+    conn: Connection, character_id: UUID, result: Mapping[str, Any], now: datetime
+) -> None:
+    from hashlib import sha256
+
+    from human.store.chat import observe_public_sticker
+    from human.store.memory_evolution import record_public_term
+    from human.store.memory_jobs import record_episode_source
+    from human.world.feeds import PublicMediaObservation
+    from human.world.job_outputs import BrowseTerm
+
+    source = result.get("source_origin_key")
+    if not source:
+        return
+    for attachment in result.get("public_media", []):
+        await observe_public_sticker(
+            conn, character_id, PublicMediaObservation.model_validate(attachment)
+        )
+    items = {item["item_uid"]: item["excerpt_text"] for item in result.get("public_items", [])}
+    for uid, excerpt in items.items():
+        effect = sha256(f"{source}\n{uid}".encode()).hexdigest()
+        await record_episode_source(
+            conn,
+            character_id,
+            effect_key=f"public:{effect}",
+            text=excerpt,
+            occurred_at=now,
+            audience=PUBLIC_AUDIENCE,
+            now=now,
+            source_origin_key=source,
+            item_uid=uid,
+            excerpt_text=excerpt,
+        )
+    for raw in result.get("terms", []):
+        term = BrowseTerm.model_validate(raw)
+        if term.item_uid not in items:
+            continue
+        await record_public_term(
+            conn,
+            character_id,
+            term=term.term,
+            source_origin_key=source,
+            item_uid=term.item_uid,
+            excerpt_text=items[term.item_uid],
+            occurred_at=now,
+            term_kind=term.term_kind,
+            meaning=term.meaning,
+            character_fit=term.character_fit,
         )
 
 
@@ -1168,11 +1442,18 @@ async def apply_world_job(
     alarm = _Alarm(*row[4:]) if row[4] is not None else None
     if kind == "schedule":
         assert alarm is not None
+        if any(
+            data.get("schedule_privacy_version") != SCHEDULE_PRIVACY_VERSION
+            for data in (payload, result)
+        ):
+            await _rebuild_schedule_job(conn, character_id, pack, job_id, alarm.due)
+            return True
         await _commit_core_alarm(conn, character_id, pack, alarm, now, result)
         # Outbound delivery keeps running while the day's plan is in flight.
         await backfill_anchors(conn, character_id, now, since=alarm.due)
     elif kind == "browse":
         assert alarm is not None
+        await _record_browse_items(conn, character_id, result, now)
         summary = result.get("summary")
         if summary:
             event = WorldEvent(
@@ -1183,7 +1464,7 @@ async def apply_world_job(
             )
             await _store_events(conn, character_id, (event,), publish=True)
     else:
-        await _apply_block_job(conn, character_id, job_id, kind, payload, result)
+        await _apply_block_job(conn, character_id, job_id, kind, payload, result, now)
         if kind == "elaborate_block":
             key = f"elaborate:{payload['block_id']}"
             if await _record_effect(conn, character_id, key, now):
