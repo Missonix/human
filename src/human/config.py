@@ -6,6 +6,7 @@ from datetime import time
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Literal
+from unicodedata import normalize
 
 from pydantic import (
     AwareDatetime,
@@ -14,7 +15,9 @@ from pydantic import (
     Field,
     PrivateAttr,
     SecretStr,
+    StringConstraints,
     ValidationError,
+    ValidationInfo,
     field_validator,
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
@@ -132,6 +135,372 @@ class MemoryEvolutionConfig(_ConfigModel):
     person_weekly_promote_cap: NonnegativeCount = 10
 
 
+type SocialHours = Annotated[float, Field(gt=0, strict=True, allow_inf_nan=False)]
+type SocialScore = Annotated[float, Field(ge=0, le=100, strict=True)]
+type AffectionScore = Annotated[float, Field(ge=-100, le=100, strict=True)]
+type NegativeAffection = Annotated[float, Field(ge=-100, le=0, strict=True)]
+type SocialFraction = Annotated[float, Field(gt=0, le=1, strict=True)]
+type MoodThreshold = Annotated[float, Field(ge=-1, le=1, strict=True)]
+type OffensePhrase = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class StageScores(_ConfigModel):
+    familiarity: SocialScore
+    affection: AffectionScore
+    trust: SocialScore
+
+
+class StageThreshold(_ConfigModel):
+    promote: StageScores
+    retain: StageScores
+
+    def model_post_init(self, __context: object) -> None:
+        if not (
+            self.promote.familiarity > self.retain.familiarity
+            and self.promote.affection > self.retain.affection
+            and self.promote.trust > self.retain.trust
+        ):
+            raise ValueError("各维度的晋升门槛必须高于回退门槛。")
+
+
+class SocialStagesConfig(_ConfigModel):
+    acquaintance: StageThreshold = StageThreshold(
+        promote=StageScores(familiarity=18, affection=8, trust=20),
+        retain=StageScores(familiarity=10, affection=2, trust=15),
+    )
+    friend: StageThreshold = StageThreshold(
+        promote=StageScores(familiarity=42, affection=30, trust=36),
+        retain=StageScores(familiarity=33, affection=20, trust=30),
+    )
+    close_friend: StageThreshold = StageThreshold(
+        promote=StageScores(familiarity=65, affection=55, trust=58),
+        retain=StageScores(familiarity=55, affection=43, trust=48),
+    )
+    romantic_ambiguous: StageThreshold = StageThreshold(
+        promote=StageScores(familiarity=70, affection=70, trust=65),
+        retain=StageScores(familiarity=65, affection=56, trust=54),
+    )
+    dating: StageThreshold = StageThreshold(
+        promote=StageScores(familiarity=75, affection=78, trust=72),
+        retain=StageScores(familiarity=70, affection=64, trust=60),
+    )
+    cold_enter_affection: NegativeAffection = -15
+    cold_exit_affection: NegativeAffection = -5
+    disgusted_enter_affection: NegativeAffection = -45
+    disgusted_exit_affection: NegativeAffection = -30
+    blocked_enter_affection: NegativeAffection = -75
+    cold_reconcile_hours: SocialHours = 24
+    cold_reconcile_positive_days: Annotated[int, Field(ge=2, strict=True)] = 2
+    romantic_qualifying_days: PositiveCount = 7
+
+    def model_post_init(self, __context: object) -> None:
+        if not (
+            self.blocked_enter_affection
+            < self.disgusted_enter_affection
+            < self.disgusted_exit_affection
+            < self.cold_enter_affection
+            < self.cold_exit_affection
+        ):
+            raise ValueError("负向关系阶段的进入和退出门槛必须依次升高。")
+        stages = (
+            self.acquaintance,
+            self.friend,
+            self.close_friend,
+            self.romantic_ambiguous,
+            self.dating,
+        )
+        for lower, higher in zip(stages, stages[1:], strict=False):
+            for old, new in ((lower.promote, higher.promote), (lower.retain, higher.retain)):
+                if not (
+                    old.familiarity <= new.familiarity
+                    and old.affection <= new.affection
+                    and old.trust <= new.trust
+                    and old != new
+                ):
+                    raise ValueError("正向关系阶段的门槛必须随阶段升高。")
+
+
+class SocialFlatteryConfig(_ConfigModel):
+    window_days: PositiveCount = 7
+    decay_per_use: Annotated[float, Field(gt=0, strict=True, allow_inf_nan=False)] = 0.25
+    min_multiplier: SocialFraction = 0.05
+    affection_cap: SocialScore = 16.0
+
+
+class SocialBetrayalConfig(_ConfigModel):
+    post_ratio: SocialFraction = 0.30
+    guarded_ratio: SocialFraction = 0.50
+    guarded_days: Annotated[int, Field(ge=30, strict=True)] = 30
+    guarded_recovery_scale: Annotated[float, Field(gt=0, lt=1, strict=True)] = 0.85
+    later_recovery_ratio_per_day: SocialFraction = 0.002
+
+    def model_post_init(self, __context: object) -> None:
+        if not self.post_ratio <= self.guarded_ratio <= 0.50:
+            raise ValueError("背叛后的即时上限不能超过保护期上限，保护期上限最多为原上限的一半。")
+        early_daily_ratio = (
+            (self.guarded_ratio - self.post_ratio) / self.guarded_days * self.guarded_recovery_scale
+        )
+        if 0 < early_daily_ratio < self.later_recovery_ratio_per_day:
+            raise ValueError("保护期后的信任上限恢复速度不能超过保护期内的速度。")
+
+
+class NeglectStageConfig(_ConfigModel):
+    min_hours: SocialHours
+    weight: Annotated[float, Field(gt=0, le=100, strict=True)]
+
+
+class SocialNeglectConfig(_ConfigModel):
+    ratio: Annotated[float, Field(ge=1, strict=True, allow_inf_nan=False)] = 2.0
+    initial_contact_hours: SocialHours = 168
+    baseline_smoothing: SocialFraction = 0.25
+    contact_session_gap_hours: SocialHours = 4
+    daily_affection_penalty: Annotated[float, Field(gt=0, le=100, strict=True)] = 9.0
+    cold_after_billable_hours: SocialHours = 96
+    acquaintance: NeglectStageConfig = NeglectStageConfig(min_hours=96, weight=0.4)
+    friend: NeglectStageConfig = NeglectStageConfig(min_hours=72, weight=1.0)
+    close_friend: NeglectStageConfig = NeglectStageConfig(min_hours=36, weight=1.2)
+    romantic_ambiguous: NeglectStageConfig = NeglectStageConfig(min_hours=36, weight=1.6)
+    dating: NeglectStageConfig = NeglectStageConfig(min_hours=36, weight=1.6)
+    cold: NeglectStageConfig = NeglectStageConfig(min_hours=72, weight=0.25)
+
+    def model_post_init(self, __context: object) -> None:
+        stages = (
+            self.acquaintance,
+            self.friend,
+            self.close_friend,
+            self.romantic_ambiguous,
+            self.dating,
+        )
+        if (
+            any(
+                lower.min_hours < higher.min_hours or lower.weight > higher.weight
+                for lower, higher in zip(stages, stages[1:], strict=False)
+            )
+            or self.cold.weight >= self.acquaintance.weight
+        ):
+            raise ValueError("亲密时冷落门槛应更低、扣分更重，冷淡后应减轻续扣。")
+
+
+class SocialApologyConfig(_ConfigModel):
+    max_affection: SocialScore = 8.0
+    max_trust: SocialScore = 3.0
+
+
+class RelationshipSignalScore(_ConfigModel):
+    familiarity: SocialScore = 0
+    affection: AffectionScore = 0
+    trust: AffectionScore = 0
+
+
+class SocialSignalScoresConfig(_ConfigModel):
+    remembered_her: RelationshipSignalScore = RelationshipSignalScore(
+        familiarity=1, affection=4, trust=2
+    )
+    companionship: RelationshipSignalScore = RelationshipSignalScore(
+        familiarity=2, affection=3, trust=2
+    )
+    empathy_support: RelationshipSignalScore = RelationshipSignalScore(
+        familiarity=1, affection=6, trust=3
+    )
+    shared_experience: RelationshipSignalScore = RelationshipSignalScore(
+        familiarity=3, affection=4, trust=2
+    )
+    humor_click: RelationshipSignalScore = RelationshipSignalScore(
+        familiarity=1, affection=3, trust=1
+    )
+    promise_fulfilled: RelationshipSignalScore = RelationshipSignalScore(
+        familiarity=1, affection=5, trust=5
+    )
+    praise_flattery: RelationshipSignalScore = RelationshipSignalScore(affection=1.5)
+    apology: RelationshipSignalScore = RelationshipSignalScore(affection=8, trust=3)
+    busy_notice: RelationshipSignalScore = RelationshipSignalScore()
+    perfunctory: RelationshipSignalScore = RelationshipSignalScore(affection=-3, trust=-1)
+    neglect: RelationshipSignalScore = RelationshipSignalScore()
+    promise_broken: RelationshipSignalScore = RelationshipSignalScore(affection=-9, trust=-12)
+    boundary_push: RelationshipSignalScore = RelationshipSignalScore(affection=-9, trust=-9)
+    minor_offense: RelationshipSignalScore = RelationshipSignalScore(affection=-8, trust=-5)
+    severe_abuse: RelationshipSignalScore = RelationshipSignalScore(affection=-35, trust=-22)
+    betrayal: RelationshipSignalScore = RelationshipSignalScore(affection=-32)
+    romantic_advance: RelationshipSignalScore = RelationshipSignalScore(
+        familiarity=1, affection=2, trust=1
+    )
+    mutual_spark: RelationshipSignalScore = RelationshipSignalScore(
+        familiarity=1, affection=6, trust=3
+    )
+    breakup: RelationshipSignalScore = RelationshipSignalScore(affection=-30, trust=-12)
+    affection_decay: RelationshipSignalScore = RelationshipSignalScore()
+    trust_recovery: RelationshipSignalScore = RelationshipSignalScore()
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _apply_score_overrides(cls, value: object, info: ValidationInfo) -> object:
+        if isinstance(value, dict) and info.field_name is not None:
+            default = cls.model_fields[info.field_name].default
+            if isinstance(default, RelationshipSignalScore):
+                return default.model_dump() | value
+        return value
+
+    def model_post_init(self, __context: object) -> None:
+        zero = RelationshipSignalScore()
+        if any(
+            score != zero
+            for score in (self.busy_notice, self.neglect, self.affection_decay, self.trust_recovery)
+        ):
+            raise ValueError("忙碌报备和由公式结算的信号必须使用零基础分。")
+        praise = self.praise_flattery
+        if praise.familiarity or praise.trust or praise.affection < 0:
+            raise ValueError("讨好信号只允许非负的好感基础分。")
+
+
+class StageAffectionBaselines(_ConfigModel):
+    stranger: AffectionScore = 0
+    acquaintance: AffectionScore = 12
+    friend: AffectionScore = 32
+    close_friend: AffectionScore = 60
+    romantic_ambiguous: AffectionScore = 72
+    dating: AffectionScore = 80
+    cold: AffectionScore = -20
+    disgusted: AffectionScore = -50
+    blocked: AffectionScore = -80
+
+
+class SocialAffectionDecayConfig(_ConfigModel):
+    daily_rate: SocialFraction = 0.03
+    baselines: StageAffectionBaselines = Field(default_factory=StageAffectionBaselines)
+
+
+class SocialOffenseConfig(_ConfigModel):
+    context_messages: Annotated[int, Field(ge=1, le=3, strict=True)] = 3
+    max_attempts: Annotated[int, Field(ge=1, le=2, strict=True)] = 2
+    timeout_seconds: Annotated[float, Field(gt=0, strict=True, allow_inf_nan=False)] = 8.0
+    unfriend_delay_hours: SocialHours = 24
+    cold_after_count: PositiveCount = 3
+    cold_window_days: PositiveCount = 7
+    severe_phrases: tuple[OffensePhrase, ...] = (
+        "你去死",
+        "去死吧",
+        "你怎么不去死",
+        "你这个废物",
+        "你活着就是浪费",
+        "你他妈的就是个废物",
+        "你妈死了",
+        "你全家死光",
+        "傻逼",
+        "你是个傻逼",
+        "你就是个傻逼",
+        "操你妈",
+        "滚你妈的",
+        "你个废物",
+        "你就是个废物",
+        "你去死吧",
+        "你给我去死",
+        "你全家去死",
+        "滚去死",
+    )
+    threat_phrases: tuple[OffensePhrase, ...] = (
+        "弄死你",
+        "打死你",
+        "砍死你",
+        "杀了你",
+        "捅死你",
+        "揍死你",
+    )
+    minor_phrases: tuple[OffensePhrase, ...] = (
+        "你真恶心",
+        "你烦不烦",
+        "你有病吧",
+        "你闭嘴",
+        "你真蠢",
+        "你真没用",
+        "滚开",
+        "你怎么这么蠢",
+    )
+    banter_phrases: tuple[OffensePhrase, ...] = ("你是猪吗", "你是小猪吗")
+
+    def model_post_init(self, __context: object) -> None:
+        phrases = (
+            self.severe_phrases + self.threat_phrases + self.minor_phrases + self.banter_phrases
+        )
+        normalized = {"".join(normalize("NFKC", phrase).casefold().split()) for phrase in phrases}
+        if len(normalized) != len(phrases):
+            raise ValueError("冒犯规则词组不能重复或跨类别冲突。")
+
+
+class ReplyBudgetConfig(_ConfigModel):
+    preferred_min: PositiveCount
+    preferred_max: PositiveCount
+    max_messages: PositiveCount
+
+    def model_post_init(self, __context: object) -> None:
+        if not self.preferred_min <= self.preferred_max <= self.max_messages:
+            raise ValueError("建议回复条数区间必须在硬上限内。")
+
+
+class SocialMoodConfig(_ConfigModel):
+    valence_half_life_hours: SocialHours = 12
+    calmness_half_life_hours: SocialHours = 6
+    energy_half_life_hours: SocialHours = 8
+    low_threshold: Annotated[float, Field(ge=-1, lt=0, strict=True)] = -0.35
+    bright_threshold: Annotated[float, Field(gt=0, le=1, strict=True)] = 0.35
+    slow_glance_multiplier: Annotated[float, Field(gt=1, strict=True, allow_inf_nan=False)] = 1.35
+    bright_glance_multiplier: Annotated[float, Field(gt=0, lt=1, strict=True)] = 0.9
+    reply_tense: ReplyBudgetConfig = ReplyBudgetConfig(
+        preferred_min=1, preferred_max=1, max_messages=1
+    )
+    reply_low: ReplyBudgetConfig = ReplyBudgetConfig(
+        preferred_min=1, preferred_max=2, max_messages=2
+    )
+    reply_normal: ReplyBudgetConfig = ReplyBudgetConfig(
+        preferred_min=1, preferred_max=3, max_messages=3
+    )
+    reply_bright: ReplyBudgetConfig = ReplyBudgetConfig(
+        preferred_min=2, preferred_max=4, max_messages=4
+    )
+
+    def model_post_init(self, __context: object) -> None:
+        budgets = (self.reply_tense, self.reply_low, self.reply_normal, self.reply_bright)
+        if any(
+            smaller.preferred_min > larger.preferred_min
+            or smaller.preferred_max > larger.preferred_max
+            or smaller.max_messages > larger.max_messages
+            for smaller, larger in zip(budgets, budgets[1:], strict=False)
+        ):
+            raise ValueError("回复条数预算必须随心情由低到高逐步放宽。")
+
+
+class SocialProactiveConfig(_ConfigModel):
+    per_person_daily_limit: NonnegativeCount = 1
+    global_daily_limit: NonnegativeCount = 3
+    cooldown_hours: SocialHours = 6
+    unanswered_decay: Annotated[float, Field(gt=0, lt=1, strict=True)] = 0.4
+    max_consecutive_unanswered: Annotated[int, Field(ge=1, le=2, strict=True)] = 2
+    minimum_mood: MoodThreshold = -0.35
+    minimum_willingness: SocialFraction = 0.20
+
+    def model_post_init(self, __context: object) -> None:
+        if self.per_person_daily_limit > self.global_daily_limit:
+            raise ValueError("个人主动日上限不能大于全局日上限。")
+
+
+class SocialConfig(_ConfigModel):
+    stages: SocialStagesConfig = Field(default_factory=SocialStagesConfig)
+    flattery: SocialFlatteryConfig = Field(default_factory=SocialFlatteryConfig)
+    betrayal: SocialBetrayalConfig = Field(default_factory=SocialBetrayalConfig)
+    neglect: SocialNeglectConfig = Field(default_factory=SocialNeglectConfig)
+    apology: SocialApologyConfig = Field(default_factory=SocialApologyConfig)
+    affection_decay: SocialAffectionDecayConfig = Field(default_factory=SocialAffectionDecayConfig)
+    offense: SocialOffenseConfig = Field(default_factory=SocialOffenseConfig)
+    mood: SocialMoodConfig = Field(default_factory=SocialMoodConfig)
+    proactive: SocialProactiveConfig = Field(default_factory=SocialProactiveConfig)
+    signal_scores: SocialSignalScoresConfig = Field(default_factory=SocialSignalScoresConfig)
+
+    def model_post_init(self, __context: object) -> None:
+        # Check the actual state transitions, including the lower rate after a downgrade.
+        from human.social.scoring import validate_neglect_calibration
+
+        validate_neglect_calibration(self)
+
+
 class RuntimeConfig(_ConfigModel):
     sleep_at: time = time(1, 30)
     wake_at: time = time(8)
@@ -156,6 +525,7 @@ class RuntimeConfig(_ConfigModel):
     promise_interrupt_minutes: PositiveSeconds = 10
     promise_dates: PromiseDateRules = Field(default_factory=PromiseDateRules)
     memory_evolution: MemoryEvolutionConfig = Field(default_factory=MemoryEvolutionConfig)
+    social: SocialConfig = Field(default_factory=SocialConfig)
 
     @field_validator("rsshub_base_url")
     @classmethod
@@ -510,6 +880,10 @@ def _load_runtime_config(path: Path) -> RuntimeConfig:
             ) from None
         if ("rsshub_route",) in fields:
             raise ConfigError("RSSHub 路由必须位于配置的基址内，请检查 rsshub_route。") from None
+        if any(field and field[0] == "social" for field in fields):
+            raise ConfigError(
+                "运行时 [social] 配置有未知字段或无效值，请检查 runtime.toml。"
+            ) from None
         raise ConfigError("无法加载运行时配置，请检查 runtime_config 和 runtime.toml。") from None
     except (OSError, ValueError):
         raise ConfigError("无法加载运行时配置，请检查 runtime_config 和 runtime.toml。") from None

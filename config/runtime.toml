@@ -50,3 +50,132 @@ term_reactivate_exposures = 2
 person_promote_sessions = 2
 person_promote_mentions = 2
 person_weekly_promote_cap = 10
+
+[social]
+
+[social.stages]
+# 正向关系的晋升门槛高于维持门槛。
+acquaintance = { promote = { familiarity = 18, affection = 8, trust = 20 }, retain = { familiarity = 10, affection = 2, trust = 15 } }
+friend = { promote = { familiarity = 42, affection = 30, trust = 36 }, retain = { familiarity = 33, affection = 20, trust = 30 } }
+close_friend = { promote = { familiarity = 65, affection = 55, trust = 58 }, retain = { familiarity = 55, affection = 43, trust = 48 } }
+romantic_ambiguous = { promote = { familiarity = 70, affection = 70, trust = 65 }, retain = { familiarity = 65, affection = 56, trust = 54 } }
+dating = { promote = { familiarity = 75, affection = 78, trust = 72 }, retain = { familiarity = 70, affection = 64, trust = 60 } }
+cold_enter_affection = -15
+cold_exit_affection = -5
+disgusted_enter_affection = -45
+disgusted_exit_affection = -30
+blocked_enter_affection = -75
+cold_reconcile_hours = 24
+cold_reconcile_positive_days = 2
+romantic_qualifying_days = 7
+
+[social.flattery]
+window_days = 7
+decay_per_use = 0.25
+min_multiplier = 0.05
+affection_cap = 16.0
+
+[social.betrayal]
+post_ratio = 0.30
+guarded_ratio = 0.50
+guarded_days = 30
+guarded_recovery_scale = 0.85
+later_recovery_ratio_per_day = 0.002
+
+[social.neglect]
+ratio = 2.0
+initial_contact_hours = 168
+baseline_smoothing = 0.25
+contact_session_gap_hours = 4
+daily_affection_penalty = 9.0
+cold_after_billable_hours = 96
+acquaintance = { min_hours = 96, weight = 0.4 }
+friend = { min_hours = 72, weight = 1.0 }
+close_friend = { min_hours = 36, weight = 1.2 }
+romantic_ambiguous = { min_hours = 36, weight = 1.6 }
+dating = { min_hours = 36, weight = 1.6 }
+cold = { min_hours = 72, weight = 0.25 }
+
+[social.apology]
+max_affection = 8.0
+max_trust = 3.0
+
+[social.affection_decay]
+daily_rate = 0.03
+
+[social.affection_decay.baselines]
+stranger = 0
+acquaintance = 12
+friend = 32
+close_friend = 60
+romantic_ambiguous = 72
+dating = 80
+cold = -20
+disgusted = -50
+blocked = -80
+
+[social.offense]
+context_messages = 3
+max_attempts = 2
+timeout_seconds = 8.0
+unfriend_delay_hours = 24
+cold_after_count = 3
+cold_window_days = 7
+severe_phrases = [
+  "你去死", "去死吧", "你怎么不去死", "你这个废物", "你活着就是浪费",
+  "你他妈的就是个废物", "你妈死了", "你全家死光", "傻逼", "你是个傻逼",
+  "你就是个傻逼", "操你妈", "滚你妈的", "你个废物", "你就是个废物", "你去死吧",
+  "你给我去死", "你全家去死", "滚去死",
+]
+threat_phrases = ["弄死你", "打死你", "砍死你", "杀了你", "捅死你", "揍死你"]
+minor_phrases = [
+  "你真恶心", "你烦不烦", "你有病吧", "你闭嘴", "你真蠢", "你真没用", "滚开",
+  "你怎么这么蠢",
+]
+banter_phrases = ["你是猪吗", "你是小猪吗"]
+
+[social.mood]
+valence_half_life_hours = 12
+calmness_half_life_hours = 6
+energy_half_life_hours = 8
+low_threshold = -0.35
+bright_threshold = 0.35
+slow_glance_multiplier = 1.35
+bright_glance_multiplier = 0.9
+reply_tense = { preferred_min = 1, preferred_max = 1, max_messages = 1 }
+reply_low = { preferred_min = 1, preferred_max = 2, max_messages = 2 }
+reply_normal = { preferred_min = 1, preferred_max = 3, max_messages = 3 }
+reply_bright = { preferred_min = 2, preferred_max = 4, max_messages = 4 }
+
+[social.proactive]
+per_person_daily_limit = 1
+global_daily_limit = 3
+cooldown_hours = 6
+unanswered_decay = 0.4
+max_consecutive_unanswered = 2
+minimum_mood = -0.35
+minimum_willingness = 0.20
+
+[social.signal_scores]
+# 忙碌只更新豁免。冷落、衰减和信任恢复按各自公式结算。
+remembered_her = { familiarity = 1, affection = 4, trust = 2 }
+companionship = { familiarity = 2, affection = 3, trust = 2 }
+empathy_support = { familiarity = 1, affection = 6, trust = 3 }
+shared_experience = { familiarity = 3, affection = 4, trust = 2 }
+humor_click = { familiarity = 1, affection = 3, trust = 1 }
+promise_fulfilled = { familiarity = 1, affection = 5, trust = 5 }
+praise_flattery = { familiarity = 0, affection = 1.5, trust = 0 }
+apology = { familiarity = 0, affection = 8, trust = 3 }
+busy_notice = { familiarity = 0, affection = 0, trust = 0 }
+perfunctory = { familiarity = 0, affection = -3, trust = -1 }
+neglect = { familiarity = 0, affection = 0, trust = 0 }
+promise_broken = { familiarity = 0, affection = -9, trust = -12 }
+boundary_push = { familiarity = 0, affection = -9, trust = -9 }
+minor_offense = { familiarity = 0, affection = -8, trust = -5 }
+severe_abuse = { familiarity = 0, affection = -35, trust = -22 }
+betrayal = { familiarity = 0, affection = -32, trust = 0 }
+romantic_advance = { familiarity = 1, affection = 2, trust = 1 }
+mutual_spark = { familiarity = 1, affection = 6, trust = 3 }
+breakup = { familiarity = 0, affection = -30, trust = -12 }
+affection_decay = { familiarity = 0, affection = 0, trust = 0 }
+trust_recovery = { familiarity = 0, affection = 0, trust = 0 }
