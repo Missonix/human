@@ -2,13 +2,18 @@
 
 [English](README.md) | **简体中文**
 
-面向日常聊天场景的拟人生活模拟与对话系统：包含三层多角色拟人基座、持续演化的世界模拟、PostgreSQL + pgvector 长期记忆与全路径隐私隔离，以及基于确定性模拟时钟的全链路测试。
+面向日常聊天场景的拟人生活模拟与对话系统：包含三层多角色拟人基座、持续演化的世界模拟、PostgreSQL + pgvector 长期记忆与全路径隐私隔离、真实演化的社交关系与三维情绪节奏，以及基于确定性模拟时钟的全链路测试。
 
-- **当前最新版本**：`v0.3.0`（已完成 M0–M4 里程碑及真模型端到端实战修复）
-- **历史版本**：`v0.2.0`（M3 她的世界与多角色三层拟人基座）· `v0.1.0`（M0–M2 地基、AI 调用层、私聊链路、约定与闹钟、说话分寸盲评定案与轻量群聊验证）
+- **当前最新版本**：`v0.4.0`（已完成 M0–M5 里程碑）
+- **历史版本**：`v0.3.0`（M4 长期记忆与全路径隐私隔离）· `v0.2.0`（M3 她的世界与多角色三层拟人基座）· `v0.1.0`（M0–M2 地基、AI 调用层、私聊链路、约定与闹钟、说话分寸盲评定案与轻量群聊验证）
 
-## 核心特性（`v0.3.0`）
+## 核心特性（`v0.4.0`）
 
+- **真实演化的社交关系、感情专一、即时冒犯与三维心情节奏（M5）**：
+  - 单一迁移（`0008_social.sql`）落地统一用户与 NPC 关系卡（`[social]` 强校验配置）、9 阶段缓冲迟滞状态机、聊天/Digest 共享的 16 类合法信号词表、同类讨好递减、相对背叛前上限的 30 天信任恢复保护、按历史习惯频率无追扣增量的冷落结算与忙碌报备豁免，以及北京时间因果追溯（`humanctl relationship show/explain/cancel-unfriend`）
+  - 感情专一硬规则：PostgreSQL 部分唯一索引（`relationships_one_romantic_partner`）+ 统一角色锁序 + 三段发件拦截闸门（`process_thought_done`、`begin_send`、`CliSim.send()` 投递前防 TOCTOU）与有界重想（≤2 次）
+  - 逐条私聊前置 `offense_check` 调度（毫秒级规则预筛 + `[routes.offense_check]` 语境消歧 + 确定性终局兜底）、好友互损 `banter` 零扣分、绑定确认送达分条的两阶段拉黑封口（保留在途 `reconcile` 对账）与可撤回延迟删好友
+  - 三维心情（开心/低落、放松/烦躁、精力高/低）随身体状态、世界事件、关系信号与昼夜节律动态回弹，同时驱动说话语气、看手机间隔与**实际拆条回复数量预算**（安全收紧多余尾条并保护全部已绑定分条）；叠加受众校验的主动念头与首发事务原子占额
 - **长期记忆、本地 `bge-m3` 向量检索与动态演化（M4）**：
   - 单一迁移（`0007_memory.sql`）落地 pgvector 1024 维经历、纯追加双时态事实、自我叙事、分受众人物档案与双版印象、分阶段口径资源（`disclosures.yaml`）与受控词库/人物演化（`[memory_evolution]`）
   - 混合检索融合本地量化 `Xenova/bge-m3` ONNX 向量（可选 `[embed]` 依赖组 `fastembed`，锁定 SHA-256 与不可变每库嵌入指纹）、`rjieba` 中文分词、人物/时间线索、多条连发入站批量向量融合与 UTF-8 字节硬限上下文装配
@@ -48,6 +53,11 @@ uv run humanctl memory init --config config/sandbox.toml
 
 # 严格读库查看时间线（连库失败直接报错，支持历史截点回溯）
 uv run humanctl timeline --config config/sandbox.toml --date 2026-12-13
+
+# 查看关系卡、因果追溯或撤回待执行的延迟删好友
+uv run humanctl relationship show 小周 --config config/sandbox.toml
+uv run humanctl relationship explain 小周 --config config/sandbox.toml
+uv run humanctl relationship cancel-unfriend 小周 --config config/sandbox.toml
 
 # 纯离线快进预览（不连接数据库）
 uv run humanctl timeline --preview --date 2027-02-21 --character jiang-haiyi --seed 42
@@ -120,12 +130,13 @@ uv run humanctl blind-group --config config/rehearsal.toml \
 ## 目录结构
 
 - `config/` — 存放四个环境的配置、`llm.toml` 与 `runtime.toml`。
-- `src/human/` — 核心时钟/事件、角色包（`characters/`）、身体与世界领域引擎、记忆与检索领域层（`memory/`）、私聊/群聊思维层、LLM 与本地 ONNX 嵌入层、单写者运行时（`world_jobs` / `memory_jobs`）、PostgreSQL 存储与迁移（`0001`–`0007`）以及 `humanctl` CLI。
+- `src/human/` — 核心时钟/事件、角色包（`characters/`）、身体与世界领域引擎、记忆与检索领域层（`memory/`）、社交关系/心情/冒犯/主动念头领域层（`social/`）、私聊/群聊思维层、LLM 与本地 ONNX 嵌入层、单写者运行时（`world_jobs` / `memory_jobs` / `social_jobs`）、PostgreSQL 存储与迁移（`0001`–`0008`）以及 `humanctl` CLI。
 - `tests/` — 按 `unit/`、`db/`、`scenario/`、`live/` 与 `fixtures/` 分层。
 - `docs/` — 架构设计、产品文档、人物画像、调研与里程碑归档（`docs/archive/`）。
 
 ## 版本记录
 
-- **`v0.3.0`**（最新）— M4 里程碑：长期记忆纯领域与 PostgreSQL/pgvector 持久化（`0007_memory.sql`）、本地量化 `bge-m3` ONNX + `rjieba` 混合检索（含多条连发批量融合）、全路径隐私隔离与零空窗投递核验、独立 `memory_jobs`（Digest/Consolidate/向量补录）、9 态答应与关心生命周期、微信分阶段口径、跨会话空白背景守卫、受控动态词库与人物演化及真模型实战检测修复。
+- **`v0.4.0`**（最新）— M5 里程碑：统一用户与 NPC 社交关系纯领域引擎与持久化（`0008_social.sql`）、按习惯频率无追扣冷落与忙碌豁免、同类讨好递减、背叛相对信任上限恢复、数据库原子唯一与三段发件拦截的感情专一规则、逐条前置冒犯消歧与两阶段拉黑封口（保留在途对账与可撤回延迟删好友）、三维心情驱动看手机节奏/语气/拆条数量安全收紧、受众安全主动念头与首发占额，以及 `humanctl relationship`。
+- **`v0.3.0`** — M4 里程碑：长期记忆纯领域与 PostgreSQL/pgvector 持久化（`0007_memory.sql`）、本地量化 `bge-m3` ONNX + `rjieba` 混合检索（含多条连发批量融合）、全路径隐私隔离与零空窗投递核验、独立 `memory_jobs`（Digest/Consolidate/向量补录）、9 态答应与关心生命周期、微信分阶段口径、跨会话空白背景守卫、受控动态词库与人物演化及真模型实战检测修复。
 - **`v0.2.0`** — M3 里程碑：多角色三层拟人基座与角色 YAML 包、世界模拟纯领域引擎与持久化（`0006_world.sql`）、单写者运行时闹钟与世界作业闭环、封闭白名单共享锚点与拆条跨度归属、按现实日期建库、0005 升级初始化（`world init`）与 `humanctl timeline`。
 - **`v0.1.0`** — M0–M2 里程碑：时钟与数据库地基、AI 调用层与账本熔断、私聊链路与约定闹钟、说话方式与分寸多模型盲评定案、轻量群聊思维层验证。

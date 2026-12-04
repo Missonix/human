@@ -2,13 +2,18 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A human-like life simulation and conversational agent runtime with a three-layer multi-character persona foundation, continuous world simulation, durable PostgreSQL + pgvector long-term memory, full-path privacy isolation, and deterministic simulation-clock testing.
+A human-like life simulation and conversational agent runtime with a three-layer multi-character persona foundation, continuous world simulation, durable PostgreSQL + pgvector long-term memory, dynamic social relationships and 3D mood pacing, full-path privacy isolation, and deterministic simulation-clock testing.
 
-- **Current Release**: `v0.3.0` (Milestones M0–M4 completed, plus live-evaluation fixes)
-- **Previous Releases**: `v0.2.0` (M3 living world & multi-character persona base) · `v0.1.0` (M0–M2 foundation, LLM routing, private chat, promises, and group-chat verification)
+- **Current Release**: `v0.4.0` (Milestones M0–M5 completed)
+- **Previous Releases**: `v0.3.0` (M4 long-term memory & privacy isolation) · `v0.2.0` (M3 living world & multi-character persona base) · `v0.1.0` (M0–M2 foundation, LLM routing, private chat, promises, and group-chat verification)
 
-## Highlights (`v0.3.0`)
+## Highlights (`v0.4.0`)
 
+- **Dynamic social relationships, romantic exclusivity, offense checks & 3D mood pacing (M5)**:
+  - Single schema migration (`0008_social.sql`) uniting user & NPC relationship cards (`[social]` config), 9-stage hysteresis state machine, unified 16-kind signal vocabulary, diminishing returns on flattery, relative betrayal trust-ceiling recovery (≤50% in 30 days), habit-based incremental neglect with non-retroactive busy excuses, and auditable causal traces (`humanctl relationship show/explain/cancel-unfriend`)
+  - Hard romantic exclusivity enforced atomically in PostgreSQL (`relationships_one_romantic_partner`) and across three send-blocking gates (`process_thought_done`, `begin_send`, and `CliSim.send()` TOCTOU check) with bounded rethinking (≤2 retries)
+  - Per-message preemptive `offense_check` scheduling (rule screening + `[routes.offense_check]` contextual disambiguation + deterministic fallback), banter zero-penalty exemption, receipt-bound dissatisfaction warnings, full-path `blocked` sealing (preserving in-flight `reconcile`), and cancellable delayed unfriending
+  - 3D mood (`valence`, `calmness`, `energy`) rebounding from body state, world events, relationship signals, and daylight; drives reply tone, phone-glance interval, and actual split-message count budgeting (protecting all bound M2/M4/warning parts), plus audience-safe proactive impulses with atomic first-send daily quota claims
 - **Long-term memory, local `bge-m3` ONNX retrieval & dynamic evolution (M4)**:
   - Single schema migration (`0007_memory.sql`) for pgvector 1024-dim episodes, append-only bitemporal facts, self notes, scoped person profiles & dual impressions, staged disclosure guards (`disclosures.yaml`), and controlled slang/contact evolution (`[memory_evolution]`)
   - Hybrid recall combining local quantized `Xenova/bge-m3` ONNX embeddings (optional `[embed]` extra via `fastembed`, pinned SHA-256 + immutable per-DB fingerprint), `rjieba` Chinese tokenization, person/time cues, multi-message batch query fusion, and UTF-8 byte-bounded context assembly
@@ -48,6 +53,11 @@ uv run humanctl memory init --config config/sandbox.toml
 
 # Inspect persisted world timeline (read-only DB mode; errors on DB failure)
 uv run humanctl timeline --config config/sandbox.toml --date 2026-12-13
+
+# Inspect relationship card, causal trace, or cancel a pending delayed unfriend
+uv run humanctl relationship show 小周 --config config/sandbox.toml
+uv run humanctl relationship explain 小周 --config config/sandbox.toml
+uv run humanctl relationship cancel-unfriend 小周 --config config/sandbox.toml
 
 # Offline fast-forward preview without touching any database
 uv run humanctl timeline --preview --date 2027-02-21 --character jiang-haiyi --seed 42
@@ -118,12 +128,13 @@ uv run humanctl blind-group --config config/rehearsal.toml \
 ## Directory Layout
 
 - `config/` — Configurations for the four environments (`sandbox`, `rehearsal`, `qq_acceptance`, `production`), `llm.toml`, and `runtime.toml`.
-- `src/human/` — Core clock/events, persona packs (`characters/`), body & world engines, memory domain & retrieval (`memory/`), private/group chat minds, LLM & local ONNX embedder layer, runtime `Life` loop (`world_jobs` / `memory_jobs`), PostgreSQL store & migrations (`0001`–`0007`), and `humanctl` CLI.
+- `src/human/` — Core clock/events, persona packs (`characters/`), body & world engines, memory domain & retrieval (`memory/`), social relationship/mood/offense/proactive domain (`social/`), private/group chat minds, LLM & local ONNX embedder layer, runtime `Life` loop (`world_jobs` / `memory_jobs` / `social_jobs`), PostgreSQL store & migrations (`0001`–`0008`), and `humanctl` CLI.
 - `tests/` — Stratified into `unit/`, `db/`, `scenario/`, `live/`, and `fixtures/`.
 - `docs/` — Architecture, product specs, character sheets, research notes, and milestone archives (`docs/archive/`).
 
 ## Releases
 
-- **`v0.3.0`** (latest) — Milestone M4: Long-term memory domain & PostgreSQL/pgvector persistence (`0007_memory.sql`), local quantized `bge-m3` ONNX + `rjieba` hybrid retrieval (with multi-message batch fusion), full-path privacy isolation & zero-gap delivery checks, independent `memory_jobs` (Digest / Consolidate / backfill), 9-state `promise`/`care` lifecycle, staged disclosures, cross-session blank-fact consistency guard, controlled slang/contact evolution, and post-M4 live-evaluation fixes.
+- **`v0.4.0`** (latest) — Milestone M5: Unified user/NPC social relationship engine & PostgreSQL persistence (`0008_social.sql`), habit-based incremental neglect & busy-excuse exemptions, flattery diminishing returns, relative betrayal trust-ceiling recovery, atomic single-partner romantic exclusivity with three-stage send gating, preemptive `offense_check` & receipt-bound two-phase blocking with cancellable delayed unfriend, 3D mood pacing (glance cadence, tone, and bound-safe split-message count budgeting), audience-safe proactive impulses with atomic first-send quotas, and `humanctl relationship`.
+- **`v0.3.0`** — Milestone M4: Long-term memory domain & PostgreSQL/pgvector persistence (`0007_memory.sql`), local quantized `bge-m3` ONNX + `rjieba` hybrid retrieval (with multi-message batch fusion), full-path privacy isolation & zero-gap delivery checks, independent `memory_jobs` (Digest / Consolidate / backfill), 9-state `promise`/`care` lifecycle, staged disclosures, cross-session blank-fact consistency guard, controlled slang/contact evolution, and post-M4 live-evaluation fixes.
 - **`v0.2.0`** — Milestone M3: Three-layer multi-character persona foundation, world simulation domain & PostgreSQL persistence (`0006_world.sql`), single-writer runtime alarms & world jobs, commitment & anchor attribution, dated provisioning, `0005` upgrade (`world init`), and `humanctl timeline`.
 - **`v0.1.0`** — Milestones M0–M2: Core clock & database foundation, LLM routing/ledger/circuit-breaker, private chat runtime, promises & alarms, voice/manner blind-evaluation tuning, and lightweight group-chat verification.
